@@ -575,6 +575,7 @@ StatementPackingDemand StatementRelationPacking::selectDemand(
     const std::vector<StatementPackingQuery>& queries) const
 {
     const bool trace = std::getenv("SVF_AE_TRACE_RELATIONAL_POLICY") != nullptr;
+    const bool followMemoryVersions = std::getenv("SVF_AE_LEGACY_MEMORY_DEMAND") == nullptr;
     std::map<Variable, std::vector<std::size_t>> owners;
     for (std::size_t index = 0; index < full.size(); ++index)
         for (const auto variable : full[index])
@@ -584,6 +585,8 @@ StatementPackingDemand StatementRelationPacking::selectDemand(
     for (const auto* statement : ir_.getSVFStmtSet(SVFStmt::Store))
     {
         const auto* store = SVFUtil::cast<StoreStmt>(statement);
+        if (followMemoryVersions && store->hasMemoryVersion())
+            continue;
         const auto& targets = pointsTo_.getPts(store->getLHSVarID());
         for (const auto target : targets)
             if (const auto* base = ir_.getBaseObject(target))
@@ -691,9 +694,21 @@ StatementPackingDemand StatementRelationPacking::selectDemand(
             if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement))
                 for (const auto* size : address->getArrSize())
                     pendingValues.push_back(size);
-            if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(statement))
-                if (const auto* version = load->memoryVersion())
-                    pendingValues.push_back(version);
+            if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(statement);
+                    load && load->memoryVersion())
+            {
+                pendingValues.push_back(load->memoryVersion());
+                // A direct stack load uses its reaching version. Walking its
+                // address as well revisits unrelated writes to the same slot.
+                if (followMemoryVersions)
+                {
+                    pendingValues.push_back(load->getLHSVar());
+                    continue;
+                }
+            }
+            if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement);
+                    followMemoryVersions && store && store->hasMemoryVersion())
+                continue; // The SSA copy carries its numerical dependency.
             if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
                 for (u32_t index = 0; index < phi->getOpVarNum(); ++index)
                     pendingNodes.push_back(phi->getOpICFGNode(index));
@@ -735,12 +750,23 @@ StatementPackingDemand StatementRelationPacking::selectDemand(
             // A transfer narrowing a pack can also narrow an input coordinate.
             // Include its numerical interface across fixed component boundaries.
             for (const auto* use : value->getOutEdges())
+            {
+                if (followMemoryVersions)
+                {
+                    if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(use);
+                            load && load->memoryVersion())
+                        continue;
+                    if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(use);
+                            store && store->hasMemoryVersion())
+                        continue;
+                }
                 if (SVFUtil::isa<CopyStmt>(use) || SVFUtil::isa<BinaryOPStmt>(use) ||
                     SVFUtil::isa<UnaryOPStmt>(use) ||
                     SVFUtil::isa<PhiStmt>(use) || SVFUtil::isa<SelectStmt>(use) ||
                     SVFUtil::isa<CallPE>(use) || SVFUtil::isa<RetPE>(use) ||
                     SVFUtil::isa<LoadStmt>(use) || SVFUtil::isa<StoreStmt>(use))
                     pendingStatements.push_back(use);
+            }
         }
         else if (const auto* object = SVFUtil::dyn_cast<ObjVar>(variable))
         {

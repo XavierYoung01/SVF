@@ -28,6 +28,7 @@
 
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Core/NumericalDomain.h"
+#include "AE/Core/OctagonDomain.h"
 #include "AE/Core/PackedRelationalDomain.h"
 #include "AE/Core/PartialRelationalDomain.h"
 #include "AE/Svfexe/AbsExtAPI.h"
@@ -432,6 +433,22 @@ void AbstractInterpretation::runOnModule()
 
     if (domainStats)
         SVF::NumericalDomain::beginTelemetry();
+    const bool octagonProfile = numericalDomain() == Octagon &&
+        std::getenv("SVF_AE_OCTAGON_WORK") != nullptr;
+    const auto reportOctagonWork = [](const char* phase)
+    {
+        const auto work = SVF::OctagonDomain::endWorkMeasurement();
+        SVFUtil::outs() << "AE_OCTAGON_WORK phase=" << phase
+                        << " shortest_path_calls=" << work.shortestPathCalls
+                        << " shortest_path_column_visits=" << work.shortestPathColumnVisits
+                        << " incremental_calls=" << work.incrementalCalls
+                        << " incremental_node_squares=" << work.incrementalNodeSquares
+                        << " maximum_closure_nodes=" << work.maximumClosureNodes
+                        << " joins=" << work.joins
+                        << " inclusions=" << work.inclusionChecks << '\n';
+    };
+    if (octagonProfile)
+        SVF::OctagonDomain::beginWorkMeasurement();
     const PhaseClock::time_point solveStart = PhaseClock::now();
     const auto solveCpuStart = std::clock();
     // Diagnostic for D-005 item 3: objects whose content coordinate is
@@ -443,6 +460,8 @@ void AbstractInterpretation::runOnModule()
     analyse();
     const double solveSeconds = secondsSince(solveStart);
     const double solveCpu = cpuSince(solveCpuStart);
+    if (octagonProfile)
+        reportOctagonWork("solve");
     if (phaseStats && sparsity() == AbstractInterpretation::Dense)
     {
         std::size_t edgeBlocks = 0;
@@ -574,6 +593,8 @@ void AbstractInterpretation::runOnModule()
     queryCpu += cpuSince(queryReportCpu);
     const PhaseClock::time_point postStart = PhaseClock::now();
     const auto postCpu = std::clock();
+    if (octagonProfile)
+        SVF::OctagonDomain::beginWorkMeasurement();
     verifyPostFixpoint();
     if (usesBuiltInOnDemand())
     {
@@ -584,6 +605,8 @@ void AbstractInterpretation::runOnModule()
     else if (strictQueryCoverage())
         readCertifiedQueries(queryLedgerPath(), true);
     const double postSeconds = secondsSince(postStart);
+    if (octagonProfile)
+        reportOctagonWork("post");
     if (phaseStats)
         SVFUtil::outs() << std::defaultfloat << std::setprecision(9)
                         << "AE_PHASE_TIMES ai_s=" << solveSeconds

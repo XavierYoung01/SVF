@@ -105,6 +105,8 @@ std::string LLVMModuleSet::instructionSemanticSite(const Instruction* instructio
 void LLVMModuleSet::buildStackMemoryVersions()
 {
     const auto start = std::chrono::steady_clock::now();
+    const bool includeSingleStores =
+        std::getenv("SVF_AE_DUET_MEMORY_SSA_ALL_SLOTS") != nullptr;
     std::size_t slotCount = 0;
     std::size_t phiCount = 0;
     for (Module& module : getLLVMModules())
@@ -148,8 +150,10 @@ void LLVMModuleSet::buildStackMemoryVersions()
                             stores.push_back(store);
                     }
                 }
-                // Require full direct accesses and a defining store before every load.
-                if (loads.empty() || loads.size() + stores.size() != slot->getNumUses() ||
+                // Versioning a single write site cannot separate two store
+                // definitions. Keep the original coordinate for those slots.
+                if ((!includeSingleStores && stores.size() < 2) || loads.empty() ||
+                        loads.size() + stores.size() != slot->getNumUses() ||
                         !llvm::any_of(stores, [&](const auto* store)
                 {
                     return llvm::all_of(loads, [&](const auto* load)

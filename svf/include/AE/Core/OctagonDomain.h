@@ -41,6 +41,17 @@ struct OctagonStorageStats
     std::size_t maximumComponent = 0;
 };
 
+struct OctagonWork
+{
+    std::uint64_t shortestPathCalls = 0;
+    std::uint64_t shortestPathColumnVisits = 0;
+    std::uint64_t incrementalCalls = 0;
+    std::uint64_t incrementalNodeSquares = 0;
+    std::uint64_t maximumClosureNodes = 0;
+    std::uint64_t joins = 0;
+    std::uint64_t inclusionChecks = 0;
+};
+
 /// One Octagon abstract element for constraints +/-x +/-y <= c.
 ///
 /// A property over all typed Variables. A private dimension layout maps its
@@ -59,6 +70,8 @@ public:
     static OctagonDomain fromConstraints(const LinearConstraintSet& constraints,
                                          const OctagonConfig& config = {});
     static OctagonDomain fromBox(const BoxDomain& box, const OctagonConfig& config = {});
+    static void beginWorkMeasurement();
+    static OctagonWork endWorkMeasurement();
     DomainKind kind() const noexcept override
     {
         return DomainKind::Octagon;

@@ -42,6 +42,9 @@ namespace SVF
 
 namespace
 {
+bool measureOctagonWork = false;
+OctagonWork octagonWork;
+
 std::size_t positiveNode(Dimension dimension)
 {
     return 2 * dimension;
@@ -1166,6 +1169,8 @@ public:
     std::unique_ptr<OctagonStorage> join(const OctagonStorage& genericLhs,
                                          const OctagonStorage& genericRhs) const
     {
+        if (measureOctagonWork)
+            ++octagonWork.joins;
         std::optional<OctagonStorage> lhsStorage;
         std::optional<OctagonStorage> rhsStorage;
         const OctagonStorage& lhs =
@@ -1438,6 +1443,8 @@ public:
 
     bool leq(const OctagonStorage& genericLhs, const OctagonStorage& genericRhs) const
     {
+        if (measureOctagonWork)
+            ++octagonWork.inclusionChecks;
         std::optional<OctagonStorage> lhsStorage;
         std::optional<OctagonStorage> rhsStorage;
         const OctagonStorage& lhs =
@@ -2261,6 +2268,8 @@ private:
 
     void shortestPathClosure(OctagonStorage& state) const
     {
+        const bool measure = measureOctagonWork;
+        std::uint64_t scannedRows = 0;
         Bound candidate;
         for (std::size_t middle = 0; middle < state.nodes(); ++middle)
         {
@@ -2268,6 +2277,8 @@ private:
             {
                 if (state.at(row, middle).isPlusInfinity())
                     continue;
+                if (measure)
+                    ++scannedRows;
                 for (std::size_t column = 0; column < state.nodes(); ++column)
                 {
                     if (state.at(middle, column).isPlusInfinity())
@@ -2277,6 +2288,13 @@ private:
                     state.tighten(row, column, candidate);
                 }
             }
+        }
+        if (measure)
+        {
+            ++octagonWork.shortestPathCalls;
+            octagonWork.shortestPathColumnVisits += scannedRows * state.nodes();
+            octagonWork.maximumClosureNodes = std::max<std::uint64_t>(
+                octagonWork.maximumClosureNodes, state.nodes());
         }
     }
 
@@ -2414,6 +2432,13 @@ private:
         if (state.bottom)
             return;
         const std::vector<std::size_t> nodes = state.closureNodes(variable);
+        if (measureOctagonWork)
+        {
+            ++octagonWork.incrementalCalls;
+            octagonWork.incrementalNodeSquares += nodes.size() * nodes.size();
+            octagonWork.maximumClosureNodes = std::max<std::uint64_t>(
+                octagonWork.maximumClosureNodes, nodes.size());
+        }
         const std::size_t first = positiveNode(variable);
         const std::size_t last = negativeNode(variable);
         Bound candidate;
@@ -2657,6 +2682,18 @@ OctagonDomain OctagonDomain::fromConstraints(
     OctagonDomain state = top(layout, config);
     state.assumeAll(constraints);
     return state;
+}
+
+void OctagonDomain::beginWorkMeasurement()
+{
+    octagonWork = {};
+    measureOctagonWork = true;
+}
+
+OctagonWork OctagonDomain::endWorkMeasurement()
+{
+    measureOctagonWork = false;
+    return octagonWork;
 }
 
 OctagonDomain::OctagonDomain(const OctagonDomain& other)
