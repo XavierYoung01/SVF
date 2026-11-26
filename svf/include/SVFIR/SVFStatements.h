@@ -538,6 +538,7 @@ class StoreStmt: public AssignStmt
 private:
     StoreStmt(const StoreStmt&);      ///< place holder
     void operator=(const StoreStmt&); ///< place holder
+    bool hasMemoryVersion_ = false;
 
 public:
     /// Methods for support type inquiry through isa, cast, and dyn_cast:
@@ -559,6 +560,9 @@ public:
     /// constructor
     StoreStmt(SVFVar* s, SVFVar* d, const ICFGNode* st);
 
+    bool hasMemoryVersion() const { return hasMemoryVersion_; }
+    void markMemoryVersion() { hasMemoryVersion_ = true; }
+
     const ValVar* getRHSVar() const;
     const ValVar* getLHSVar() const;
     const ValVar* getSrcNode() const;
@@ -578,6 +582,7 @@ class LoadStmt: public AssignStmt
 private:
     LoadStmt(const LoadStmt&);       ///< place holder
     void operator=(const LoadStmt&); ///< place holder
+    const ValVar* memoryVersion_ = nullptr;
 
 public:
     /// Methods for support type inquiry through isa, cast, and dyn_cast:
@@ -598,6 +603,9 @@ public:
 
     /// constructor
     LoadStmt(SVFVar* s, SVFVar* d) : AssignStmt(s, d, SVFStmt::Load) {}
+
+    const ValVar* memoryVersion() const { return memoryVersion_; }
+    void setMemoryVersion(const ValVar* version) { memoryVersion_ = version; }
 
     const ValVar* getRHSVar() const;
     const ValVar* getLHSVar() const;

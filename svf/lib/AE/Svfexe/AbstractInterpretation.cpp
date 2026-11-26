@@ -4052,11 +4052,29 @@ void AbstractInterpretation::updateStateOnLoad(const LoadStmt* load)
         ? SVF::AddressSet::bottom() : getAddressSet(load->getRHSVar(), node);
     std::optional<State> relationalBefore;
     if (numericalDomain() != AENumericalDomain::Box &&
-            sparsity() != AESparsity::VersionedSparse && !loadPointees.isSingleton() && !loadPointees.hasUnknownObject())
+            sparsity() != AESparsity::VersionedSparse && !load->memoryVersion() &&
+            !loadPointees.isSingleton() && !loadPointees.hasUnknownObject())
         relationalBefore = ensureState(node);
     updateValue(load->getLHSVar(), interval, addresses, node);
     if (numericalMayBeUninitialized)
         addUninitializedNumericalAlternative(load->getLHSVar(), node);
+    if (const auto* version = load->memoryVersion())
+    {
+        if (numericalDomain() != AENumericalDomain::Box &&
+                !numericalMayBeUninitialized && loadPointees.isSingleton() &&
+                adapter_.contains(*version))
+        {
+            const auto location = *loadPointees.begin();
+            const auto* object = location.isNull() ? nullptr : objectAt(location);
+            if (object && canStrongStore(loadPointees, *object, state(node)))
+            {
+                const auto* target = load->getLHSVar();
+                assignRelationalLoad(target, adapter_.variable(*version), node);
+                constrainInterval(ensureState(node), adapter_.variable(*target), interval);
+            }
+        }
+        return;
+    }
     if (relationalBefore && !numericalMayBeUninitialized)
         joinRelationalMemory(SVFUtil::dyn_cast<ValVar>(load->getLHSVar()),
                              loadPointees, *relationalBefore, node, false);
@@ -4096,7 +4114,7 @@ void AbstractInterpretation::updateStateOnStore(const StoreStmt* store)
     const auto* source = SVFUtil::dyn_cast<ValVar>(store->getRHSVar());
     std::optional<State> relationalBefore;
     if (numericalDomain() != AENumericalDomain::Box &&
-            sparsity() != AESparsity::VersionedSparse && source &&
+            sparsity() != AESparsity::VersionedSparse && !store->hasMemoryVersion() && source &&
             (adapter_.contains(*source) || SVFUtil::isa<ConstIntValVar>(source) ||
              SVFUtil::isa<ConstFPValVar>(source)) && !storePointees.isSingleton() &&
             !storePointees.hasUnknownObject())
@@ -4115,7 +4133,7 @@ void AbstractInterpretation::updateStateOnStore(const StoreStmt* store)
                getAddressSet(store->getRHSVar(), node), node);
     if (relationalBefore)
         joinRelationalMemory(source, storePointees, *relationalBefore, node, true);
-    if (numericalDomain() != AENumericalDomain::Box)
+    if (numericalDomain() != AENumericalDomain::Box && !store->hasMemoryVersion())
     {
         const SVF::AddressSet& pointees = storePointees;
         if (pointees.isSingleton())

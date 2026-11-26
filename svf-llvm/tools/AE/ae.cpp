@@ -90,6 +90,7 @@ void runBoxPass(const std::vector<char*>& arguments)
                 ++index;
         }
         else if (name != "-ae-closure-box-may" && name != "-ae-ondemand" &&
+                 name != "-ae-duet-memory-ssa" &&
                  name != "-ae-verify-query-coverage" &&
                  name != "-ae-closure-queries" && name != "-ae-closure-dependency-slice")
             child.push_back(argument);
@@ -172,6 +173,13 @@ int main(int argc, char** argv)
              std::getenv("SVF_AE_SINGLETON_PACKS")))
     {
         std::cerr << "ae: duet12 requires sparse Octagon with Post checking\n";
+        return 2;
+    }
+
+    if (Options::AEDuetMemorySSA() &&
+            Options::AERelationalPolicy() != AbstractInterpretation::DuetPackedRelational)
+    {
+        std::cerr << "ae: -ae-duet-memory-ssa requires duet12\n";
         return 2;
     }
 

@@ -90,6 +90,10 @@ private:
     Map<const Function*, std::string> functionOrigins;
     Map<const BasicBlock*, std::string> semanticBlockNames;
     std::string semanticModuleNamespace;
+    Map<const Instruction*, const Value*> stackLoadVersions;
+    Set<const Instruction*> versionedStackStores;
+    Set<const Instruction*> stackVersionInstructions;
+    void buildStackMemoryVersions();
 
     /// C++ ABI of the module being analyzed.
     TargetABI targetABI = TargetABI::Itanium;

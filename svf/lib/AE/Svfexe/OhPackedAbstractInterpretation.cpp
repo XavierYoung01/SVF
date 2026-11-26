@@ -83,6 +83,9 @@ void OhPackedAbstractInterpretation::initializeExecutionPolicy()
             else if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(stmt)) target = cmp->getRes();
             else if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(stmt))
                 target = SVFUtil::dyn_cast<ValVar>(copy->getLHSVar());
+            else if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt);
+                     load && load->memoryVersion())
+                target = load->getLHSVar();
             else if (SVFUtil::isa<BranchStmt>(stmt) ||
                      (SVFUtil::isa<PhiStmt>(stmt) && phiEdgeBlock(node->getBB()))) continue;
             else

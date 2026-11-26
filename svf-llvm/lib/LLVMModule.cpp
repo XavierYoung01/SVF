@@ -31,6 +31,7 @@
 
 #include <queue>
 #include <algorithm>
+#include <chrono>
 #include "Util/SVFUtil.h"
 #include "SVF-LLVM/BasicTypes.h"
 #include "SVF-LLVM/LLVMUtil.h"
@@ -46,6 +47,9 @@
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/IR/ModuleSlotTracker.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include <stdexcept>
 #include "Util/CallGraphBuilder.h"
 
@@ -58,7 +62,8 @@ using namespace SVF;
 
 std::string LLVMModuleSet::instructionSemanticSite(const Instruction* instruction)
 {
-    auto& blockNames = getLLVMModuleSet()->semanticBlockNames;
+    auto* moduleSet = getLLVMModuleSet();
+    auto& blockNames = moduleSet->semanticBlockNames;
     if (blockNames.find(instruction->getParent()) == blockNames.end())
     {
         // Operand numbering is fixed after module preprocessing.
@@ -79,15 +84,132 @@ std::string LLVMModuleSet::instructionSemanticSite(const Instruction* instructio
     llvm::raw_string_ostream stream(site);
     stream << "fn=" << instruction->getFunction()->getName() << ':';
     stream << blockNames.at(instruction->getParent());
+    if (moduleSet->stackVersionInstructions.count(instruction))
+    {
+        stream << ":stack-ssa=" << instruction->getName();
+        stream.flush();
+        return site;
+    }
     unsigned ordinal = 0;
     for (const auto& previous : *instruction->getParent())
     {
         if (&previous == instruction) break;
-        ++ordinal;
+        if (!moduleSet->stackVersionInstructions.count(&previous))
+            ++ordinal;
     }
     stream << ":inst=" << ordinal;
     stream.flush();
     return site;
+}
+
+void LLVMModuleSet::buildStackMemoryVersions()
+{
+    const auto start = std::chrono::steady_clock::now();
+    std::size_t slotCount = 0;
+    std::size_t phiCount = 0;
+    for (Module& module : getLLVMModules())
+        for (Function& function : module)
+        {
+            if (function.empty())
+                continue;
+            llvm::SmallVector<llvm::AllocaInst*, 8> candidates;
+            for (Instruction& instruction : function.getEntryBlock())
+                if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&instruction))
+                    if (slot->isStaticAlloca() && !slot->isArrayAllocation() &&
+                            slot->getAllocatedType()->isIntegerTy() &&
+                            llvm::isAllocaPromotable(slot))
+                        candidates.push_back(slot);
+            if (candidates.empty())
+                continue;
+
+            llvm::DominatorTree dominance(function);
+            llvm::SmallVector<llvm::AllocaInst*, 8> shadows;
+            std::vector<std::pair<llvm::LoadInst*, llvm::SelectInst*>> readers;
+            Set<const Instruction*> existingPhis;
+            for (const BasicBlock& block : function)
+                for (const auto& phi : block.phis())
+                    existingPhis.insert(&phi);
+
+            for (auto* slot : candidates)
+            {
+                llvm::SmallVector<llvm::LoadInst*, 8> loads;
+                llvm::SmallVector<llvm::StoreInst*, 8> stores;
+                for (auto* user : slot->users())
+                {
+                    if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user))
+                    {
+                        if (load->isSimple() && load->getType() == slot->getAllocatedType())
+                            loads.push_back(load);
+                    }
+                    else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
+                    {
+                        if (store->isSimple() && store->getValueOperand()->getType() ==
+                                slot->getAllocatedType())
+                            stores.push_back(store);
+                    }
+                }
+                // Require full direct accesses and a defining store before every load.
+                if (loads.empty() || loads.size() + stores.size() != slot->getNumUses() ||
+                        !llvm::any_of(stores, [&](const auto* store)
+                {
+                    return llvm::all_of(loads, [&](const auto* load)
+                    {
+                        return dominance.dominates(store, load);
+                    });
+                }))
+                    continue;
+
+                llvm::IRBuilder<> atSlot(slot);
+                auto* shadow = atSlot.CreateAlloca(slot->getAllocatedType(),
+                                                   slot->getAddressSpace(), nullptr, "ae.stack");
+                shadows.push_back(shadow);
+                auto* always = llvm::ConstantInt::getTrue(module.getContext());
+                for (auto* store : stores)
+                {
+                    auto* rhs = store->getValueOperand();
+                    auto* version = llvm::SelectInst::Create(always, rhs, rhs,
+                                        "ae.stack.write", store);
+                    stackVersionInstructions.insert(version);
+                    versionedStackStores.insert(store);
+                    llvm::IRBuilder<>(store).CreateStore(version, shadow);
+                }
+                for (auto* load : loads)
+                {
+                    auto* value = llvm::IRBuilder<>(load).CreateLoad(load->getType(), shadow);
+                    auto* reader = llvm::SelectInst::Create(always, value, value,
+                                       "ae.stack.read", load);
+                    readers.emplace_back(load, reader);
+                }
+            }
+            if (shadows.empty())
+                continue;
+
+            // Promote the shadow slots only. Existing accesses remain in the
+            // program for address transfer and query enumeration.
+            slotCount += shadows.size();
+            llvm::PromoteMemToReg(shadows, dominance);
+            for (auto [load, reader] : readers)
+            {
+                stackLoadVersions.emplace(load, reader->getTrueValue());
+                reader->eraseFromParent();
+            }
+            for (BasicBlock& block : function)
+                for (auto& phi : block.phis())
+                    if (!existingPhis.count(&phi))
+                    {
+                        if (!phi.hasName())
+                            phi.setName("ae.stack.phi");
+                        stackVersionInstructions.insert(&phi);
+                        ++phiCount;
+                    }
+        }
+    const auto seconds = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - start).count();
+    if (std::getenv("SVF_AE_PHASE_STATS"))
+        SVFUtil::outs() << "AE_DUET_MEMORY_SSA slots=" << slotCount
+                        << " loads=" << stackLoadVersions.size()
+                        << " stores=" << versionedStackStores.size()
+                        << " phis=" << phiCount << " wall_s=" << seconds << '\n';
 }
 
 void LLVMModuleSet::initializeSemanticOrigins()
@@ -296,6 +418,9 @@ void LLVMModuleSet::build()
 
     if(preProcessed==false)
         prePassSchedule();
+
+    if (Options::AEDuetMemorySSA())
+        buildStackMemoryVersions();
 
     initializeSemanticOrigins();
     buildFunToFunMap();

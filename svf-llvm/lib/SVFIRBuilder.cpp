@@ -1132,7 +1132,10 @@ void SVFIRBuilder::visitLoadInst(LoadInst &inst)
     if (NodeID fieldZero = getDirectAccessFieldZeroValVar(inst.getPointerOperand(), loadedTy))
         src = fieldZero;
 
-    addLoadEdge(src, dst);
+    const auto& versions = llvmModuleSet()->stackLoadVersions;
+    const auto version = versions.find(&inst);
+    addLoadEdge(src, dst, version == versions.end() ? nullptr :
+                pag->getValVar(getValueNode(version->second)));
 }
 
 /*!
@@ -1153,7 +1156,7 @@ void SVFIRBuilder::visitStoreInst(StoreInst &inst)
 
     NodeID src = getValueNode(inst.getValueOperand());
 
-    addStoreEdge(src, dst);
+    addStoreEdge(src, dst, llvmModuleSet()->versionedStackStores.count(&inst));
 
 }
 
@@ -1267,6 +1270,11 @@ void SVFIRBuilder::visitSelectInst(SelectInst &inst)
 
     NodeID dst = getValueNode(&inst);
     NodeID src1 = getValueNode(inst.getTrueValue());
+    if (llvmModuleSet()->stackVersionInstructions.count(&inst))
+    {
+        addCopyEdge(src1, dst, CopyStmt::COPYVAL);
+        return;
+    }
     NodeID src2 = getValueNode(inst.getFalseValue());
     NodeID cond = getValueNode(inst.getCondition());
     /// Two operands have same incoming basic block, both are the current BB

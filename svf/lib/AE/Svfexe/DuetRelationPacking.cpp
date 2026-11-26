@@ -249,11 +249,16 @@ RelationPacking StatementRelationPacking::packDuet(const std::vector<Variable>& 
         if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(statement))
         {
             addValue(event, load->getLHSVar());
-            addContents(event, load->getRHSVar());
+            if (const auto* version = load->memoryVersion())
+                addValue(event, version);
+            else
+                addContents(event, load->getRHSVar());
             kind = "load";
         }
         else if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement))
         {
+            if (store->hasMemoryVersion())
+                continue; // Its SSA definition is visited as a copy.
             addContents(event, store->getLHSVar());
             const auto* rhs = store->getRHSVar();
             const auto& definitions = rhs->getInEdges();
@@ -262,7 +267,7 @@ RelationPacking StatementRelationPacking::packDuet(const std::vector<Variable>& 
             const auto* loadNode = load ? load->getICFGNode() : nullptr;
             // Preserve a source-level content-to-content copy when the two
             // instructions are adjacent and the load has no other successor.
-            if (loadNode && loadNode->getOutEdges().size() == 1 &&
+            if (loadNode && !load->memoryVersion() && loadNode->getOutEdges().size() == 1 &&
                     (*loadNode->getOutEdges().begin())->getDstNode() == store->getICFGNode())
             {
                 addContents(event, load->getRHSVar());

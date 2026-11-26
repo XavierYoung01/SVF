@@ -691,6 +691,9 @@ StatementPackingDemand StatementRelationPacking::selectDemand(
             if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement))
                 for (const auto* size : address->getArrSize())
                     pendingValues.push_back(size);
+            if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(statement))
+                if (const auto* version = load->memoryVersion())
+                    pendingValues.push_back(version);
             if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
                 for (u32_t index = 0; index < phi->getOpVarNum(); ++index)
                     pendingNodes.push_back(phi->getOpICFGNode(index));
