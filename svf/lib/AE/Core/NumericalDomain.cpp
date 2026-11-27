@@ -2999,9 +2999,22 @@ void BoxDomain::forget(Variable variable)
 
 void BoxDomain::project(const std::vector<Variable>& retained)
 {
-    const std::set<Variable> keep(retained.begin(), retained.end());
-    for (Variable variable : constrainedVariables())
-        if (keep.count(variable) == 0)
+    const auto variables = constrainedVariables();
+    if (variables.empty())
+        return;
+
+    // Sparse replay projects many summaries onto the same sorted scope.
+    // Build a sorted copy only for callers that supply an unordered scope.
+    std::vector<Variable> sorted;
+    const std::vector<Variable>* keep = &retained;
+    if (!std::is_sorted(retained.begin(), retained.end()))
+    {
+        sorted = retained;
+        std::sort(sorted.begin(), sorted.end());
+        keep = &sorted;
+    }
+    for (Variable variable : variables)
+        if (!std::binary_search(keep->begin(), keep->end(), variable))
             forget(variable);
 }
 
