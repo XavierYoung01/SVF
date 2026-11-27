@@ -218,7 +218,7 @@ void LLVMModuleSet::buildStackMemoryVersions()
 
 void LLVMModuleSet::initializeSemanticOrigins()
 {
-    if (Options::AEPostCheckFile().empty()) return;
+    if (Options::AEPostCheckFile().empty() && Options::AEQueryLedgerFile().empty()) return;
     std::set<std::string> origins;
     for (Module& module : modules)
     {
@@ -254,7 +254,7 @@ std::string LLVMModuleSet::functionSemanticOrigin(const Function* function) cons
 
 void LLVMModuleSet::attachSemanticSites(ICFG* graph)
 {
-    if (Options::AEPostCheckFile().empty()) return;
+    if (Options::AEPostCheckFile().empty() && Options::AEQueryLedgerFile().empty()) return;
     graph->getGlobalICFGNode()->setSemanticSite(semanticModuleNamespace + "global");
     for (Module& module : modules)
         for (const Function& function : module)
@@ -1005,7 +1005,7 @@ void LLVMModuleSet::buildFunToFunMap()
         Function* clonedFunction = Function::Create(extFunToClone->getFunctionType(),
             Function::ExternalLinkage,
             extFunToClone->getName());
-        if (!Options::AEPostCheckFile().empty())
+        if (!Options::AEPostCheckFile().empty() || !Options::AEQueryLedgerFile().empty())
             functionOrigins[clonedFunction] = functionSemanticOrigin(extFunToClone);
         // Map the arguments of the new function to the arguments of extFunToClone
         llvm::ValueToValueMapTy valueMap;

@@ -175,6 +175,9 @@ public:
     static AbstractInterpretation& getAEInstanceWithPacking(PackingProvider provider);
     static bool usesPackSSA();
     static bool usesOnDemand();
+    /// Called after a successful Box child in production mode, before building
+    /// the parent's frontend. Publish the child's ledger if it has no May.
+    static bool publishSettledBoxQueries();
     AENumericalDomain numericalDomain() const;
     AESparsity sparsity() const;
     AERelationalPolicy relationalPolicy() const;
@@ -760,7 +763,10 @@ protected:
 
     Map<std::string, QueryRecord> queryLedger_;
     CertifiedQueries boxQueries_;
+    Set<NodeID> boxDemandNodes_;
     bool strictQueryCoverage() const;
+    bool keepIterationQueries() const;
+    bool shouldEvaluateQueries(const ICFGNode* node) const;
     std::string queryLedgerPath() const;
     CertifiedQueries readCertifiedQueries(const std::string& path, bool sameRun,
         std::vector<StatementPackingQuery>* demands = nullptr) const;

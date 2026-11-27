@@ -55,12 +55,17 @@ void runBoxPass(const std::vector<char*>& arguments)
     const auto post = Options::AEPostCheckFile();
     if (!std::filesystem::create_directory(ledger + ".box-may-run"))
         throw std::runtime_error("Box-May requires a fresh output path: " + ledger);
-    const std::vector<std::string> outputs = {
+    std::vector<std::string> outputs = {
         ledger, ledger + ".partial", ledger + ".box",
         ledger + ".box.iterations.tsv", ledger + ".box.recheck.tsv",
         ledger + ".octagon", ledger + ".octagon.iterations.tsv",
-        ledger + ".octagon.recheck.tsv", post, post + ".box"
+        ledger + ".octagon.recheck.tsv"
     };
+    if (!post.empty())
+    {
+        outputs.push_back(post);
+        outputs.push_back(post + ".box");
+    }
     for (std::size_t index = 0; index < outputs.size(); ++index)
     {
         const auto path = std::filesystem::weakly_canonical(outputs[index]);
@@ -77,7 +82,9 @@ void runBoxPass(const std::vector<char*>& arguments)
     const auto boxPost = "-ae-post-check=" + post + ".box";
     std::vector<llvm::StringRef> child{executable, "-ae-domain=box",
         "-ae-relational-policy=whole", "-ae-sparsity=sparse",
-        "-ae-verify-query-coverage", boxLedger, boxPost};
+        "-ae-verify-query-coverage", boxLedger};
+    if (!post.empty())
+        child.push_back(boxPost);
     for (std::size_t index = 1; index < arguments.size(); ++index)
     {
         const llvm::StringRef argument(arguments[index]);
@@ -118,10 +125,8 @@ void runBoxPass(const std::vector<char*>& arguments)
     }
     SVFUtil::outs() << '\n';
     if (code != 0)
-        throw std::runtime_error("certified Box pass failed (exit " +
+        throw std::runtime_error("Box pass failed (exit " +
                                  std::to_string(code) + "): " + error);
-    SVFUtil::outs() << "AE_BOX_MAY phase=octagon\n";
-    SVFUtil::outs().flush();
 }
 
 } // namespace
@@ -169,10 +174,9 @@ int main(int argc, char** argv)
     if (Options::AERelationalPolicy() == AbstractInterpretation::DuetPackedRelational &&
             (Options::AEDomain() != AbstractInterpretation::Octagon ||
              Options::AESparsity() != AbstractInterpretation::Sparse ||
-             Options::AEPostCheckFile().empty() ||
              std::getenv("SVF_AE_SINGLETON_PACKS")))
     {
-        std::cerr << "ae: duet12 requires sparse Octagon with Post checking\n";
+        std::cerr << "ae: duet12 requires sparse Octagon\n";
         return 2;
     }
 
@@ -187,20 +191,20 @@ int main(int argc, char** argv)
             (Options::AEDomain() != AbstractInterpretation::Octagon ||
              Options::AESparsity() != AbstractInterpretation::Dense ||
              Options::AEQueryLedgerFile().empty() || Options::AEQueryInputID().empty() ||
-             Options::AEPostCheckFile().empty() || std::getenv("SVF_AE_SINGLETON_PACKS")))
+             std::getenv("SVF_AE_SINGLETON_PACKS")))
     {
-        std::cerr << "ae: spe17-pack requires dense Octagon, a query inventory and Post checking\n";
+        std::cerr << "ae: spe17-pack requires dense Octagon and a query inventory\n";
         return 2;
     }
 
     const bool guided = AbstractInterpretation::usesOnDemand();
     if (guided || Options::AEVerifyQueryCoverage())
     {
-        if (Options::AEQueryLedgerFile().empty() || Options::AEPostCheckFile().empty() ||
+        if (Options::AEQueryLedgerFile().empty() ||
                 Options::AEQueryInputID().empty() || std::getenv("SVF_AE_SKIP_POST_CHECK") ||
                 std::getenv("SVF_AE_PACK_ONLY"))
         {
-            std::cerr << "ae: query certification requires a ledger, input ID and Post replay\n";
+            std::cerr << "ae: query coverage requires a ledger and input ID with normal execution\n";
             return 2;
         }
     }
@@ -224,6 +228,21 @@ int main(int argc, char** argv)
         try
         {
             runBoxPass(arguments);
+            if (Options::AEPostCheckFile().empty())
+            {
+                const auto start = std::chrono::steady_clock::now();
+                const bool settled = AbstractInterpretation::publishSettledBoxQueries();
+                if (std::getenv("SVF_AE_PHASE_STATS"))
+                    SVFUtil::outs() << "AE_BOX_MAY_PEEK_SECONDS " <<
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << '\n';
+                if (settled)
+                {
+                    SVFUtil::outs() << "AE_BOX_MAY status=skipped-octagon may=0\n";
+                    return 0;
+                }
+            }
+            SVFUtil::outs() << "AE_BOX_MAY phase=octagon\n";
+            SVFUtil::outs().flush();
         }
         catch (const std::exception& error)
         {
@@ -232,6 +251,7 @@ int main(int argc, char** argv)
         }
     }
 
+    const auto frontendStart = std::chrono::steady_clock::now();
     LLVMModuleSet::getLLVMModuleSet()->buildSVFModule(modules);
     SVFIRBuilder builder;
     SVFIR* pag = builder.build();
@@ -239,6 +259,9 @@ int main(int argc, char** argv)
     builder.updateCallGraph(ander->getCallGraph());
 
     registerImpactSourceVariables();
+    if (std::getenv("SVF_AE_PHASE_STATS"))
+        SVFUtil::outs() << "AE_FRONTEND_SECONDS " <<
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - frontendStart).count() << '\n';
 
     AbstractInterpretation& ae = AbstractInterpretation::getAEInstance();
     if (Options::BufferOverflowCheck())

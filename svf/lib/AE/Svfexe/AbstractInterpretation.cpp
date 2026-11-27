@@ -45,6 +45,7 @@
 #include "Util/Options.h"
 #include "Util/WorkList.h"
 #include "WPA/Andersen.h"
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -56,6 +57,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
 
@@ -194,8 +196,9 @@ void AbstractInterpretation::handleGlobalNode()
                     blackHoleAddressSet(), node);
     // Global initialization executes once. Its GEP properties must not be
     // left as Unreachable merely because no ordinary ICFG visitor runs here.
-    for (auto& detector : detectors)
-        detector->detect(node);
+    if (keepIterationQueries())
+        for (auto& detector : detectors)
+            detector->detect(node);
 }
 
 void AbstractInterpretation::initializeObjectValue(
@@ -588,34 +591,42 @@ void AbstractInterpretation::runOnModule()
         stat->performStat();
     const PhaseClock::time_point queryReportStart = PhaseClock::now();
     const auto queryReportCpu = std::clock();
-    for (auto& detector : detectors)
-        detector->reportBug();
+    if (keepIterationQueries())
+        for (auto& detector : detectors)
+            detector->reportBug();
     writeQueryLedger();
     querySeconds += secondsSince(queryReportStart);
     queryCpu += cpuSince(queryReportCpu);
     const PhaseClock::time_point postStart = PhaseClock::now();
     const auto postCpu = std::clock();
-    if (octagonProfile)
+    if (octagonProfile && postCheckEnabled())
         SVF::OctagonDomain::beginWorkMeasurement();
     verifyPostFixpoint();
+    const double postSeconds = secondsSince(postStart);
+    const double postCpuSeconds = cpuSince(postCpu);
+    if (octagonProfile && postCheckEnabled())
+        reportOctagonWork("post");
+    const auto ledgerStart = PhaseClock::now();
     if (usesBuiltInOnDemand())
     {
-        const auto relational = readCertifiedQueries(queryLedgerPath(), true);
-        writeBoxMayLedger(&relational);
+        if (postCheckEnabled())
+        {
+            const auto relational = readCertifiedQueries(queryLedgerPath(), true);
+            writeBoxMayLedger(&relational);
+        }
         SVFUtil::outs() << "AE_BOX_MAY status=complete\n";
     }
-    else if (strictQueryCoverage())
+    else if (strictQueryCoverage() && postCheckEnabled())
         readCertifiedQueries(queryLedgerPath(), true);
-    const double postSeconds = secondsSince(postStart);
-    if (octagonProfile)
-        reportOctagonWork("post");
+    const double ledgerSeconds = secondsSince(ledgerStart);
     if (phaseStats)
         SVFUtil::outs() << std::defaultfloat << std::setprecision(9)
                         << "AE_PHASE_TIMES ai_s=" << solveSeconds
                         << " query_s=" << querySeconds
                         << " post_s=" << postSeconds
                         << " ai_cpu_s=" << solveCpu << " query_cpu_s=" << queryCpu
-                        << " post_cpu_s=" << cpuSince(postCpu) << '\n';
+                        << " post_cpu_s=" << postCpuSeconds
+                        << " ledger_s=" << ledgerSeconds << '\n';
     // L4 export runs only after every timed phase has been reported, so it
     // cannot change packing, analysis, query or Post timings.
     if (const char* invariantPath = std::getenv("SVF_AE_L4_STATES"))
@@ -780,6 +791,17 @@ bool AbstractInterpretation::strictQueryCoverage() const
     return Options::AEVerifyQueryCoverage() || usesBuiltInOnDemand();
 }
 
+bool AbstractInterpretation::keepIterationQueries() const
+{
+    return !strictQueryCoverage() || postCheckEnabled();
+}
+
+bool AbstractInterpretation::shouldEvaluateQueries(const ICFGNode* node) const
+{
+    // A nonempty filter is installed only for a guided run without Post.
+    return boxDemandNodes_.empty() || boxDemandNodes_.count(node->getId());
+}
+
 std::string AbstractInterpretation::queryLedgerPath() const
 {
     return Options::AEQueryLedgerFile() + (usesBuiltInOnDemand() ? ".octagon" : "");
@@ -934,7 +956,8 @@ void AbstractInterpretation::writeQueryLedger()
 {
     if (!queryLedgerEnabled())
         return;
-    writeQueryLedgerTo(queryLedgerPath() + ".iterations.tsv");
+    if (keepIterationQueries())
+        writeQueryLedgerTo(queryLedgerPath() + ".iterations.tsv");
     // Iteration history can retain a May from before pointer/size widening.
     // Report the converged solver states; Post reconstructs them independently.
     recheckQueriesOnFinalStates(abstractTrace_, queryLedgerPath(), true);
@@ -945,7 +968,10 @@ void AbstractInterpretation::recheckQueriesOnFinalStates(
 {
     if (!queryLedgerEnabled())
         return;
-    const Map<std::string, QueryRecord> saved = queryLedger_;
+    const bool keepIterations = keepIterationQueries();
+    Map<std::string, QueryRecord> saved;
+    if (keepIterations)
+        saved = queryLedger_;
     for (auto& [key, record] : queryLedger_)
     {
         (void)key;
@@ -986,10 +1012,14 @@ void AbstractInterpretation::recheckQueriesOnFinalStates(
             }
         for (const ICFGNode* node : nodes)
         {
+            const bool evaluate = shouldEvaluateQueries(node);
+            if (pass == 1 && !evaluate)
+                continue;
             if ((readSolverStates ? state(node) : finals.at(node)).isBottom())
                 continue;
-            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
-                recordReachedAssertion(call);
+            if (pass == 1 || keepIterations)
+                if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+                    recordReachedAssertion(call);
             for (auto& detector : fresh)
                 if (pass == 0)
                     detector->prepare(node);
@@ -1004,18 +1034,79 @@ void AbstractInterpretation::recheckQueriesOnFinalStates(
         {
             const auto* node = icfg->getICFGNode(record.icfgNode);
             const auto found = finals.find(node);
-            if (!record.observed && found != finals.end() &&
+            if (shouldEvaluateQueries(node) && !record.observed && found != finals.end() &&
                     !(readSolverStates ? state(node) : found->second).isBottom())
                 throw std::runtime_error("reachable AE query has no observation: " + key);
         }
     recheckStates_ = nullptr;
+    if (!keepIterations)
+        for (auto& detector : fresh)
+            detector->reportBug();
     writeQueryLedgerTo(path);
-    queryLedger_ = saved;
+    if (keepIterations)
+        queryLedger_ = std::move(saved);
 }
 
 static constexpr const char* queryLedgerHeader =
     "query_id\tinput_id\tdetector\tfunction\tsource_location\t"
     "icfg_node\toperand\tquery_kind\toutcome\treason\tsemantic_site";
+
+using QueryLedgerFields = std::array<std::string_view, 11>;
+
+static bool splitQueryLedgerRow(std::string_view line, QueryLedgerFields& fields)
+{
+    for (std::size_t i = 0; i + 1 < fields.size(); ++i)
+    {
+        const auto tab = line.find('\t');
+        if (tab == std::string_view::npos)
+            return false;
+        fields[i] = line.substr(0, tab);
+        line.remove_prefix(tab + 1);
+    }
+    fields.back() = line;
+    return line.find('\t') == std::string_view::npos;
+}
+
+bool AbstractInterpretation::publishSettledBoxQueries()
+{
+    const auto path = Options::AEQueryLedgerFile();
+    std::ifstream box(path + ".box");
+    std::string line;
+    if (!std::getline(box, line) || line != queryLedgerHeader)
+        throw std::runtime_error("invalid Box query ledger header");
+
+    // The child checked query coverage and completed its final-state evaluation.
+    // Scan for residual queries before constructing the corresponding parent IR.
+    const auto rowsStart = box.tellg();
+    while (std::getline(box, line))
+    {
+        QueryLedgerFields fields;
+        if (!splitQueryLedgerRow(line, fields))
+            throw std::runtime_error("invalid Box query ledger row");
+        const auto outcome = fields[8];
+        if (outcome == "May")
+            return false;
+        if (outcome != "Safe" && outcome != "Unreachable" && outcome != "Unsupported")
+            throw std::runtime_error("invalid Box query ledger outcome");
+    }
+    if (box.bad())
+        throw std::runtime_error("failed to read Box query ledger");
+
+    const auto staging = path + ".partial";
+    std::ofstream output(staging, std::ios::out | std::ios::trunc);
+    output << queryLedgerHeader << "\torigin\n";
+    box.clear();
+    box.seekg(rowsStart);
+    if (!box)
+        throw std::runtime_error("failed to reopen Box query ledger rows");
+    while (std::getline(box, line))
+        output << line << "\tBox\n";
+    output.close();
+    if (!output || box.bad())
+        throw std::runtime_error("failed to publish settled Box query ledger: " + path);
+    std::filesystem::rename(staging, path);
+    return true;
+}
 
 std::vector<std::string> AbstractInterpretation::queryIdentityFields(
     const QueryRecord& record) const
@@ -1034,6 +1125,35 @@ std::vector<std::string> AbstractInterpretation::queryIdentityFields(
 
 void AbstractInterpretation::writeQueryLedgerTo(const std::string& path) const
 {
+    const auto writeRow = [&](std::ostream& output, const QueryRecord& record,
+                              const std::vector<std::string>& fields)
+    {
+        for (std::size_t index = 0; index < 8; ++index)
+            output << fields[index] << '\t';
+        output << queryOutcomeName(record.outcome) << '\t'
+               << escapeQueryField(
+                   record.outcome == QueryOutcome::Unreachable && record.reason.empty()
+                   ? "not reached from configured analysis entries" : record.reason)
+               << '\t' << fields.back();
+    };
+    if (!boxDemandNodes_.empty())
+    {
+        CertifiedQueries refined;
+        for (const auto& [key, record] : queryLedger_)
+        {
+            (void)key;
+            if (!boxDemandNodes_.count(record.icfgNode))
+                continue;
+            const auto fields = queryIdentityFields(record);
+            if (boxQueries_.at(fields.front()).outcome != "May")
+                continue;
+            std::ostringstream row;
+            writeRow(row, record, fields);
+            refined.emplace(fields.front(), CertifiedQuery{row.str(), queryOutcomeName(record.outcome)});
+        }
+        writeBoxMayLedger(&refined);
+        return;
+    }
     std::ofstream output(path, std::ios::out | std::ios::trunc);
     if (!output)
         throw std::runtime_error("cannot open AE query ledger: " + path);
@@ -1054,15 +1174,8 @@ void AbstractInterpretation::writeQueryLedgerTo(const std::string& path) const
     });
     for (const auto* record : records)
     {
-        const auto fields = queryIdentityFields(*record);
-        for (std::size_t index = 0; index < 8; ++index)
-            output << fields[index] << '\t';
-        output << queryOutcomeName(record->outcome) << '\t'
-               << escapeQueryField(
-                   record->outcome == QueryOutcome::Unreachable &&
-                   record->reason.empty()
-                   ? "not reached from configured analysis entries"
-                   : record->reason) << '\t' << fields.back() << '\n';
+        writeRow(output, *record, queryIdentityFields(*record));
+        output << '\n';
     }
     output.close();
     if (!output)
@@ -1100,37 +1213,34 @@ AbstractInterpretation::CertifiedQueries AbstractInterpretation::readCertifiedQu
         CertifiedQueries result;
         while (std::getline(input, line))
         {
-            std::vector<std::string> fields;
-            std::istringstream row(line);
-            std::string field;
-            while (std::getline(row, field, '\t'))
-                fields.push_back(field);
-            if (fields.size() != 11)
+            QueryLedgerFields fields;
+            if (!splitQueryLedgerRow(line, fields) || fields.back().empty())
                 throw invalid("malformed row");
-            const auto found = expected.find(fields[0]);
+            std::string id(fields[0]);
+            const auto found = expected.find(id);
             if (found == expected.end())
-                throw invalid("unexpected query " + fields[0]);
+                throw invalid("unexpected query " + id);
             const auto& identity = found->second.fields;
             for (std::size_t index = 1; index < 8; ++index)
                 if ((sameRun || (index != 5 && index != 6)) &&
                         fields[index] != identity[index])
-                    throw invalid("mismatched query metadata " + fields[0]);
+                    throw invalid("mismatched query metadata " + id);
             if (fields[10] != identity.back() ||
                     (fields[8] != "Safe" && fields[8] != "May" &&
                      fields[8] != "Unreachable" && fields[8] != "Unsupported"))
-                throw invalid("invalid site or outcome for " + fields[0]);
-            if (!result.emplace(fields[0], CertifiedQuery{line, fields[8]}).second)
-                throw invalid("duplicate query " + fields[0]);
+                throw invalid("invalid site or outcome for " + id);
+            if (!result.emplace(std::move(id), CertifiedQuery{line, std::string(fields[8])}).second)
+                throw invalid("duplicate query " + found->first);
         }
         if (input.bad() || result.size() != expected.size())
             throw invalid("incomplete query inventory");
         return result;
     };
     const auto ledger = read(path);
-    const auto rechecked = read(path + ".recheck.tsv");
+    const auto rechecked = postCheckEnabled() ? read(path + ".recheck.tsv") : CertifiedQueries{};
     for (const auto& [id, query] : ledger)
     {
-        if (query.outcome != rechecked.at(id).outcome)
+        if (postCheckEnabled() && query.outcome != rechecked.at(id).outcome)
             throw std::runtime_error("independent final reevaluation disagrees: " + id);
         if (demands && query.outcome == "May")
         {
@@ -1164,9 +1274,14 @@ void AbstractInterpretation::writeBoxMayLedger(const CertifiedQueries* relationa
 bool AbstractInterpretation::prepareBoxMayDemand(std::vector<StatementPackingQuery>& demands)
 {
     boxQueries_ = readCertifiedQueries(Options::AEQueryLedgerFile() + ".box", false, &demands);
-    writeBoxMayLedger(nullptr);
+    if (postCheckEnabled() || demands.empty())
+        writeBoxMayLedger(nullptr);
+    else
+        for (const auto& demand : demands)
+            boxDemandNodes_.insert(demand.node->getId());
     if (!demands.empty())
-        SVFUtil::outs() << "AE_BOX_MAY status=box-certified may=" << demands.size() << '\n';
+        SVFUtil::outs() << "AE_BOX_MAY status=" << (postCheckEnabled() ? "box-certified" : "box-ready")
+                        << " may=" << demands.size() << '\n';
     else
         SVFUtil::outs() << "AE_BOX_MAY status=skipped-octagon may=0\n";
     SVFUtil::outs().flush();
@@ -1500,10 +1615,9 @@ AbstractInterpretation& AbstractInterpretation::getAEInstanceImpl(PackingProvide
                     (Options::AERelationalPolicy() != SyntaxPackedRelational &&
                      Options::AERelationalPolicy() != ClosurePackedRelational &&
                      Options::AERelationalPolicy() != ImpactPackedRelational &&
-                     Options::AERelationalPolicy() != DuetPackedRelational) ||
-                    Options::AEPostCheckFile().empty())
+                     Options::AERelationalPolicy() != DuetPackedRelational))
             {
-                assert(false && "oh-packed requires native octagon, syntax/closure/impact packs, Post checking");
+                assert(false && "oh-packed requires a supported native Octagon packing policy");
                 std::abort();
             }
             return new OhPackedAbstractInterpretation();
@@ -2309,13 +2423,15 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     // Handle call sites
     if (const CallICFGNode* callNode = SVFUtil::dyn_cast<CallICFGNode>(node))
     {
-        recordReachedAssertion(callNode);
+        if (keepIterationQueries())
+            recordReachedAssertion(callNode);
         handleCallSite(callNode);
     }
 
     // Run detectors
-    for (auto& detector : detectors)
-        detector->detect(node);
+    if (keepIterationQueries())
+        for (auto& detector : detectors)
+            detector->detect(node);
 
     finalizeAbstractState(node);
     // Track this node as analyzed (for coverage statistics across all entry
