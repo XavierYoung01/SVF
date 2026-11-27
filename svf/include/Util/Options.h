@@ -261,6 +261,7 @@ public:
     static const Option<bool> AEClosureBoxMay;
     static const Option<bool> AEOnDemand;
     static const Option<bool> AEDuetMemorySSA;
+    static const Option<bool> AEReuseBoxTransfers;
     static const Option<bool> AEVerifyQueryCoverage;
     static const Option<bool> AEImpactQueryComponents;
     static const OptionMap<u32_t> AERelationalCallPolicy;

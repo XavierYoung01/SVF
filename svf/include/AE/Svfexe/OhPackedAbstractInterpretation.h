@@ -22,6 +22,7 @@
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Core/PackedRelationalDomain.h"
 #include "AE/Svfexe/PackSSA.h"
+#include <array>
 #include <map>
 #include <set>
 
@@ -37,6 +38,7 @@ public:
     void runOnModule() override;
 protected:
     void initializeExecutionPolicy() override;
+    bool replaySingleton(const ICFGNode*) override;
     void beginAbstractState(const ICFGNode*) override;
     void recordIncomingAbstractState(const ICFGEdge*, const State&) override;
     void finalizeAbstractState(const ICFGNode*) override;
@@ -63,6 +65,18 @@ private:
     mutable std::size_t peakReadCacheNodes_ = 0;
     std::map<const ICFGNode*, unsigned> active_;
     std::set<const ICFGNode*> expanded_;
+    struct ReplaySite
+    {
+        const ICFGNode* predecessor;
+        SVF::Variable output;
+        std::array<std::optional<SVF::Variable>, 2> operands;
+        BoxTransferReplay transfer;
+        SVF::Interval outputInterval;
+    };
+    Map<const ICFGNode*, ReplaySite> replaySites_;
+    std::size_t replayed_ = 0, replayInputMisses_ = 0, replayStateMisses_ = 0, shadowEqual_ = 0;
+    std::size_t replayedNullComparisons_ = 0;
+    bool verifyReplay_ = false;
     std::size_t restored_ = 0, omittedChecks_ = 0, edgeChecks_ = 0;
     double graphSeconds_ = 0;
     State reconstruct(const ICFGNode*) const;
@@ -72,5 +86,6 @@ private:
     void compactBorrowed();
     void invalidateReadCache();
     void checkCacheInvalidation();
+    void initializeBoxReplay(const SVF::PackedRelationalDomain&);
 };
 }

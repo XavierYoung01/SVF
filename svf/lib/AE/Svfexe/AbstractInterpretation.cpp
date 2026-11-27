@@ -462,9 +462,19 @@ void AbstractInterpretation::runOnModule()
     // Published policies leave fields outside the frozen family in Box.
     if (numericalDomain() != AENumericalDomain::Box && !lateFieldsUseBox)
         adapter_.freezeRuntimeFields();
+    recordBoxTransfers_ = Options::AEReuseBoxTransfers() && numericalDomain() == Box;
     analyse();
     const double solveSeconds = secondsSince(solveStart);
     const double solveCpu = cpuSince(solveCpuStart);
+    if (recordBoxTransfers_)
+    {
+        recordBoxTransfers_ = false;
+        const auto exportStart = PhaseClock::now();
+        BoxTransferReplay::write(recordedBoxTransfers_);
+        SVFUtil::outs() << "AE_BOX_REPLAY_EXPORT sites=" << recordedBoxTransfers_.size()
+                        << " wall_s=" << secondsSince(exportStart) << '\n';
+        recordedBoxTransfers_.clear();
+    }
     if (octagonProfile)
         reportOctagonWork("solve");
     if (phaseStats && sparsity() == AbstractInterpretation::Dense)
@@ -2485,6 +2495,8 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
                     SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
         {
             const ICFGNode* node = singleton->getICFGNode();
+            if (replaySingleton(node))
+                continue;
             if (mergeStatesFromPredecessors(node))
             {
                 handleICFGNode(node);
@@ -3816,6 +3828,8 @@ void AbstractInterpretation::updateStateOnBinary(const BinaryOPStmt* binary)
         : SVF::Interval::top();
     const bool intervalProvesNoIntegerWrap =
         integerType && !result.isBottom() && result.isSubsetOf(typeRange);
+    if (recordBoxTransfers_)
+        BoxTransferReplay::record(recordedBoxTransfers_, *binary, lhs, rhs, result);
     std::optional<SVF::LinearExpression> affine;
     SVF::Interval relationalResult = SVF::Interval::top();
 
@@ -3932,6 +3946,31 @@ void AbstractInterpretation::updateStateOnBinary(const BinaryOPStmt* binary)
     updateInterval(binary->getRes(), result, node);
 }
 
+bool AbstractInterpretation::mayContainUnknownAddress(const SVF::AddressSet& addresses) const
+{
+    if (!addresses.isFinite())
+        return true;
+    return std::any_of(addresses.begin(), addresses.end(), [&](SVF::Location location)
+    {
+        const ObjVar* object = objectAt(location);
+        const BaseObjVar* base = object ? svfir->getBaseObject(object->getId()) : nullptr;
+        return base && base->isBlackHoleObj();
+    });
+}
+
+BoxTransferReplay::Nullness AbstractInterpretation::nullnessForComparison(
+    const SVF::AddressSet& addresses) const
+{
+    if (addresses.isBottom() || mayContainUnknownAddress(addresses))
+        return BoxTransferReplay::Unknown;
+    if (addresses.isSingleton() && addresses.begin()->isNull())
+        return BoxTransferReplay::Null;
+    if (std::none_of(addresses.begin(), addresses.end(),
+                    [](SVF::Location location) { return location.isNull(); }))
+        return BoxTransferReplay::NonNull;
+    return BoxTransferReplay::Unknown;
+}
+
 void AbstractInterpretation::updateStateOnCmp(const CmpStmt* cmp)
 {
     const ICFGNode* node = cmp->getICFGNode();
@@ -3978,21 +4017,8 @@ void AbstractInterpretation::updateStateOnCmp(const CmpStmt* cmp)
     }
     else if (addressComparison)
     {
-        const auto containsBlackHole = [&](const SVF::AddressSet& addresses)
-        {
-            if (!addresses.isFinite())
-                return true;
-            return std::any_of(addresses.begin(), addresses.end(),
-                               [&](SVF::Location location)
-            {
-                const ObjVar* object = objectAt(location);
-                const BaseObjVar* base = object
-                                         ? svfir->getBaseObject(object->getId()) : nullptr;
-                return base && base->isBlackHoleObj();
-            });
-        };
-        const bool unknownAddress = containsBlackHole(lhsAddresses) ||
-                                    containsBlackHole(rhsAddresses);
+        const bool unknownAddress = mayContainUnknownAddress(lhsAddresses) ||
+                                    mayContainUnknownAddress(rhsAddresses);
         const bool exact = lhsAddresses.isSingleton() &&
                            rhsAddresses.isSingleton() && !unknownAddress;
         const bool disjoint = lhsAddresses.isFinite() &&
@@ -4180,6 +4206,11 @@ void AbstractInterpretation::updateStateOnCmp(const CmpStmt* cmp)
                 << " rhs_var=" << cmp->getOpVar(1)->getId()
                 << " rhs=" << rhsAddresses.toString()
                 << " result=" << result.toString() << '\n';
+    if (recordBoxTransfers_ && addressComparison)
+        if (const auto* operand = BoxTransferReplay::comparedWithNull(*cmp))
+            BoxTransferReplay::recordNullComparison(recordedBoxTransfers_, *cmp,
+                nullnessForComparison(operand == cmp->getOpVar(0) ? lhsAddresses : rhsAddresses),
+                result);
     updateInterval(cmp->getRes(), result, node);
 }
 

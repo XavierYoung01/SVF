@@ -845,6 +845,8 @@ const Option<bool> Options::AEOnDemand(
     "ae-ondemand", "Run certified sparse Box and retain entire packs for residual May queries.", false);
 const Option<bool> Options::AEDuetMemorySSA(
     "ae-duet-memory-ssa", "Use SSA memory versions for direct integer stack accesses in DUET.", false);
+const Option<bool> Options::AEReuseBoxTransfers(
+    "ae-reuse-box-transfers", "Reuse matching scalar Box transfers in Box-guided DUET.", false);
 const Option<bool> Options::AEVerifyQueryCoverage(
     "ae-verify-query-coverage", "Require complete query observations and independent final reevaluation.", false);
 const Option<bool> Options::AEImpactQueryComponents(

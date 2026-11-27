@@ -38,6 +38,7 @@
 #include "AE/Svfexe/AEStat.h"
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/AbsExtAPI.h"
+#include "AE/Svfexe/BoxTransferReplay.h"
 #include "AE/Svfexe/PackingInput.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "Graphs/CallGraph.h"
@@ -427,6 +428,8 @@ protected:
     /// Capture edge definitions after refinement and parallel phi transfer.
     virtual void recordIncomingAbstractState(const ICFGEdge*, const State&) {}
     virtual void initializeExecutionPolicy() {}
+    virtual bool replaySingleton(const ICFGNode*) { return false; }
+    bool keepIterationQueries() const;
 
     /// Pull-based state merge: read abstractTrace[pred] for each predecessor,
     /// apply branch refinement for conditional IntraCFGEdges, and join into
@@ -517,6 +520,8 @@ protected:
     void updateStateOnBinary(const BinaryOPStmt* binary);
 
     void updateStateOnCmp(const CmpStmt* cmp);
+    bool mayContainUnknownAddress(const SVF::AddressSet&) const;
+    BoxTransferReplay::Nullness nullnessForComparison(const SVF::AddressSet&) const;
 
     void updateStateOnLoad(const LoadStmt* load);
 
@@ -707,6 +712,8 @@ protected:
     SVFIR* svfir{nullptr};
     AEWTO* preAnalysis{nullptr};
     bool intervalPreanalysis_ = false;
+    bool recordBoxTransfers_ = false;
+    BoxTransferReplay::Records recordedBoxTransfers_;
     SVFIRAdapter adapter_;
     std::shared_ptr<AllocationSizeModel> allocationSizeModel_;
     std::shared_ptr<const std::vector<SVF::Variable>>
@@ -765,7 +772,6 @@ protected:
     CertifiedQueries boxQueries_;
     Set<NodeID> boxDemandNodes_;
     bool strictQueryCoverage() const;
-    bool keepIterationQueries() const;
     bool shouldEvaluateQueries(const ICFGNode* node) const;
     std::string queryLedgerPath() const;
     CertifiedQueries readCertifiedQueries(const std::string& path, bool sameRun,

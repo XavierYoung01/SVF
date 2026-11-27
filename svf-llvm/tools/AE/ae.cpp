@@ -55,6 +55,9 @@ void runBoxPass(const std::vector<char*>& arguments)
     const auto post = Options::AEPostCheckFile();
     if (!std::filesystem::create_directory(ledger + ".box-may-run"))
         throw std::runtime_error("Box-May requires a fresh output path: " + ledger);
+    if (Options::AEReuseBoxTransfers())
+        std::filesystem::permissions(ledger + ".box-may-run",
+                                     std::filesystem::perms::owner_all);
     std::vector<std::string> outputs = {
         ledger, ledger + ".partial", ledger + ".box",
         ledger + ".box.iterations.tsv", ledger + ".box.recheck.tsv",
@@ -198,6 +201,19 @@ int main(int argc, char** argv)
     }
 
     const bool guided = AbstractInterpretation::usesOnDemand();
+    if (Options::AEReuseBoxTransfers())
+    {
+        const std::string ledger = Options::AEQueryLedgerFile();
+        const bool child = Options::AEDomain() == AbstractInterpretation::Box &&
+                           Options::AESparsity() == AbstractInterpretation::Sparse &&
+                           ledger.size() > 4 && ledger.compare(ledger.size()-4, 4, ".box") == 0 &&
+                           std::filesystem::is_directory(ledger.substr(0, ledger.size()-4) + ".box-may-run");
+        if (!child && (!guided || Options::AERelationalPolicy() != AbstractInterpretation::DuetPackedRelational))
+        {
+            std::cerr << "ae: Box transfer reuse requires Box-guided DUET\n";
+            return 2;
+        }
+    }
     if (guided || Options::AEVerifyQueryCoverage())
     {
         if (Options::AEQueryLedgerFile().empty() ||

@@ -145,6 +145,165 @@ void OhPackedAbstractInterpretation::initializeExecutionPolicy()
                    << " interfaces=" << packSSA_->connections().size()
                    << " dense_slots=" << icfg->getTotalNodeNum() * all.size()
                    << " uses=ssa auxiliary=dense graph_s=" << graphSeconds_ << '\n';
+    if (Options::AEReuseBoxTransfers())
+        initializeBoxReplay(schema);
+}
+
+void OhPackedAbstractInterpretation::initializeBoxReplay(const PackedRelationalDomain& schema)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const auto records = BoxTransferReplay::read();
+    verifyReplay_ = std::getenv("SVF_AE_VERIFY_BOX_TRANSFER_REPLAY") != nullptr;
+    for (auto it = icfg->begin(); it != icfg->end(); ++it)
+    {
+        const auto* node = it->second;
+        if (node->getSVFStmts().size() != 1 || node->getInEdges().size() != 1)
+            continue;
+        const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(*node->getInEdges().begin());
+        if (!edge || edge->getCondition() || !node->getBB() ||
+                node->getBB() != edge->getSrcNode()->getBB() ||
+                node->getBB()->getICFGNodeList().empty() ||
+                node->getBB()->getICFGNodeList().front() == node)
+            continue;
+        const auto found = records.find(node->getSemanticSite());
+        if (found == records.end() ||
+                !packSSA_->inputDefinitions(node).empty() ||
+                !packSSA_->outputDefinitions(node).empty() ||
+                !packSSA_->edgeDefinitions(edge).empty() ||
+                packSSA_->after(node) != packSSA_->after(edge->getSrcNode()))
+            continue;
+        const auto* statement = *node->getSVFStmts().begin();
+        const auto* binary = SVFUtil::dyn_cast<BinaryOPStmt>(statement);
+        const auto* comparison = SVFUtil::dyn_cast<CmpStmt>(statement);
+        const auto* target = binary ? binary->getRes() : comparison ? comparison->getRes() : nullptr;
+        if (!target || !adapter_.contains(*target))
+            continue;
+        ReplaySite site{edge->getSrcNode(), adapter_.variable(*target),
+                        {}, found->second, found->second.output.interval()};
+        if (schema.ownsNumerical(site.output))
+            continue;
+        if (site.transfer.nullComparison)
+        {
+            const auto* operand = comparison ? BoxTransferReplay::comparedWithNull(*comparison) : nullptr;
+            if (operand && comparison->getPredicate() == site.transfer.opcode &&
+                    operand->getId() != svfir->getBlkPtr() &&
+                    !SVFUtil::isa<BlackHoleValVar>(operand) && adapter_.contains(*operand))
+            {
+                site.operands[0] = adapter_.variable(*operand);
+                replaySites_.emplace(node, std::move(site));
+            }
+            continue;
+        }
+        if (!binary || !BoxTransferReplay::supports(*binary) ||
+                binary->getOpcode() != site.transfer.opcode)
+            continue;
+        bool independent = true;
+        for (unsigned index = 0; index < site.operands.size(); ++index)
+        {
+            const auto* operand = SVFUtil::cast<ValVar>(binary->getOpVar(index));
+            if (const auto* constant = SVFUtil::dyn_cast<ConstIntValVar>(operand))
+            {
+                const auto& expected = index == 0 ? site.transfer.lhs : site.transfer.rhs;
+                independent &= !adapter_.contains(*operand) &&
+                               expected.lower == constant->getSExtValue() &&
+                               expected.upper == constant->getSExtValue();
+            }
+            else if (adapter_.contains(*operand))
+            {
+                site.operands[index] = adapter_.variable(*operand);
+                independent &= !schema.ownsNumerical(*site.operands[index]) &&
+                               *site.operands[index] != site.output;
+            }
+            else
+                independent = false;
+        }
+        if (!independent)
+            continue;
+        const auto* type = SVFUtil::cast<SVFIntegerType>(binary->getRes()->getType());
+        if (!site.outputInterval.isSubsetOf(utils->getRangeLimitFromType(type)))
+            site.outputInterval = SVF::wrapIntegerInterval(site.outputInterval,
+                                                            type->getByteSize() * 8,
+                                                            type->isSigned());
+        replaySites_.emplace(node, std::move(site));
+    }
+    std::size_t statements = 0, guards = 0, joins = 0;
+    for (const auto& version : packSSA_->versions())
+    {
+        statements += version.kind == PackSSA::Kind::Statement;
+        guards += version.kind == PackSSA::Kind::Edge && version.edge->getCondition();
+        joins += version.kind == PackSSA::Kind::Phi;
+    }
+    SVFUtil::outs() << "AE_BOX_REPLAY_SETUP recorded_sites=" << records.size()
+                    << " eligible_sites=" << replaySites_.size()
+                    << " pack_statements=" << statements << " pack_guards=" << guards
+                    << " pack_joins=" << joins
+                    << " wall_s=" << std::chrono::duration<double>(
+                           std::chrono::steady_clock::now() - start).count() << '\n';
+}
+
+bool OhPackedAbstractInterpretation::replaySingleton(const ICFGNode* node)
+{
+    if (replaySites_.empty() || recheckStates_ || objectRoutes_)
+        return false;
+    const auto site = replaySites_.find(node);
+    if (site == replaySites_.end())
+        return false;
+    const auto& [predecessor, output, operands, transfer, outputInterval] = site->second;
+    compactBorrowed();
+    const auto prior = abstractTrace_.find(predecessor);
+    if (prior == abstractTrace_.end() || prior->second.isBottom() ||
+            !prior->second.numerical().isDomain<BoxDomain>() || active_.count(node))
+    {
+        ++replayStateMisses_;
+        return false;
+    }
+    if (transfer.nullComparison)
+    {
+        const auto current = nullnessForComparison(prior->second.addressSet(*operands[0]));
+        if (transfer.lhs.lower != current)
+        {
+            ++replayInputMisses_;
+            return false;
+        }
+    }
+    else
+        for (unsigned index = 0; index < operands.size(); ++index)
+            if (operands[index])
+            {
+                const auto& expected = index == 0 ? transfer.lhs : transfer.rhs;
+                if (prior->second.numericalMayBeUninitialized(*operands[index]) ||
+                        !expected.matches(prior->second.interval(*operands[index])))
+                {
+                    ++replayInputMisses_;
+                    return false;
+                }
+            }
+    State after = prior->second;
+    assignValue(after, output, outputInterval, AddressSet::bottom());
+    if (verifyReplay_)
+    {
+        if (!mergeStatesFromPredecessors(node))
+            throw std::runtime_error("Box transfer replay disagrees on reachability");
+        handleICFGNode(node);
+        if (abstractTrace_.at(node).isEquivalentTo(after) != CheckResult::True)
+            throw std::runtime_error("Box transfer replay disagrees at " + node->getSemanticSite());
+        ++shadowEqual_;
+    }
+    readCache_.clear();
+    retiredReadCache_.clear();
+    abstractTrace_.insert_or_assign(node, std::move(after));
+    if (!verifyReplay_)
+    {
+        ++stat->getBlockTrace();
+        ++stat->getICFGNodeTrace();
+        if (keepIterationQueries())
+            for (auto& detector : detectors)
+                detector->detect(node);
+        allAnalyzedNodes.insert(node);
+    }
+    ++replayed_;
+    replayedNullComparisons_ += transfer.nullComparison;
+    return true;
 }
 
 const OhPackedAbstractInterpretation::Pack& OhPackedAbstractInterpretation::definition(
@@ -368,6 +527,12 @@ void OhPackedAbstractInterpretation::runOnModule()
     if (!relationalPacking_)
         return;
     compactBorrowed();
+    if (Options::AEReuseBoxTransfers())
+        SVFUtil::outs() << "AE_BOX_REPLAY applied=" << replayed_
+                        << " null_comparisons=" << replayedNullComparisons_
+                        << " changed_inputs=" << replayInputMisses_
+                        << " unavailable_states=" << replayStateMisses_
+                        << " shadow_equal=" << shadowEqual_ << '\n';
     if (std::getenv("SVF_AE_OH_CACHE_CHECK")) checkCacheInvalidation();
     if (const char* path = std::getenv("SVF_AE_PACK_STATE_DUMP"))
     {
