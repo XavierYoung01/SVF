@@ -36,6 +36,7 @@
 #include "AE/Svfexe/ImpactRelationPacking.h"
 #include "AE/Svfexe/OhPackedAbstractInterpretation.h"
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
+#include "AE/Svfexe/StatementRelationPacking.h"
 #include "AE/Svfexe/VersionedSparseAbstractInterpretation.h"
 #include "Graphs/CallGraph.h"
 #include "Graphs/SparseObjGraph.h"
@@ -371,7 +372,8 @@ void AbstractInterpretation::runOnModule()
     const PhaseClock::time_point queryEnumerationStart = PhaseClock::now();
     const auto queryEnumerationCpu = std::clock();
     enumerateQueries();
-    if (usesBuiltInOnDemand() && !prepareBoxMayDemand())
+    std::vector<StatementPackingQuery> demands;
+    if (usesBuiltInOnDemand() && !prepareBoxMayDemand(demands))
     {
         stat->endClk();
         return;
@@ -387,7 +389,7 @@ void AbstractInterpretation::runOnModule()
     if (providedPacking_)
         initializeProvidedPacking();
     else
-        lateFieldsUseBox = initializeBuiltInPacking();
+        lateFieldsUseBox = initializeBuiltInPacking(demands);
     const bool duet = relationalPolicy() == DuetPackedRelational;
     const bool publishedFixed = !providedPacking_ &&
         (duet || relationalPolicy() == SpePackedRelational);
@@ -1068,15 +1070,21 @@ void AbstractInterpretation::writeQueryLedgerTo(const std::string& path) const
 }
 
 AbstractInterpretation::CertifiedQueries AbstractInterpretation::readCertifiedQueries(
-    const std::string& path, bool sameRun) const
+    const std::string& path, bool sameRun,
+    std::vector<StatementPackingQuery>* demands) const
 {
-    std::map<std::string, std::vector<std::string>> expected;
+    struct ExpectedQuery
+    {
+        std::vector<std::string> fields;
+        const QueryRecord* record;
+    };
+    std::map<std::string, ExpectedQuery> expected;
     for (const auto& [key, record] : queryLedger_)
     {
         (void)key;
         auto fields = queryIdentityFields(record);
         const auto id = fields.front();
-        if (!expected.emplace(id, std::move(fields)).second)
+        if (!expected.emplace(id, ExpectedQuery{std::move(fields), &record}).second)
             throw std::runtime_error("duplicate exported AE query identity: " + id);
     }
     const auto read = [&](const std::string& file)
@@ -1102,7 +1110,7 @@ AbstractInterpretation::CertifiedQueries AbstractInterpretation::readCertifiedQu
             const auto found = expected.find(fields[0]);
             if (found == expected.end())
                 throw invalid("unexpected query " + fields[0]);
-            const auto& identity = found->second;
+            const auto& identity = found->second.fields;
             for (std::size_t index = 1; index < 8; ++index)
                 if ((sameRun || (index != 5 && index != 6)) &&
                         fields[index] != identity[index])
@@ -1121,8 +1129,17 @@ AbstractInterpretation::CertifiedQueries AbstractInterpretation::readCertifiedQu
     const auto ledger = read(path);
     const auto rechecked = read(path + ".recheck.tsv");
     for (const auto& [id, query] : ledger)
+    {
         if (query.outcome != rechecked.at(id).outcome)
             throw std::runtime_error("independent final reevaluation disagrees: " + id);
+        if (demands && query.outcome == "May")
+        {
+            const auto& record = *expected.at(id).record;
+            demands->push_back({id, icfg->getICFGNode(record.icfgNode),
+                record.statement, record.operand ? svfir->getSVFVar(record.operand) : nullptr,
+                record.queryKind});
+        }
+    }
     return ledger;
 }
 
@@ -1144,18 +1161,16 @@ void AbstractInterpretation::writeBoxMayLedger(const CertifiedQueries* relationa
     std::filesystem::rename(staging, path);
 }
 
-bool AbstractInterpretation::prepareBoxMayDemand()
+bool AbstractInterpretation::prepareBoxMayDemand(std::vector<StatementPackingQuery>& demands)
 {
-    boxQueries_ = readCertifiedQueries(Options::AEQueryLedgerFile() + ".box", false);
+    boxQueries_ = readCertifiedQueries(Options::AEQueryLedgerFile() + ".box", false, &demands);
     writeBoxMayLedger(nullptr);
-    const auto may = std::count_if(boxQueries_.begin(), boxQueries_.end(),
-        [](const auto& entry) { return entry.second.outcome == "May"; });
-    if (may)
-        SVFUtil::outs() << "AE_BOX_MAY status=box-certified may=" << may << '\n';
+    if (!demands.empty())
+        SVFUtil::outs() << "AE_BOX_MAY status=box-certified may=" << demands.size() << '\n';
     else
         SVFUtil::outs() << "AE_BOX_MAY status=skipped-octagon may=0\n";
     SVFUtil::outs().flush();
-    return may != 0;
+    return !demands.empty();
 }
 
 AbstractInterpretation::AbstractInterpretation(bool intervalPreanalysis)

@@ -51,6 +51,7 @@
 
 namespace SVF
 {
+struct StatementPackingQuery;
 class SVFGBuilder;
 class SparseObjGraph;
 class AbstractInterpretation;
@@ -624,7 +625,7 @@ protected:
     State bottomState() const;
     std::unique_ptr<SVF::NumericalDomain> makeNumericalDomain(
         bool bottom) const;
-    bool initializeBuiltInPacking();
+    bool initializeBuiltInPacking(const std::vector<StatementPackingQuery>& demands);
     void initializePackingVocabulary();
     void initializeProvidedPacking();
     bool usesBuiltInOnDemand() const;
@@ -761,10 +762,11 @@ protected:
     CertifiedQueries boxQueries_;
     bool strictQueryCoverage() const;
     std::string queryLedgerPath() const;
-    CertifiedQueries readCertifiedQueries(const std::string& path, bool sameRun) const;
+    CertifiedQueries readCertifiedQueries(const std::string& path, bool sameRun,
+        std::vector<StatementPackingQuery>* demands = nullptr) const;
     void writeBoxMayLedger(const CertifiedQueries* relational) const;
-    bool prepareBoxMayDemand();
-    void selectBoxMayPacks();
+    bool prepareBoxMayDemand(std::vector<StatementPackingQuery>& demands);
+    void selectBoxMayPacks(const std::vector<StatementPackingQuery>& demands);
     std::vector<std::string> queryIdentityFields(const QueryRecord& record) const;
     bool queryLedgerEnabled() const;
     void enumerateQueries();

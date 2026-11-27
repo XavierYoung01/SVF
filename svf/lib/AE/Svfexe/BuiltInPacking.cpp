@@ -73,7 +73,7 @@ static std::vector<const ValVar*> definitionOperands(const SVFStmt* statement)
     return result;
 }
 
-bool AbstractInterpretation::initializeBuiltInPacking()
+bool AbstractInterpretation::initializeBuiltInPacking(const std::vector<StatementPackingQuery>& demands)
 {
     initializeRelationalPolicy();
     const bool publishedFixed = relationalPolicy() == DuetPackedRelational ||
@@ -87,7 +87,7 @@ bool AbstractInterpretation::initializeBuiltInPacking()
     {
         const auto selectionStart = std::chrono::steady_clock::now();
         const auto selectionCpu = std::clock();
-        selectBoxMayPacks();
+        selectBoxMayPacks(demands);
         const double seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - selectionStart).count();
         const double cpu = double(std::clock() - selectionCpu) / CLOCKS_PER_SEC;
@@ -858,18 +858,8 @@ void AbstractInterpretation::initializeObjectPacking()
     dumpFixedPacking("AE_BASE_PACK");
 }
 
-void AbstractInterpretation::selectBoxMayPacks()
+void AbstractInterpretation::selectBoxMayPacks(const std::vector<StatementPackingQuery>& demands)
 {
-    std::vector<StatementPackingQuery> demands;
-    for (const auto& [key, record] : queryLedger_)
-    {
-        (void)key;
-        const auto id = queryIdentityFields(record).front();
-        if (boxQueries_.at(id).outcome == "May")
-            demands.push_back({id, icfg->getICFGNode(record.icfgNode),
-                record.statement, record.operand ? svfir->getSVFVar(record.operand) : nullptr,
-                record.queryKind});
-    }
     const auto demand = StatementRelationPacking(
         *svfir, adapter_, *preAnalysis->getPointerAnalysis(), &allocationSizeModel())
         .selectDemand(*relationalPacking_, demands);
