@@ -115,9 +115,18 @@ StatementPackingResult StatementRelationPacking::pack(
     for (const auto* statement : statements)
     {
         if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(statement))
-            contentEdges(load->getRHSVar(), load->getLHSVar(), statement, "load");
+        {
+            if (const auto* version = load->memoryVersion())
+                add(numeric(load->getLHSVar()), numeric(version), statement, "load-version");
+            else
+                contentEdges(load->getRHSVar(), load->getLHSVar(), statement, "load");
+        }
         else if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement))
-            contentEdges(store->getLHSVar(), store->getRHSVar(), statement, "store");
+        {
+            // The synthetic copy for a versioned store is collected below.
+            if (!store->hasMemoryVersion())
+                contentEdges(store->getLHSVar(), store->getRHSVar(), statement, "store");
+        }
         else if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(statement))
             // The Boolean result is not an affine partner of either operand.
             add(numeric(cmp->getOpVar(0)), numeric(cmp->getOpVar(1)), statement, "cmp");

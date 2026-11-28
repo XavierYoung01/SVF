@@ -183,11 +183,17 @@ int main(int argc, char** argv)
         return 2;
     }
 
-    if (Options::AEDuetMemorySSA() &&
-            Options::AERelationalPolicy() != AbstractInterpretation::DuetPackedRelational)
+    if (Options::AEDuetMemorySSA())
     {
-        std::cerr << "ae: -ae-duet-memory-ssa requires duet12\n";
-        return 2;
+        const auto policy = Options::AERelationalPolicy();
+        if ((policy != AbstractInterpretation::DuetPackedRelational &&
+             policy != AbstractInterpretation::ClosurePackedRelational) ||
+                Options::AEDomain() != AbstractInterpretation::Octagon ||
+                Options::AESparsity() != AbstractInterpretation::Sparse)
+        {
+            std::cerr << "ae: -ae-duet-memory-ssa requires sparse Octagon with duet12 or closure-pack\n";
+            return 2;
+        }
     }
 
     if (Options::AERelationalPolicy() == AbstractInterpretation::SpePackedRelational &&
@@ -229,9 +235,10 @@ int main(int argc, char** argv)
         const auto policy = Options::AERelationalPolicy();
         const bool closure = policy == AbstractInterpretation::ClosurePackedRelational;
         const bool duet = policy == AbstractInterpretation::DuetPackedRelational;
+        const bool impact = policy == AbstractInterpretation::ImpactPackedRelational;
         const bool spe = policy == AbstractInterpretation::SpePackedRelational;
         if (Options::AEDomain() != AbstractInterpretation::Octagon ||
-                (!closure && !duet && !spe) || (Options::AEClosureBoxMay() && !closure) ||
+                (!closure && !duet && !impact && !spe) || (Options::AEClosureBoxMay() && !closure) ||
                 (!spe && Options::AESparsity() != AbstractInterpretation::Sparse) ||
                 Options::AEClosureQueries() || Options::AEClosureDependencySlice() ||
                 std::getenv("SVF_AE_SINGLETON_PACKS") ||
