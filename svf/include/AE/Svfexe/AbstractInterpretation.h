@@ -438,8 +438,9 @@ protected:
     /// base ICFG-edge merge.
     virtual bool mergeStatesFromPredecessors(const ICFGNode* node);
     virtual bool mergeWTOComponentHead(const ICFGWTOComp*,
-                                       const ICFGNode* node)
+                                       const ICFGNode* node, bool nested = false)
     {
+        (void)nested;
         return mergeStatesFromPredecessors(node);
     }
     void initializeSparseObjectRoutes();

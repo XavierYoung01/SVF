@@ -212,7 +212,7 @@ protected:
         const std::set<SVF::Variable>&) const override;
     bool mergeStatesFromPredecessors(const ICFGNode*) override;
     bool mergeWTOComponentHead(const ICFGWTOComp*,
-                               const ICFGNode*) override;
+                               const ICFGNode*, bool nested) override;
     State propagatedState(const State&) const override;
     bool widenCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&,
                          const ICFGCycleWTO*) override;
@@ -252,6 +252,7 @@ private:
     WTOInput snapshotWTOInput(const WTOInputScope&, const ICFGNode*);
     bool reuseWTOInputs_ = false;
     bool reuseCallInputs_ = false;
+    bool reuseNestedInputs_ = false;
     Map<const ICFGWTOComp*, WTOInputScope> wtoInputScopes_;
     Map<const ICFGWTOComp*, WTOInput> wtoInputs_;
 };

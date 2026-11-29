@@ -2020,6 +2020,7 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
                      std::getenv("SVF_AE_DIAGNOSTIC_WTO_INPUT_REUSE");
     reuseCallInputs_ = numericalDomain() == AENumericalDomain::Box &&
                       std::getenv("SVF_AE_DIAGNOSTIC_WTO_CALL_REUSE");
+    reuseNestedInputs_ = std::getenv("SVF_AE_DIAGNOSTIC_WTO_NESTED_REUSE");
 }
 FullSparseAbstractInterpretation::~FullSparseAbstractInterpretation() = default;
 
@@ -2231,10 +2232,11 @@ bool FullSparseAbstractInterpretation::WTOInput::covers(
 }
 
 bool FullSparseAbstractInterpretation::mergeWTOComponentHead(
-    const ICFGWTOComp* component, const ICFGNode* head)
+    const ICFGWTOComp* component, const ICFGNode* head, bool nested)
 {
     if ((!reuseWTOInputs_ && !reuseCallInputs_) ||
-            intervalPreanalysis_ || recordBoxTransfers_)
+            (nested && !reuseNestedInputs_) || intervalPreanalysis_ ||
+            recordBoxTransfers_)
         return mergeStatesFromPredecessors(head);
     if (SVFUtil::isa<ICFGCycleWTO>(component))
     {

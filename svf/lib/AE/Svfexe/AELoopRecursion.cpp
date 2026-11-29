@@ -417,14 +417,14 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle,
                         SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
             {
                 const ICFGNode* node = singleton->getICFGNode();
-                if (mergeStatesFromPredecessors(node))
+                if (mergeWTOComponentHead(comp, node, true))
                     handleICFGNode(node);
             }
             else if (const ICFGCycleWTO* subCycle =
                          SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
             {
-                if (mergeStatesFromPredecessors(
-                            subCycle->head()->getICFGNode()))
+                if (mergeWTOComponentHead(
+                            comp, subCycle->head()->getICFGNode(), true))
                     handleLoopOrRecursion(subCycle, caller);
             }
         }
