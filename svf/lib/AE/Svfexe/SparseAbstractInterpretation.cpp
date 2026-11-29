@@ -2018,6 +2018,8 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     initializeSparseObjectRoutes();
     reuseWTOInputs_ = numericalDomain() == AENumericalDomain::Box &&
                      std::getenv("SVF_AE_DIAGNOSTIC_WTO_INPUT_REUSE");
+    reuseCallInputs_ = numericalDomain() == AENumericalDomain::Box &&
+                      std::getenv("SVF_AE_DIAGNOSTIC_WTO_CALL_REUSE");
 }
 FullSparseAbstractInterpretation::~FullSparseAbstractInterpretation() = default;
 
@@ -2231,8 +2233,17 @@ bool FullSparseAbstractInterpretation::WTOInput::covers(
 bool FullSparseAbstractInterpretation::mergeWTOComponentHead(
     const ICFGWTOComp* component, const ICFGNode* head)
 {
-    if (!reuseWTOInputs_ || intervalPreanalysis_ || recordBoxTransfers_ ||
-            !SVFUtil::isa<ICFGCycleWTO>(component))
+    if ((!reuseWTOInputs_ && !reuseCallInputs_) ||
+            intervalPreanalysis_ || recordBoxTransfers_)
+        return mergeStatesFromPredecessors(head);
+    if (SVFUtil::isa<ICFGCycleWTO>(component))
+    {
+        if (!reuseWTOInputs_)
+            return mergeStatesFromPredecessors(head);
+    }
+    else if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(head);
+             !reuseCallInputs_ || !call || !call->getCalledFunction() ||
+             isExtCall(call))
         return mergeStatesFromPredecessors(head);
     auto scope = wtoInputScopes_.find(component);
     if (scope == wtoInputScopes_.end())

@@ -251,6 +251,7 @@ private:
     WTOInputScope collectWTOInputScope(const ICFGWTOComp*) const;
     WTOInput snapshotWTOInput(const WTOInputScope&, const ICFGNode*);
     bool reuseWTOInputs_ = false;
+    bool reuseCallInputs_ = false;
     Map<const ICFGWTOComp*, WTOInputScope> wtoInputScopes_;
     Map<const ICFGWTOComp*, WTOInput> wtoInputs_;
 };
