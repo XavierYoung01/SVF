@@ -314,6 +314,7 @@ public:
                                  const ICFGNode* node);
     virtual bool isFreedMemory(SVF::Location location,
                                const ICFGNode* node) const;
+    bool mayBeFreedObject(const ObjVar& object, const State& state) const;
 
     // ---- State Access -------------------------------------------------
 
