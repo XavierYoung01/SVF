@@ -887,6 +887,20 @@ void SemiSparseAbstractInterpretation::addUninitializedNumericalAlternative(
     }
 }
 
+void SemiSparseAbstractInterpretation::addUninitializedAddressAlternative(
+    const ValVar* value, const ICFGNode* node)
+{
+    (void)node;
+    if (value && this->adapter_.contains(*value))
+    {
+        const SVF::Variable variable = this->adapter_.variable(*value);
+        scalarState().addUninitializedAddressAlternative(variable);
+        const auto summary = scalarDefinitions_.find(variable);
+        if (summary != scalarDefinitions_.end())
+            summary->second.addUninitializedAddressAlternative(variable);
+    }
+}
+
 void SemiSparseAbstractInterpretation::copyAbstractState(
     const ICFGNode* source, const ICFGNode* destination)
 {
@@ -1657,11 +1671,12 @@ void SemiSparseAbstractInterpretation::materializeScalarDefinitions(
 
 void SemiSparseAbstractInterpretation::loadValue(
     const ValVar* pointer, SVF::Interval& interval, SVF::AddressSet& addresses,
-    bool& numericalMayBeUninitialized,
+    bool& numericalMayBeUninitialized, bool& addressMayBeUninitialized,
     const ICFGNode* node)
 {
     Base::loadValue(pointer, interval, addresses,
-                    numericalMayBeUninitialized, node);
+                    numericalMayBeUninitialized, addressMayBeUninitialized,
+                    node);
     if (pointer && this->adapter_.contains(*pointer))
         this->forgetValue(this->ensureState(node),
                           this->adapter_.variable(*pointer));

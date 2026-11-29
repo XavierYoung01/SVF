@@ -1044,6 +1044,14 @@ void AbstractInterpretation::addUninitializedNumericalAlternative(
             adapter_.variable(*var));
 }
 
+void AbstractInterpretation::addUninitializedAddressAlternative(
+    const ValVar* var, const ICFGNode* node)
+{
+    if (var && adapter_.contains(*var))
+        ensureState(node).addUninitializedAddressAlternative(
+            adapter_.variable(*var));
+}
+
 void AbstractInterpretation::updateValue(const ObjVar* var,
         const SVF::Interval& interval,
         const SVF::AddressSet& addresses,
@@ -1139,9 +1147,11 @@ void AbstractInterpretation::loadValue(const ValVar* pointer,
                                        SVF::Interval& interval,
                                        SVF::AddressSet& addresses,
                                        bool& numericalMayBeUninitialized,
+                                       bool& addressMayBeUninitialized,
                                        const ICFGNode* node)
 {
     numericalMayBeUninitialized = false;
+    addressMayBeUninitialized = false;
     if (!adapter_.contains(*pointer))
     {
         interval = SVF::Interval::bottom();
@@ -1188,6 +1198,8 @@ void AbstractInterpretation::loadValue(const ValVar* pointer,
             const SVF::Variable content = memoryVariable(*object, denseState);
             numericalMayBeUninitialized |=
                 denseState.numericalMayBeUninitialized(content);
+            addressMayBeUninitialized |=
+                denseState.addressMayBeUninitialized(content);
             interval.joinWith(denseState.interval(content));
             addresses.joinWith(denseState.addressSet(content));
         }

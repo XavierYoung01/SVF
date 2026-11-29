@@ -4232,8 +4232,9 @@ void AbstractInterpretation::updateStateOnLoad(const LoadStmt* load)
     SVF::Interval interval;
     SVF::AddressSet addresses;
     bool numericalMayBeUninitialized = false;
+    bool addressMayBeUninitialized = false;
     loadValue(SVFUtil::cast<ValVar>(load->getRHSVar()), interval, addresses,
-              numericalMayBeUninitialized, node);
+              numericalMayBeUninitialized, addressMayBeUninitialized, node);
     if (std::getenv("SVF_AE_TRACE_ADDRESS_TRANSFER") &&
             load->getLHSVar()->isPointer())
         SVFUtil::outs()
@@ -4255,6 +4256,8 @@ void AbstractInterpretation::updateStateOnLoad(const LoadStmt* load)
     updateValue(load->getLHSVar(), interval, addresses, node);
     if (numericalMayBeUninitialized)
         addUninitializedNumericalAlternative(load->getLHSVar(), node);
+    if (addressMayBeUninitialized)
+        addUninitializedAddressAlternative(load->getLHSVar(), node);
     if (const auto* version = load->memoryVersion())
     {
         if (numericalDomain() != AENumericalDomain::Box &&

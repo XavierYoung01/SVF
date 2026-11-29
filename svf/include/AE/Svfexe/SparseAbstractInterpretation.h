@@ -71,6 +71,8 @@ protected:
                      const ICFGNode* node) override;
     void addUninitializedNumericalAlternative(
         const ValVar* var, const ICFGNode* node) override;
+    void addUninitializedAddressAlternative(
+        const ValVar* var, const ICFGNode* node) override;
     using Base::updateValue;
 
     void copyAbstractState(const ICFGNode* source,
@@ -136,6 +138,7 @@ protected:
     void loadValue(const ValVar* pointer, SVF::Interval& interval,
                    SVF::AddressSet& addresses,
                    bool& numericalMayBeUninitialized,
+                   bool& addressMayBeUninitialized,
                    const ICFGNode* node) override;
     void storeValue(const ValVar* pointer,
                     const SVF::Interval& interval,

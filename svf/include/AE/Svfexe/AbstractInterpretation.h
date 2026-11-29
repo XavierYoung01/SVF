@@ -274,6 +274,8 @@ public:
                              const ICFGNode* node);
     virtual void addUninitializedNumericalAlternative(
         const ValVar* var, const ICFGNode* node);
+    virtual void addUninitializedAddressAlternative(
+        const ValVar* var, const ICFGNode* node);
 
     void updateInterval(const SVFVar* var,
                         const SVF::Interval& interval,
@@ -344,6 +346,7 @@ public:
                            SVF::Interval& interval,
                            SVF::AddressSet& addresses,
                            bool& numericalMayBeUninitialized,
+                           bool& addressMayBeUninitialized,
                            const ICFGNode* node);
     virtual void storeValue(const ValVar* pointer,
                             const SVF::Interval& interval,

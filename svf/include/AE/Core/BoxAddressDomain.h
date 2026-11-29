@@ -306,6 +306,10 @@ public:
     /// Preserve an uninitialized alternative alongside the current numerical
     /// payload. The payload remains conditional on the initialized case.
     void addUninitializedNumericalAlternative(Variable variable);
+    /// The address facet can be uninitialized even when a numerical value is
+    /// present (for example, an integer loaded from memory).
+    bool addressMayBeUninitialized(Variable variable) const;
+    void addUninitializedAddressAlternative(Variable variable);
     Interval interval(Variable variable) const;
     AddressSet addressSet(Variable variable) const;
     bool hasValue(Variable variable) const;
