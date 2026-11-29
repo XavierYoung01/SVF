@@ -1969,7 +1969,7 @@ void AbstractInterpretation::pullSparseObjectRoutes(const ICFGNode* node,
     objectRoutePreviousDefinitions_[node] = previousSupport;
     objectRouteDefinitions_.erase(node);
     State& merged = ensureState(node);
-    std::set<SVF::Variable> pulled;
+    NodeBS pulled;
     for (const auto* edge : objectRoutes_->getInputs(node))
     {
         const auto* route = edge->getSrcNode();
@@ -2003,10 +2003,11 @@ void AbstractInterpretation::pullSparseObjectRoutes(const ICFGNode* node,
                 continue;
             const auto from = memoryVariable(*object, *source),
                        to = memoryVariable(*object, merged);
-            if (pulled.insert(content).second)
-                merged.assignValueFrom(to, *source, from);
-            else
+            if (pulled.test(id))
                 merged.joinValueFrom(to, *source, from);
+            else
+                merged.assignValueFrom(to, *source, from);
+            pulled.set(id);
             objectRouteDefinitions_[node].insert(content);
         }
     }
@@ -2168,7 +2169,14 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
 {
     std::optional<State> previous;
     if (hasAbsState(node))
-        previous = state(node);
+    {
+        for (const auto* edge : objectRoutes_->getInputs(node))
+            if (edge->getSrcNode()->getICFGNode() == node)
+            {
+                previous = state(node);
+                break;
+            }
+    }
     if (!SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(node))
         return false;
     if (SVFUtil::isa<RetICFGNode>(node))

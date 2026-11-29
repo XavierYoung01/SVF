@@ -25,6 +25,7 @@
 #define SVF_AE_NUMERICAL_DOMAIN_H
 
 #include "AE/Core/AbstractDomain.h"
+#include "AE/Core/NumericValue.h"
 
 #include <cstdlib>
 #include <cassert>
@@ -44,120 +45,6 @@
 
 namespace SVF
 {
-
-class Integer
-{
-public:
-    Integer();
-    explicit Integer(std::int64_t value);
-    explicit Integer(const std::string& value);
-
-    const mpz_class& value() const
-    {
-        return value_;
-    }
-    std::string toString() const;
-
-    friend bool operator==(const Integer& lhs, const Integer& rhs)
-    {
-        return lhs.value_ == rhs.value_;
-    }
-
-private:
-    mpz_class value_;
-};
-
-class Rational
-{
-public:
-    Rational();
-    explicit Rational(std::int64_t value);
-    explicit Rational(const Integer& value);
-    explicit Rational(const std::string& value);
-    Rational(const Integer& numerator, const Integer& denominator);
-
-    static Rational fromRaw(const mpq_class& value);
-    static Rational fromDouble(double value);
-
-    const mpq_class& value() const
-    {
-        return value_;
-    }
-    bool isZero() const
-    {
-        return value_ == 0;
-    }
-    bool isInteger() const;
-    bool tryToInt64(std::int64_t& result) const;
-    std::int64_t toInt64() const;
-    double toDouble() const;
-    int sign() const
-    {
-        return mpq_sgn(value_.get_mpq_t());
-    }
-    std::string toString() const;
-
-    Rational floor() const;
-    Rational ceil() const;
-    Rational dividedByPowerOfTwo(unsigned exponent) const;
-    Rational& assignSum(const Rational& lhs, const Rational& rhs);
-    Rational& divideByPowerOfTwoInPlace(unsigned exponent);
-
-    Rational& operator+=(const Rational& rhs);
-    Rational& operator-=(const Rational& rhs);
-    Rational& operator*=(const Rational& rhs);
-    Rational& operator/=(const Rational& rhs);
-
-    friend Rational operator+(Rational lhs, const Rational& rhs)
-    {
-        return lhs += rhs;
-    }
-    friend Rational operator-(Rational lhs, const Rational& rhs)
-    {
-        return lhs -= rhs;
-    }
-    friend Rational operator*(Rational lhs, const Rational& rhs)
-    {
-        return lhs *= rhs;
-    }
-    friend Rational operator/(Rational lhs, const Rational& rhs)
-    {
-        return lhs /= rhs;
-    }
-    friend Rational operator-(const Rational& value)
-    {
-        return Rational::fromRaw(-value.value_);
-    }
-
-    friend bool operator==(const Rational& lhs, const Rational& rhs)
-    {
-        return lhs.value_ == rhs.value_;
-    }
-    friend bool operator!=(const Rational& lhs, const Rational& rhs)
-    {
-        return !(lhs == rhs);
-    }
-    friend bool operator<(const Rational& lhs, const Rational& rhs)
-    {
-        return lhs.value_ < rhs.value_;
-    }
-    friend bool operator<=(const Rational& lhs, const Rational& rhs)
-    {
-        return lhs.value_ <= rhs.value_;
-    }
-    friend bool operator>(const Rational& lhs, const Rational& rhs)
-    {
-        return rhs < lhs;
-    }
-    friend bool operator>=(const Rational& lhs, const Rational& rhs)
-    {
-        return rhs <= lhs;
-    }
-
-private:
-    explicit Rational(mpq_class value, int);
-    mpq_class value_;
-};
 
 /// An ordered extended-rational endpoint.  For a finite upper bound, strict
 /// means "< value" and non-strict means "<= value".  At an equal numeric
@@ -691,7 +578,7 @@ public:
     BoxDomain narrow(const BoxDomain& next) const;
 
 private:
-    static constexpr std::size_t BoundsPerPage = 8;
+    static constexpr std::size_t BoundsPerPage = 16;
 
     struct BoundSlot
     {

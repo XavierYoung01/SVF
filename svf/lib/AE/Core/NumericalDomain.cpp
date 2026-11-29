@@ -24,6 +24,7 @@
 #include "AE/Core/NumericalDomain.h"
 #include "AE/Core/OctagonDomain.h"
 #include "AE/Core/ConvexPolyhedraDomain.h"
+#include "Util/CheckedInt64.h"
 
 #include <cstdlib>
 #include <cassert>
@@ -135,16 +136,57 @@ void NumericalDomain::recordRelationalClosureIndexedQuery() const
         ++telemetry.relationalClosureIndexedQueries;
 }
 
+namespace
+{
+
+mpz_class importInt64(std::int64_t value)
+{
+    if constexpr (sizeof(long) >= sizeof(value))
+        return mpz_class(static_cast<long>(value));
+
+    const auto bits = static_cast<std::uint64_t>(value);
+    const std::uint64_t magnitude = value < 0 ? std::uint64_t{0} - bits :
+                                    bits;
+    mpz_class result;
+    mpz_import(result.get_mpz_t(), 1, 1, sizeof(magnitude), 0, 0, &magnitude);
+    if (value < 0)
+        mpz_neg(result.get_mpz_t(), result.get_mpz_t());
+    return result;
+}
+
+bool exportInt64(mpz_srcptr value, std::int64_t& result)
+{
+    if constexpr (sizeof(long) == sizeof(result))
+    {
+        if (!mpz_fits_slong_p(value))
+            return false;
+        result = static_cast<std::int64_t>(mpz_get_si(value));
+        return true;
+    }
+
+    if (mpz_sizeinbase(value, 2) > 64)
+        return false;
+    std::uint64_t magnitude = 0;
+    mpz_export(&magnitude, nullptr, 1, sizeof(magnitude), 0, 0, value);
+    constexpr auto minimumMagnitude = std::uint64_t{1} << 63;
+    if (magnitude < minimumMagnitude)
+    {
+        result = static_cast<std::int64_t>(magnitude);
+        if (mpz_sgn(value) < 0)
+            result = -result;
+        return true;
+    }
+    if (magnitude != minimumMagnitude || mpz_sgn(value) >= 0)
+        return false;
+    result = std::numeric_limits<std::int64_t>::min();
+    return true;
+}
+
+} // namespace
+
 Integer::Integer() : value_(0) {}
 
-Integer::Integer(std::int64_t value)
-{
-    if (mpz_set_str(value_.get_mpz_t(), std::to_string(value).c_str(), 10) != 0)
-    {
-        assert(false && "invalid 64-bit integer");
-        std::abort();
-    }
-}
+Integer::Integer(std::int64_t value) : value_(importInt64(value)) {}
 
 Integer::Integer(const std::string& value)
 {
@@ -160,31 +202,22 @@ std::string Integer::toString() const
     return value_.get_str();
 }
 
-Rational::Rational() : value_(0) {}
-
-Rational::Rational(std::int64_t value)
+Rational::Rational(const Integer& value)
 {
-    mpz_class integer;
-    if (mpz_set_str(integer.get_mpz_t(), std::to_string(value).c_str(), 10) !=
-            0)
-    {
-        assert(false && "invalid 64-bit rational integer");
-        std::abort();
-    }
-    mpq_set_z(value_.get_mpq_t(), integer.get_mpz_t());
+    storeCanonical(mpq_class(value.value()));
 }
-
-Rational::Rational(const Integer& value) : value_(value.value()) {}
 
 Rational::Rational(const std::string& value)
 {
-    if (mpq_set_str(value_.get_mpq_t(), value.c_str(), 0) != 0 ||
-            mpz_sgn(mpq_denref(value_.get_mpq_t())) == 0)
+    mpq_class parsed;
+    if (mpq_set_str(parsed.get_mpq_t(), value.c_str(), 0) != 0 ||
+            mpz_sgn(mpq_denref(parsed.get_mpq_t())) == 0)
     {
         assert(false && "invalid rational string");
         std::abort();
     }
-    value_.canonicalize();
+    parsed.canonicalize();
+    storeCanonical(std::move(parsed));
 }
 
 Rational::Rational(const Integer& numerator, const Integer& denominator)
@@ -194,19 +227,31 @@ Rational::Rational(const Integer& numerator, const Integer& denominator)
         assert(false && "a rational denominator cannot be zero");
         std::abort();
     }
-    mpq_set_num(value_.get_mpq_t(), numerator.value().get_mpz_t());
-    mpq_set_den(value_.get_mpq_t(), denominator.value().get_mpz_t());
-    value_.canonicalize();
+    mpq_class result;
+    mpq_set_num(result.get_mpq_t(), numerator.value().get_mpz_t());
+    mpq_set_den(result.get_mpq_t(), denominator.value().get_mpz_t());
+    result.canonicalize();
+    storeCanonical(std::move(result));
 }
 
-Rational::Rational(mpq_class value, int) : value_(std::move(value))
+void Rational::storeCanonical(mpq_class value)
 {
-    value_.canonicalize();
+    const auto numerator = mpq_numref(value.get_mpq_t());
+    const auto denominator = mpq_denref(value.get_mpq_t());
+    std::int64_t small;
+    if (mpz_cmp_ui(denominator, 1) == 0 && exportInt64(numerator, small))
+        storage_ = small;
+    else
+        storage_ = std::move(value);
 }
 
 Rational Rational::fromRaw(const mpq_class& value)
 {
-    return Rational(value, 0);
+    mpq_class canonical = value;
+    canonical.canonicalize();
+    Rational result;
+    result.storeCanonical(std::move(canonical));
+    return result;
 }
 
 Rational Rational::fromDouble(double value)
@@ -216,104 +261,193 @@ Rational Rational::fromDouble(double value)
         assert(false && "a non-finite floating value is not rational");
         std::abort();
     }
+    if (value >= -0x1p63 && value < 0x1p63 && std::trunc(value) == value)
+        return Rational(static_cast<std::int64_t>(value));
+
     mpq_class rational;
     mpq_set_d(rational.get_mpq_t(), value);
-    rational.canonicalize();
     return fromRaw(rational);
+}
+
+Rational Rational::fromIntegerBits(const std::uint64_t* words,
+                                   unsigned bitWidth, bool signedValue)
+{
+    assert(bitWidth > 0);
+    const auto signWord = (bitWidth - 1) / 64;
+    const auto signMask = std::uint64_t{1} << ((bitWidth - 1) % 64);
+    mpz_class magnitude;
+    mpz_import(magnitude.get_mpz_t(), signWord + 1, -1, sizeof(*words), 0, 0,
+               words);
+    mpz_fdiv_r_2exp(magnitude.get_mpz_t(), magnitude.get_mpz_t(), bitWidth);
+    if (signedValue && (words[signWord] & signMask))
+        magnitude -= mpz_class(1) << bitWidth;
+    Rational result;
+    result.storeCanonical(mpq_class(std::move(magnitude)));
+    return result;
+}
+
+int Rational::compare(const Rational& lhs, const Rational& rhs)
+{
+    const auto* left = lhs.inlineInteger();
+    const auto* right = rhs.inlineInteger();
+    if (left && right)
+        return (*left > *right) - (*left < *right);
+    if constexpr (sizeof(long) >= sizeof(std::int64_t))
+    {
+        if (left)
+            return -mpq_cmp_si(rhs.large().get_mpq_t(), static_cast<long>(*left), 1);
+        if (right)
+            return mpq_cmp_si(lhs.large().get_mpq_t(), static_cast<long>(*right), 1);
+    }
+    if (left)
+        return mpq_cmp(lhs.value().get_mpq_t(), rhs.large().get_mpq_t());
+    if (right)
+        return mpq_cmp(lhs.large().get_mpq_t(), rhs.value().get_mpq_t());
+    return mpq_cmp(lhs.large().get_mpq_t(), rhs.large().get_mpq_t());
+}
+
+mpq_class Rational::value() const
+{
+    if (const auto* small = inlineInteger())
+    {
+        if constexpr (sizeof(long) >= sizeof(*small))
+            return mpq_class(static_cast<long>(*small));
+        return mpq_class(importInt64(*small));
+    }
+    return large();
 }
 
 std::string Rational::toString() const
 {
-    return value_.get_str();
+    if (const auto* small = inlineInteger())
+        return std::to_string(*small);
+    return large().get_str();
 }
 
 bool Rational::isInteger() const
 {
-    return mpz_cmp_ui(mpq_denref(value_.get_mpq_t()), 1U) == 0;
+    return inlineInteger() || mpz_cmp_ui(mpq_denref(large().get_mpq_t()), 1) == 0;
 }
 
 bool Rational::tryToInt64(std::int64_t& result) const
 {
-    if (!isInteger())
+    const auto* small = inlineInteger();
+    if (!small)
         return false;
-    const std::string encoded =
-        mpz_class(mpq_numref(value_.get_mpq_t())).get_str();
-    std::int64_t parsed = 0;
-    const auto conversion = std::from_chars(
-                                encoded.data(), encoded.data() + encoded.size(), parsed);
-    if (conversion.ec != std::errc() ||
-            conversion.ptr != encoded.data() + encoded.size())
-        return false;
-    result = parsed;
+    result = *small;
     return true;
 }
 
 std::int64_t Rational::toInt64() const
 {
-    std::int64_t result = 0;
-    if (!tryToInt64(result))
-    {
-        assert(false && "rational is not an int64 integer");
-        std::abort();
-    }
-    return result;
+    if (const auto* small = inlineInteger())
+        return *small;
+    assert(false && "rational is not an int64 integer");
+    std::abort();
 }
 
 double Rational::toDouble() const
 {
-    return mpq_get_d(value_.get_mpq_t());
+    if (const auto* small = inlineInteger())
+    {
+        constexpr std::int64_t Exact = std::int64_t{1} << 53;
+        if (*small >= -Exact && *small <= Exact)
+            return static_cast<double>(*small);
+        return value().get_d();
+    }
+    return large().get_d();
 }
 
 Rational Rational::floor() const
 {
+    if (inlineInteger())
+        return *this;
     mpz_class result;
-    mpz_fdiv_q(result.get_mpz_t(), mpq_numref(value_.get_mpq_t()),
-               mpq_denref(value_.get_mpq_t()));
-    return Rational::fromRaw(mpq_class(result));
+    mpz_fdiv_q(result.get_mpz_t(), mpq_numref(large().get_mpq_t()),
+               mpq_denref(large().get_mpq_t()));
+    Rational rounded;
+    rounded.storeCanonical(mpq_class(result));
+    return rounded;
 }
 
 Rational Rational::ceil() const
 {
+    if (inlineInteger())
+        return *this;
     mpz_class result;
-    mpz_cdiv_q(result.get_mpz_t(), mpq_numref(value_.get_mpq_t()),
-               mpq_denref(value_.get_mpq_t()));
-    return Rational::fromRaw(mpq_class(result));
+    mpz_cdiv_q(result.get_mpz_t(), mpq_numref(large().get_mpq_t()),
+               mpq_denref(large().get_mpq_t()));
+    Rational rounded;
+    rounded.storeCanonical(mpq_class(result));
+    return rounded;
 }
 
 Rational Rational::dividedByPowerOfTwo(unsigned exponent) const
 {
-    Rational result;
-    mpq_div_2exp(result.value_.get_mpq_t(), value_.get_mpq_t(), exponent);
-    return result;
+    Rational result = *this;
+    return result.divideByPowerOfTwoInPlace(exponent);
 }
 
 Rational& Rational::assignSum(const Rational& lhs, const Rational& rhs)
 {
-    mpq_add(value_.get_mpq_t(), lhs.value_.get_mpq_t(), rhs.value_.get_mpq_t());
+    const auto* left = lhs.inlineInteger();
+    const auto* right = rhs.inlineInteger();
+    std::int64_t result;
+    if (left && right && CheckedInt64::add(*left, *right, result))
+        storage_ = result;
+    else
+        storeCanonical(mpq_class(lhs.value() + rhs.value()));
     return *this;
 }
 
 Rational& Rational::divideByPowerOfTwoInPlace(unsigned exponent)
 {
-    mpq_div_2exp(value_.get_mpq_t(), value_.get_mpq_t(), exponent);
+    if (const auto* small = inlineInteger())
+    {
+        if (*small == 0 || exponent == 0)
+            return *this;
+        if (exponent < 63)
+        {
+            const auto divisor = std::int64_t{1} << exponent;
+            if (*small % divisor == 0)
+            {
+                storage_ = *small / divisor;
+                return *this;
+            }
+        }
+    }
+    mpq_class result = value();
+    mpq_div_2exp(result.get_mpq_t(), result.get_mpq_t(), exponent);
+    storeCanonical(std::move(result));
     return *this;
 }
 
 Rational& Rational::operator+=(const Rational& rhs)
 {
-    value_ += rhs.value_;
-    return *this;
+    return assignSum(*this, rhs);
 }
 
 Rational& Rational::operator-=(const Rational& rhs)
 {
-    value_ -= rhs.value_;
+    const auto* left = inlineInteger();
+    const auto* right = rhs.inlineInteger();
+    std::int64_t result;
+    if (left && right && CheckedInt64::sub(*left, *right, result))
+        storage_ = result;
+    else
+        storeCanonical(mpq_class(value() - rhs.value()));
     return *this;
 }
 
 Rational& Rational::operator*=(const Rational& rhs)
 {
-    value_ *= rhs.value_;
+    const auto* left = inlineInteger();
+    const auto* right = rhs.inlineInteger();
+    std::int64_t result;
+    if (left && right && CheckedInt64::mul(*left, *right, result))
+        storage_ = result;
+    else
+        storeCanonical(mpq_class(value() * rhs.value()));
     return *this;
 }
 
@@ -324,8 +458,20 @@ Rational& Rational::operator/=(const Rational& rhs)
         assert(false && "division by zero rational");
         std::abort();
     }
-    value_ /= rhs.value_;
+    const auto* left = inlineInteger();
+    const auto* right = rhs.inlineInteger();
+    std::int64_t result;
+    if (left && right && CheckedInt64::div(*left, *right, result) &&
+            result * *right == *left)
+        storage_ = result;
+    else
+        storeCanonical(mpq_class(value() / rhs.value()));
     return *this;
+}
+
+Rational operator-(const Rational& value)
+{
+    return Rational() - value;
 }
 
 Bound::Bound() = default;
@@ -3457,11 +3603,10 @@ bool BoxDomain::leqDomain(const AbstractDomain& other) const
         return true;
     if (box.bottom_)
         return false;
-    for (Variable variable : box.boundedVariables())
-    {
-        if (!intervalIncluded(boundAt(variable), box.boundAt(variable)))
-            return false;
-    }
+    for (const auto& entry : box.boundPages_)
+        for (const auto& slot : entry.page->bounds)
+            if (slot && !intervalIncluded(boundAt(slot->variable), slot->interval))
+                return false;
     return true;
 }
 

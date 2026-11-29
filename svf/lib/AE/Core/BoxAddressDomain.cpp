@@ -364,52 +364,7 @@ BoxAddressDomain BoxAddressDomain::withoutValues(
             selectedNumbers.boundPages_.push_back({entry.index, std::move(selected)});
     }
 
-    auto& pointers = result.addresses_;
-    if (!addresses_.paged_)
-    {
-        pointers.smallValues_ = addresses_.smallValues_;
-        pointers.size_ = addresses_.size_;
-        const auto& values = *addresses_.smallValues_;
-        const auto first = std::find_if(values.begin(), values.end(),
-                                        [&](const auto& value)
-        {
-            return omitted.count(value.first);
-        });
-        if (first != values.end())
-        {
-            pointers.smallValues_ = std::make_shared<AddressDomain::SmallValues>(
-                                        values.begin(), first);
-            for (auto it = first; it != values.end(); ++it)
-                if (!omitted.count(it->first))
-                    pointers.smallValues_->push_back(*it);
-            pointers.size_ = pointers.smallValues_->size();
-        }
-    }
-    else
-    {
-        pointers.paged_ = true;
-        pointers.size_ = addresses_.size_;
-        pointers.pages_.reserve(addresses_.pages_.size());
-        for (const auto& entry : addresses_.pages_)
-        {
-            std::shared_ptr<AddressDomain::ValuePage> selected;
-            for (std::size_t i = 0; i < AddressDomain::ValuesPerPage; ++i)
-            {
-                const auto& slot = entry.page->values[i];
-                if (slot && omitted.count(slot->variable))
-                {
-                    if (!selected)
-                        selected = std::make_shared<AddressDomain::ValuePage>(*entry.page);
-                    selected->values[i].reset();
-                    --pointers.size_;
-                }
-            }
-            if (!selected)
-                pointers.pages_.push_back(entry);
-            else if (!AddressDomain::pageIsEmpty(*selected))
-                pointers.pages_.push_back({entry.index, std::move(selected)});
-        }
-    }
+    result.addresses_ = addresses_.without(omitted);
 
     const auto selectInitialization = [&](const InitializationDomain& source)
     {
