@@ -1217,12 +1217,6 @@ void SemiSparseAbstractInterpretation::restoreCallerFrameAfterSharedCallee(
                                  ? this->svfir->getBaseObject(object->getId()) : nullptr;
         if (!base)
             return;
-        const bool privateStack = base->isStack() && !exposesAllObjects &&
-                                  !exposedBases.test(base->getId());
-        if (privateStack)
-            denseState.restoreMissingMemoryFrom(caller, content);
-        else
-            denseState.restoreMissingAddressFrom(caller, content);
         // A shared callee may carry initialized Top from another callsite.
         // Restore this call's pointer only if its private stack allocation
         // cannot escape and no reached callee transfer can write it. A mixed
@@ -1231,7 +1225,8 @@ void SemiSparseAbstractInterpretation::restoreCallerFrameAfterSharedCallee(
         // the current caller, whose slot is definitely initialized here.
         const InitializationState mergedAddressInitialization =
             denseState.addressInitialization().value(content);
-        if (privateStack && base->getFunction() == call->getCaller() &&
+        const bool provedUnmodified = base->isStack() &&
+                base->getFunction() == call->getCaller() &&
                 caller.addressInitialization().value(content) ==
                 InitializationState::Initialized &&
                 (mergedAddressInitialization == InitializationState::Initialized ||
@@ -1239,7 +1234,19 @@ void SemiSparseAbstractInterpretation::restoreCallerFrameAfterSharedCallee(
                 caller.addressSet(content).isFinite() &&
                 !caller.addressSet(content).empty() &&
                 denseState.addressSet(content).isTop() &&
-                callerStackUnmodifiedByCallee(returnSite, base))
+                callerStackUnmodifiedByCallee(returnSite, base);
+        // A reconstructed Post caller can have an unknown actual argument
+        // even when the forward caller had a finite one. That broad flag does
+        // not defeat the object-specific no-escape/no-mod proof above.
+        const bool privateStack = base->isStack() &&
+                                  ((!exposesAllObjects &&
+                                    !exposedBases.test(base->getId())) ||
+                                   provedUnmodified);
+        if (privateStack)
+            denseState.restoreMissingMemoryFrom(caller, content);
+        else
+            denseState.restoreMissingAddressFrom(caller, content);
+        if (provedUnmodified)
             denseState.assignValueFrom(content, caller, content);
     };
     for (SVF::Variable content : nonDefaultVariables(caller))
