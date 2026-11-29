@@ -31,6 +31,7 @@
 #include <utility>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 namespace SVF
@@ -123,18 +124,23 @@ public:
     }
 
 private:
-    void registerObject(const ObjVar& object) const;
+    struct ObjectBinding
+    {
+        SVF::Location location;
+        SVF::Variable content;
+    };
+
+    const ObjectBinding& registerObject(const ObjVar& object) const;
 
     std::map<const ValVar*, SVF::Variable> variables_;
     std::vector<const ValVar*> valuesByVariableId_;
-    mutable std::map<const ObjVar*, SVF::Location> locations_;
-    mutable std::map<SVF::Location, const ObjVar*> objects_;
-    mutable std::map<const ObjVar*, SVF::Variable>
-    contentVariables_;
+    mutable std::unordered_map<const ObjVar*, ObjectBinding> objectBindings_;
+    // Location zero is reserved for null. All other IDs are assigned in
+    // insertion order, including fields that share a content variable.
+    mutable std::vector<const ObjVar*> objectsByLocationId_{nullptr};
     mutable std::vector<const ObjVar*> contentObjectsByVariableId_;
     mutable SVF::MemoryLayout memoryLayout_;
     mutable std::uint64_t nextVariableId_ = 1;
-    mutable std::uint64_t nextLocationId_ = 1;
     mutable std::set<std::uint32_t> syntheticVariables_;
     mutable std::map<const ObjVar*, SVF::Variable> sizeVariables_;
     mutable std::map<std::uint32_t, const ObjVar*> sizeObjects_;

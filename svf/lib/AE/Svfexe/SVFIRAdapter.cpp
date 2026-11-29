@@ -213,14 +213,14 @@ Variable nextVariable(std::uint64_t& next,
     return Variable(static_cast<std::uint32_t>(next++), type);
 }
 
-Location nextLocation(std::uint64_t& next)
+Location nextLocation(std::size_t next)
 {
     if (next > std::numeric_limits<std::uint32_t>::max())
     {
         assert(false && "too many abstract-domain locations");
         std::abort();
     }
-    return Location(static_cast<std::uint32_t>(next++));
+    return Location(static_cast<std::uint32_t>(next));
 }
 
 } // namespace
@@ -293,17 +293,21 @@ SVFIRAdapter::SVFIRAdapter(const SVFIR& svfir)
     addObjectContents(true);
 }
 
-void SVFIRAdapter::registerObject(const ObjVar& object) const
+const SVFIRAdapter::ObjectBinding&
+SVFIRAdapter::registerObject(const ObjVar& object) const
 {
-    if (locations_.count(&object) != 0)
-        return;
+    const auto found = objectBindings_.find(&object);
+    if (found != objectBindings_.end())
+        return found->second;
 
-    const Location location = nextLocation(nextLocationId_);
+    const Location location = nextLocation(objectsByLocationId_.size());
     const auto* field = SVFUtil::dyn_cast<GepObjVar>(&object);
     const ObjVar* base = field ? field->getBaseObj() : nullptr;
     static const bool separate = std::getenv("SVF_AE_RUNTIME_FIELDS_SEPARATE") != nullptr;
-    if (runtimeFieldsFrozen_ && !separate && base &&
-            !SVFUtil::cast<BaseObjVar>(base)->isConstDataOrConstGlobal())
+    const bool summarized = runtimeFieldsFrozen_ && !separate && base &&
+                            !SVFUtil::cast<BaseObjVar>(base)->isConstDataOrConstGlobal();
+    Variable content;
+    if (summarized)
     {
         auto summary = runtimeFieldSummaries_.find(base);
         if (summary == runtimeFieldSummaries_.end())
@@ -314,22 +318,22 @@ void SVFIRAdapter::registerObject(const ObjVar& object) const
             contentObjectsByVariableId_[variable.id()] = base;
             summary = runtimeFieldSummaries_.emplace(base, variable).first;
         }
-        locations_.emplace(&object, location);
-        objects_.emplace(location, &object);
-        contentVariables_.emplace(&object, summary->second);
+        content = summary->second;
         summarizedFields_.insert(&object);
-        memoryLayout_.extend(location, summary->second);
-        return;
     }
-    const Variable content =
-        nextVariable(nextVariableId_, contentNumericType(object));
-    locations_.emplace(&object, location);
-    objects_.emplace(location, &object);
-    contentVariables_.emplace(&object, content);
-    contentObjectsByVariableId_.resize(content.id() + 1);
-    contentObjectsByVariableId_[content.id()] = &object;
+    else
+    {
+        content = nextVariable(nextVariableId_, contentNumericType(object));
+        contentObjectsByVariableId_.resize(content.id() + 1);
+        contentObjectsByVariableId_[content.id()] = &object;
+    }
+    const auto& binding = objectBindings_.emplace(
+                              &object, ObjectBinding{location, content}).first->second;
+    objectsByLocationId_.push_back(&object);
     memoryLayout_.extend(location, content);
-    if (objectRegistration_) objectRegistration_(object, content);
+    if (!summarized && objectRegistration_)
+        objectRegistration_(object, content);
+    return binding;
 }
 
 bool SVFIRAdapter::contains(const ValVar& value) const
@@ -339,7 +343,7 @@ bool SVFIRAdapter::contains(const ValVar& value) const
 
 bool SVFIRAdapter::contains(const ObjVar& object) const
 {
-    return locations_.count(&object) != 0;
+    return objectBindings_.count(&object) != 0;
 }
 
 Variable SVFIRAdapter::variable(const ValVar& value) const
@@ -362,20 +366,12 @@ const ValVar* SVFIRAdapter::value(Variable variable) const
 
 Location SVFIRAdapter::location(const ObjVar& object) const
 {
-    const auto iterator = locations_.find(&object);
-    if (iterator != locations_.end())
-        return iterator->second;
-    registerObject(object);
-    return locations_.find(&object)->second;
+    return registerObject(object).location;
 }
 
 Variable SVFIRAdapter::contentVariable(const ObjVar& object) const
 {
-    const auto iterator = contentVariables_.find(&object);
-    if (iterator != contentVariables_.end())
-        return iterator->second;
-    registerObject(object);
-    return contentVariables_.find(&object)->second;
+    return registerObject(object).content;
 }
 
 const ObjVar* SVFIRAdapter::contentObject(Variable variable) const
@@ -433,13 +429,12 @@ bool SVFIRAdapter::isPointer(Variable variable) const
 
 const ObjVar& SVFIRAdapter::object(Location location) const
 {
-    const auto iterator = objects_.find(location);
-    if (iterator == objects_.end())
+    if (location.isNull() || location.id() >= objectsByLocationId_.size())
     {
         assert(false && "location is not tracked by this adapter");
         std::abort();
     }
-    return *iterator->second;
+    return *objectsByLocationId_[location.id()];
 }
 
 } // namespace SVF
