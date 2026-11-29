@@ -1225,13 +1225,17 @@ void SemiSparseAbstractInterpretation::restoreCallerFrameAfterSharedCallee(
             denseState.restoreMissingAddressFrom(caller, content);
         // A shared callee may carry initialized Top from another callsite.
         // Restore this call's pointer only if its private stack allocation
-        // cannot escape and no reached callee transfer can write it. Leave
-        // mixed initialization and all uncertain mod/ref cases untouched.
+        // cannot escape and no reached callee transfer can write it. A mixed
+        // initialization guard can arise because another caller has not
+        // created this stack slot; it is not an uninitialized alternative for
+        // the current caller, whose slot is definitely initialized here.
+        const InitializationState mergedAddressInitialization =
+            denseState.addressInitialization().value(content);
         if (privateStack && base->getFunction() == call->getCaller() &&
                 caller.addressInitialization().value(content) ==
                 InitializationState::Initialized &&
-                denseState.addressInitialization().value(content) ==
-                InitializationState::Initialized &&
+                (mergedAddressInitialization == InitializationState::Initialized ||
+                 mergedAddressInitialization == InitializationState::Top) &&
                 caller.addressSet(content).isFinite() &&
                 !caller.addressSet(content).empty() &&
                 denseState.addressSet(content).isTop() &&
