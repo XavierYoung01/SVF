@@ -2977,16 +2977,24 @@ void AbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
 {
     if (intervalPreanalysis_)
         intervalStatementInputs_.insert_or_assign(stmt, state(stmt->getICFGNode()));
-    // Memory-copy annotations synthesize pointer-analysis loads/stores. The
-    // byte-aware external model owns their numerical effects; applying both
-    // models can havoc memory even for a zero-length copy.
+    // External string copies synthesize pointer-analysis loads/stores. Keep
+    // those edges in SVFIR for sparse dependencies, but let the byte-aware
+    // external model own destination writes. Replaying the synthetic stores
+    // can havoc unrelated memory when their destination points-to set is
+    // unknown. The same transfer path is used by the Post equation replay.
     if (SVFUtil::isa<LoadStmt>(stmt) || SVFUtil::isa<StoreStmt>(stmt))
     {
         const auto* call = SVFUtil::dyn_cast<CallICFGNode>(stmt->getICFGNode());
         const FunObjVar* callee = call ? call->getCalledFunction() : nullptr;
-        if (callee && SVFUtil::isExtCall(callee) &&
-                ExtAPI::getExtAPI()->hasExtFuncAnnotation(callee, "MEMCPY"))
-            return;
+        if (callee && SVFUtil::isExtCall(callee))
+        {
+            ExtAPI* extAPI = ExtAPI::getExtAPI();
+            if (extAPI->hasExtFuncAnnotation(callee, "MEMCPY") ||
+                    (SVFUtil::isa<StoreStmt>(stmt) &&
+                     (extAPI->hasExtFuncAnnotation(callee, "STRCPY") ||
+                      extAPI->hasExtFuncAnnotation(callee, "STRCAT"))))
+                return;
+        }
     }
     if (const AddrStmt* addr = SVFUtil::dyn_cast<AddrStmt>(stmt))
     {
