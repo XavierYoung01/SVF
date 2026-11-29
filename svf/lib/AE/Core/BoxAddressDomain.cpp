@@ -505,34 +505,56 @@ void BoxAddressDomain::combineBoxNumbers(
     if (result.isBottomDomain())
         return;
 
-    // Walk the sorted Box pages directly. Resolve the initialization bits
-    // once per group of coordinates in the same typed guard page.
+    // Bound IDs increase as we scan the numerical pages. Seek the matching
+    // group of guard pages once per ID range. Types can alternate within a
+    // range, so every lookup starts at the first guard page in that group.
     const auto initialized = [](const InitializationDomain& guards)
     {
-        return [&guards, cachedKey = std::optional<Variable>{},
+        return [&guards, first = guards.pages_->begin(),
+                range = std::optional<std::uint32_t>{},
+                cachedType = std::optional<NumericType>{},
                 mask = std::uint64_t{0}](Variable variable) mutable
         {
             const auto width = InitializationDomain::ValuesPerPage;
-            const Variable key(variable.id() / width, variable.type());
-            if (cachedKey != key)
+            const auto pageID = variable.id() / width;
+            const auto end = guards.pages_->end();
+            if (range != pageID)
             {
-                const auto& pages = *guards.pages_;
-                const auto it = std::lower_bound(
-                    pages.begin(), pages.end(), key,
-                    [](const InitializationDomain::PageEntry& entry, Variable target)
+                if (first != end && first->key.id() < pageID)
+                    ++first;
+                if (first != end && first->key.id() < pageID)
+                    first = std::lower_bound(first, end, pageID,
+                        [](const InitializationDomain::PageEntry& entry,
+                           std::uint32_t id)
+                    {
+                        return entry.key.id() < id;
+                    });
+                range = pageID;
+                cachedType.reset();
+            }
+            if (cachedType != variable.type())
+            {
+                const InitializationDomain::Page* page = nullptr;
+                for (auto it = first; it != end && it->key.id() == pageID; ++it)
                 {
-                    return entry.key < target;
-                });
-                const auto* page = it != pages.end() && it->key == key
-                                   ? it->page.get() : nullptr;
+                    if (it->key.type() == variable.type())
+                    {
+                        page = it->page.get();
+                        break;
+                    }
+                }
                 mask = InitializationDomain::expanded(page, guards.default_).initialized;
-                cachedKey = key;
+                cachedType = variable.type();
             }
             return (mask & (std::uint64_t{1} << (variable.id() % width))) != 0;
         };
     };
     auto leftInitialized = initialized(numericalInitialization_);
     auto rightInitialized = initialized(other.numericalInitialization_);
+    const bool sharedGuards = numericalInitialization_.pages_ ==
+                              other.numericalInitialization_.pages_ &&
+                              numericalInitialization_.default_ ==
+                              other.numericalInitialization_.default_;
 
     const auto& leftBox = static_cast<const BoxDomain&>(*numerical_);
     const auto& rightBox = static_cast<const BoxDomain&>(*other.numerical_);
@@ -567,7 +589,8 @@ void BoxAddressDomain::combineBoxNumbers(
             const Interval& first = a ? a->interval : top;
             const Interval& second = b ? b->interval : top;
             const bool firstInitialized = leftInitialized(variable);
-            const bool secondInitialized = rightInitialized(variable);
+            const bool secondInitialized = sharedGuards ? firstInitialized :
+                                           rightInitialized(variable);
             if (firstInitialized && secondInitialized &&
                     (&first == &second || first == second))
                 continue;
