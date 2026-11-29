@@ -2050,6 +2050,8 @@ FullSparseAbstractInterpretation::collectWTOInputScope(
     std::vector<const ICFGNode*> nodes(body.begin(), body.end());
     const auto addValue = [&](const SVFVar* value)
     {
+        if (!value)
+            return;
         if (const auto* scalar = SVFUtil::dyn_cast<ValVar>(value);
                 scalar && adapter_.contains(*scalar))
             scalars.insert(adapter_.variable(*scalar));
