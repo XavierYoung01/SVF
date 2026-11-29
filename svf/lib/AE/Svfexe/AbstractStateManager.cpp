@@ -1105,7 +1105,17 @@ bool AbstractInterpretation::isFreedMemory(SVF::Location location,
 {
     if (abstractTrace_.count(node) == 0 || location.isNull())
         return false;
-    return state(node).lifetimes().mayBeFreed(location);
+    const auto& lifetimes = state(node).lifetimes();
+    if (lifetimes.mayBeFreed(location))
+        return true;
+    // A GEP selects a subobject of the same allocation. Registering a new
+    // field after free must not make that field appear live.
+    const auto* field = SVFUtil::dyn_cast<GepObjVar>(objectAt(location));
+    if (!field)
+        return false;
+    const auto* base = field->getBaseObj();
+    return adapter_.contains(*base) &&
+           lifetimes.mayBeFreed(adapter_.location(*base));
 }
 
 void AbstractInterpretation::updateValue(const SVFVar* var,
