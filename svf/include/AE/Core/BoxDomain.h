@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <memory>
 #include <optional>
 #include <set>
@@ -215,6 +216,34 @@ private:
                     }
             }
             return true;
+        }
+
+        // Visit the union of two Page16 stores in ID order without building
+        // and sorting temporary support vectors or looking each slot up again.
+        template <typename Visitor>
+        void forEachPage16Union(const BoundStore& other, Visitor visit) const
+        {
+            assert(width_ == 16 && other.width_ == 16);
+            const auto& left = std::get<Directory>(storage_);
+            const auto& right = std::get<Directory>(other.storage_);
+            auto l = left.begin();
+            auto r = right.begin();
+            while (l != left.end() || r != right.end())
+            {
+                const bool takeLeft = l != left.end() &&
+                    (r == right.end() || l->index <= r->index);
+                const bool takeRight = r != right.end() &&
+                    (l == left.end() || r->index <= l->index);
+                const Slot* lhs = takeLeft ? (l++)->page.get() : nullptr;
+                const Slot* rhs = takeRight ? (r++)->page.get() : nullptr;
+                for (std::size_t i = 0; i < 16; ++i)
+                {
+                    const BoundSlot* a = lhs && lhs[i] ? &*lhs[i] : nullptr;
+                    const BoundSlot* b = rhs && rhs[i] ? &*rhs[i] : nullptr;
+                    if ((a || b) && !visit(a, b))
+                        return;
+                }
+            }
         }
     };
 

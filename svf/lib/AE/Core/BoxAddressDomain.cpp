@@ -471,47 +471,161 @@ void BoxAddressDomain::combineInitialized(
     }
     else
     {
-        const auto numbers = mergedVariables(numerical_->supportVariables(),
-                                             other.numerical_->supportVariables());
-        for (Variable variable : numbers)
+        const auto& leftBox = static_cast<const BoxDomain&>(*numerical_);
+        const auto& rightBox = static_cast<const BoxDomain&>(*other.numerical_);
+        const bool page16 =
+            leftBox.config_.storage.values == BoxStorage::Page16 &&
+            leftBox.config_.storage.objectContents == BoxStorage::Page16 &&
+            rightBox.config_.storage.values == BoxStorage::Page16 &&
+            rightBox.config_.storage.objectContents == BoxStorage::Page16;
+        if (page16 && !result.isBottomDomain())
         {
-            if (result.isBottomDomain())
-                break;
-            const auto& leftBox = static_cast<const BoxDomain&>(*numerical_);
-            const auto& rightBox = static_cast<const BoxDomain&>(*other.numerical_);
-            if (mayBeInitialized(numericalInitialization_.value(variable)) &&
-                    mayBeInitialized(other.numericalInitialization_.value(variable)) &&
-                    leftBox.boundAt(variable) == rightBox.boundAt(variable))
-                continue;
-            Interval number = interval(variable);
-            const Interval nextNumber = other.interval(variable);
-            if (intersect)
-                number.meetWith(nextNumber);
-            else
+            const Interval top = Interval::top();
+            const Interval bottom = Interval::bottom();
+            const bool sharedGuards =
+                numericalInitialization_.pages_ ==
+                    other.numericalInitialization_.pages_ &&
+                numericalInitialization_.default_ ==
+                    other.numericalInitialization_.default_;
+            // Bound stores are scanned in increasing ID order. Each role has
+            // its own scan: a Value ID may overlap an ObjectContent ID, so a
+            // cursor from the first store cannot be reused for the second.
+            const auto initialized = [](const InitializationDomain& guards)
             {
-                if (operation == Combination::Widen && !number.isBottom() &&
-                        !nextNumber.isBottom())
-                    number.widenWith(nextNumber);
-                else
-                    number.joinWith(nextNumber);
-            }
-            if (number.isBottom())
-            {
-                // Clear even a latent raw constraint under an inactive guard:
-                // mutable domain access must not make it survive a combination.
-                result.numerical_->forget(variable);
-                if (intersect)
+                return [&guards, first = guards.pages_->begin(),
+                        cachedPage = std::optional<std::uint32_t>{},
+                        cachedType = std::optional<NumericType>{},
+                        cachedRole = std::optional<Variable::Role>{},
+                        mask = std::uint64_t{0}](Variable variable) mutable
                 {
-                    const auto guard =
-                        result.numericalInitialization_.value(variable);
-                    result.numericalInitialization_.assign(
-                        variable,
-                        static_cast<InitializationState>(
-                            static_cast<unsigned>(guard) & 1U));
+                    const auto pageID = variable.id() /
+                        InitializationDomain::ValuesPerPage;
+                    const auto end = guards.pages_->end();
+                    if (cachedPage != pageID)
+                    {
+                        first = std::lower_bound(first, end, pageID,
+                            [](const InitializationDomain::PageEntry& entry,
+                               std::uint32_t id)
+                        {
+                            return entry.key.id() < id;
+                        });
+                        cachedPage = pageID;
+                        cachedType.reset();
+                        cachedRole.reset();
+                    }
+                    if (cachedType != variable.type() ||
+                            cachedRole != variable.role())
+                    {
+                        const InitializationDomain::Page* page = nullptr;
+                        for (auto it = first;
+                                it != end && it->key.id() == pageID; ++it)
+                            if (it->key.type() == variable.type() &&
+                                    it->key.role() == variable.role())
+                            {
+                                page = it->page.get();
+                                break;
+                            }
+                        mask = InitializationDomain::expanded(
+                                   page, guards.default_).initialized;
+                        cachedType = variable.type();
+                        cachedRole = variable.role();
+                    }
+                    return (mask & (std::uint64_t{1} <<
+                                    (variable.id() % InitializationDomain::ValuesPerPage))) != 0;
+                };
+            };
+            const auto scan = [&](const BoxDomain::BoundStore& left,
+                                  const BoxDomain::BoundStore& right)
+            {
+                auto leftInitialized = initialized(numericalInitialization_);
+                auto rightInitialized = initialized(other.numericalInitialization_);
+                const auto visit = [&](const BoxDomain::BoundSlot* a,
+                                       const BoxDomain::BoundSlot* b)
+                {
+                    if (a && b && a->variable != b->variable)
+                    {
+                        assert(false && "Variable ID was reused with a different type");
+                        std::abort();
+                    }
+                    const Variable variable = a ? a->variable : b->variable;
+                    const Interval& first = a ? a->interval : top;
+                    const Interval& second = b ? b->interval : top;
+                    const bool firstIsInitialized = leftInitialized(variable);
+                    const bool secondIsInitialized = sharedGuards ?
+                        firstIsInitialized : rightInitialized(variable);
+                    if (firstIsInitialized && secondIsInitialized && first == second)
+                        return true;
+
+                    Interval number = firstIsInitialized ? first : bottom;
+                    const Interval& incoming = secondIsInitialized ? second : bottom;
+                    if (intersect)
+                        number.meetWith(incoming);
+                    else if (operation == Combination::Widen &&
+                             firstIsInitialized && secondIsInitialized)
+                        number.widenWith(incoming);
+                    else
+                        number.joinWith(incoming);
+                    if (number.isBottom())
+                    {
+                        result.numerical_->forget(variable);
+                        if (intersect)
+                        {
+                            const auto guard =
+                                result.numericalInitialization_.value(variable);
+                            result.numericalInitialization_.assign(
+                                variable, static_cast<InitializationState>(
+                                    static_cast<unsigned>(guard) & 1U));
+                        }
+                    }
+                    else if (number != first)
+                        result.numerical_->assignBound(variable, number);
+                    return !result.isBottomDomain();
+                };
+                left.forEachPage16Union(right, visit);
+            };
+            scan(leftBox.values_, rightBox.values_);
+            if (!result.isBottomDomain())
+                scan(leftBox.objectContents_, rightBox.objectContents_);
+        }
+        else if (!result.isBottomDomain())
+        {
+            const auto numbers = mergedVariables(numerical_->supportVariables(),
+                                                 other.numerical_->supportVariables());
+            for (Variable variable : numbers)
+            {
+                if (result.isBottomDomain())
+                    break;
+                if (mayBeInitialized(numericalInitialization_.value(variable)) &&
+                        mayBeInitialized(other.numericalInitialization_.value(variable)) &&
+                        leftBox.boundAt(variable) == rightBox.boundAt(variable))
+                    continue;
+                Interval number = interval(variable);
+                const Interval nextNumber = other.interval(variable);
+                if (intersect)
+                    number.meetWith(nextNumber);
+                else
+                {
+                    if (operation == Combination::Widen && !number.isBottom() &&
+                            !nextNumber.isBottom())
+                        number.widenWith(nextNumber);
+                    else
+                        number.joinWith(nextNumber);
                 }
+                if (number.isBottom())
+                {
+                    result.numerical_->forget(variable);
+                    if (intersect)
+                    {
+                        const auto guard =
+                            result.numericalInitialization_.value(variable);
+                        result.numericalInitialization_.assign(
+                            variable, static_cast<InitializationState>(
+                                static_cast<unsigned>(guard) & 1U));
+                    }
+                }
+                else if (number != numerical_->bound(variable))
+                    result.numerical_->assignBound(variable, number);
             }
-            else if (number != numerical_->bound(variable))
-                result.numerical_->assignBound(variable, number);
         }
     }
     const auto pointers = mergedVariables(addresses_.nonDefaultVariables(),
