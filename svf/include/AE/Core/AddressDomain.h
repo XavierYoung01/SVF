@@ -45,7 +45,8 @@ namespace SVF
 class Location
 {
 public:
-    explicit Location(std::uint32_t id = 0) : id_(id) {}
+    Location() = default;
+    explicit Location(std::uint32_t id) : id_(id) {}
 
     static Location null()
     {
@@ -75,7 +76,7 @@ public:
     }
 
 private:
-    std::uint32_t id_;
+    std::uint32_t id_ = 0;
 };
 
 /// Representation of the finite set in each address value.
