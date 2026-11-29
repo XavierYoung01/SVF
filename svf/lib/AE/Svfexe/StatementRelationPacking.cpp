@@ -145,7 +145,7 @@ StatementPackingResult StatementRelationPacking::pack(
                     const bool rightConstant = SVFUtil::isa<ConstIntValVar>(binary->getOpVar(1));
                     const bool affineCopy = (binary->getOpcode() == BinaryOPStmt::Add &&
                                              leftConstant != rightConstant) ||
-                                            (binary->getOpcode() == BinaryOPStmt::Sub && rightConstant);
+                                            (binary->getOpcode() == BinaryOPStmt::Sub && (rightConstant || leftConstant));
                     const bool difference = binary->getOpcode() == BinaryOPStmt::Sub &&
                                             !leftConstant && !rightConstant;
                     if (!affineCopy && !difference)
