@@ -437,6 +437,11 @@ protected:
     /// Virtual so full-sparse can layer per-MRSVFGNode obj pulls on top of the
     /// base ICFG-edge merge.
     virtual bool mergeStatesFromPredecessors(const ICFGNode* node);
+    virtual bool mergeWTOComponentHead(const ICFGWTOComp*,
+                                       const ICFGNode* node)
+    {
+        return mergeStatesFromPredecessors(node);
+    }
     void initializeSparseObjectRoutes();
     State sparseObjectPredecessor(const State&) const;
     void pullSparseObjectRoutes(const ICFGNode*, const State* previous);

@@ -211,6 +211,8 @@ protected:
         State&, const RetICFGNode*, const State&,
         const std::set<SVF::Variable>&) const override;
     bool mergeStatesFromPredecessors(const ICFGNode*) override;
+    bool mergeWTOComponentHead(const ICFGWTOComp*,
+                               const ICFGNode*) override;
     State propagatedState(const State&) const override;
     bool widenCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&,
                          const ICFGCycleWTO*) override;
@@ -218,6 +220,39 @@ protected:
                           const SVF::AbstractDomain&,
                           const ICFGCycleWTO*) override;
     using Base = SemiSparseAbstractInterpretation;
+
+private:
+    struct WTOInputScope
+    {
+        std::vector<SVF::Variable> scalars;
+        std::vector<const ICFGNode*> boundary;
+        bool supported = true;
+    };
+
+    struct WTOInput
+    {
+        State merged;
+        std::optional<State> refinement;
+        State values;
+        State definitions;
+        NodeBS defined;
+        std::vector<std::optional<State>> boundary;
+        std::vector<std::optional<State>> boundaryRefinements;
+        std::set<SVF::Variable> memorySupport;
+        std::set<SVF::Variable> previousMemorySupport;
+        std::size_t fallbackObjects;
+        std::size_t memoryCells;
+        bool fallbackAll;
+        bool widenSummary;
+
+        bool covers(const WTOInput&) const;
+    };
+
+    WTOInputScope collectWTOInputScope(const ICFGWTOComp*) const;
+    WTOInput snapshotWTOInput(const WTOInputScope&, const ICFGNode*);
+    bool reuseWTOInputs_ = false;
+    Map<const ICFGWTOComp*, WTOInputScope> wtoInputScopes_;
+    Map<const ICFGWTOComp*, WTOInput> wtoInputs_;
 };
 
 } // namespace SVF

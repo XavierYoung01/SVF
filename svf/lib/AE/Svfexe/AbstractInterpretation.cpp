@@ -2500,7 +2500,7 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
             const ICFGNode* node = singleton->getICFGNode();
             if (replaySingleton(node))
                 continue;
-            if (mergeStatesFromPredecessors(node))
+            if (mergeWTOComponentHead(comp, node))
             {
                 handleICFGNode(node);
                 if (node == funEntry && previousEntry &&
@@ -2537,7 +2537,7 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
         else if (const ICFGCycleWTO* cycle =
                      SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
         {
-            if (mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
+            if (mergeWTOComponentHead(comp, cycle->head()->getICFGNode()))
                 handleLoopOrRecursion(cycle, caller);
         }
     }
