@@ -2003,11 +2003,11 @@ void AbstractInterpretation::pullSparseObjectRoutes(const ICFGNode* node,
                 continue;
             const auto from = memoryVariable(*object, *source),
                        to = memoryVariable(*object, merged);
-            if (pulled.test(id))
+            if (pulled.test(content.id()))
                 merged.joinValueFrom(to, *source, from);
             else
                 merged.assignValueFrom(to, *source, from);
-            pulled.set(id);
+            pulled.set(content.id());
             objectRouteDefinitions_[node].insert(content);
         }
     }
