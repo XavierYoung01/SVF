@@ -4,7 +4,7 @@
 ;   stack field before free: Safe
 ;   stack field after free:  Safe
 ;   global field before free: Safe
-;   global field after free:  Safe
+;   global field after free:  May (conservative invalid-free model)
 ;   heap object after free:  May
 ; This does not claim that invalid free is defined C behavior.
 target datalayout = "e-m:e-p:32:32-i64:64-f80:32-n8:16:32-S128"

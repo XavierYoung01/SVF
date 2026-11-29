@@ -1,11 +1,11 @@
 ; A skipped recursive body may free a heap allocation, while the caller's
-; stack and global allocations remain live. main passes depth 0, so the
+; stack allocation remains live. main passes depth 0, so the
 ; concrete execution performs one valid free and does not recurse.
 ; Expected main load-address outcomes in instruction order:
 ;   stack field before call:  Safe
 ;   heap before call:         Safe
 ;   stack field after call:   Safe
-;   global field after call:  Safe
+;   global field after call:  May (recursive lifetime TOP retained)
 ;   heap after call:          May
 target datalayout = "e-m:e-p:32:32-i64:64-f80:32-n8:16:32-S128"
 target triple = "i386-unknown-linux-gnu"

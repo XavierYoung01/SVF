@@ -15,7 +15,7 @@ import tempfile
 
 
 SOURCES = ("free-nonheap-target.ll", "recursive-heap-free.ll")
-EXPECTED = ["Safe", "Safe", "Safe", "Safe", "May"]
+EXPECTED = ["Safe", "Safe", "Safe", "May", "May"]
 
 
 def main():

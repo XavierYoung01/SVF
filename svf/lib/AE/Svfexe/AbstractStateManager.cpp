@@ -1108,7 +1108,7 @@ void AbstractInterpretation::markFreedMemory(SVF::Location location,
         return;
     const ObjVar* object = objectAt(location);
     const BaseObjVar* base = object ? svfir->getBaseObject(object->getId()) : nullptr;
-    if (base && !base->isHeap() && !base->isBlackHoleObj())
+    if (base && base->isStack())
         return;
     ensureState(node).lifetimes().release(location);
 }
@@ -1117,9 +1117,9 @@ bool AbstractInterpretation::mayBeFreedObject(
     const ObjVar& object, const State& state) const
 {
     const BaseObjVar* base = svfir->getBaseObject(object.getId());
-    // The recursive TOP summary may free an arbitrary heap allocation, but
-    // a defined free cannot end a stack or global allocation's lifetime.
-    if (base && !base->isHeap() && !base->isBlackHoleObj())
+    // A defined free cannot end a stack allocation. Keep conservative
+    // lifetime behavior for every other allocation class.
+    if (base && base->isStack())
         return false;
     return state.lifetimes().mayBeFreed(adapter_.location(object));
 }
