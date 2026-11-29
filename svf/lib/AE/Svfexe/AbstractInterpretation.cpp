@@ -2695,6 +2695,10 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode* callNode)
     if (skipRecursiveCall(callNode))
         return;
 
+    // Full-sparse Box merges returns in the caller WTO. The root iteration
+    // still revisits continuations whose shared callee summaries grow.
+    const bool deferReturns = numericalDomain() == Box && sparsity() == Sparse;
+
     // Direct call: callee is known
     if (const FunObjVar* callee = callNode->getCalledFunction())
     {
@@ -2702,6 +2706,8 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode* callNode)
         handleFunction(calleeEntry, callNode);
         const RetICFGNode* retNode = callNode->getRetICFGNode();
         copyAbstractState(callNode, retNode);
+        if (deferReturns)
+            return;
         // The caller WTO can place a continuation before this return node.
         // Propagate the freshly enlarged context-insensitive callee summary
         // immediately; otherwise the continuation may retain a transiently
@@ -2750,6 +2756,8 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode* callNode)
     }
     // Resume return node from caller's state (context-insensitive)
     copyAbstractState(callNode, retNode);
+    if (deferReturns)
+        return;
     if (analyzedCallee)
     {
         if (mergeStatesFromPredecessors(retNode))
