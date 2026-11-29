@@ -1188,6 +1188,33 @@ void BoxDomain::eraseBound(Variable variable)
 std::vector<Variable> BoxDomain::boundedVariables() const
 {
     std::vector<Variable> variables;
+    if (config_.storage.values == BoxStorage::Page16 &&
+            config_.storage.objectContents == BoxStorage::Page16)
+    {
+        values_.forEachPage16Union(objectContents_,
+            [&variables](const BoundSlot* value, const BoundSlot* content)
+        {
+            if (value && content)
+            {
+                if (content->variable < value->variable)
+                {
+                    variables.push_back(content->variable);
+                    variables.push_back(value->variable);
+                }
+                else
+                {
+                    variables.push_back(value->variable);
+                    variables.push_back(content->variable);
+                }
+            }
+            else if (value)
+                variables.push_back(value->variable);
+            else
+                variables.push_back(content->variable);
+            return true;
+        });
+        return variables;
+    }
     const auto add = [&variables](const BoundSlot& slot)
     {
         variables.push_back(slot.variable);
