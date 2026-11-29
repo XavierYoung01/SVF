@@ -22,7 +22,7 @@
 #include "AE/Svfexe/AllocationSize.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "MemoryModel/PointerAnalysis.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 
 #include <algorithm>
 #include <chrono>
@@ -392,7 +392,7 @@ struct Obligation
 class SpePacking
 {
 public:
-    SpePacking(SVFIR& ir, const SVFIRAdapter& adapter, PointerAnalysis& pointsTo,
+    SpePacking(PAG& ir, const SVFIRAdapter& adapter, PointerAnalysis& pointsTo,
                const AllocationSizeModel& sizes, const std::vector<Variable>& vocabulary)
         : ir_(ir), adapter_(adapter), pointsTo_(pointsTo), sizes_(sizes),
           permitted_(vocabulary.begin(), vocabulary.end()) {}
@@ -412,7 +412,7 @@ private:
     Effect edgeEffect(const ICFGEdge* edge) const;
     bool knownNoContentEffect(const CallICFGNode* call) const;
 
-    SVFIR& ir_;
+    PAG& ir_;
     const SVFIRAdapter& adapter_;
     PointerAnalysis& pointsTo_;
     const AllocationSizeModel& sizes_;
@@ -483,7 +483,7 @@ std::set<const ObjVar*> SpePacking::pointees(const ValVar* pointer) const
 {
     std::set<const ObjVar*> objects;
     const auto& targets = pointsTo_.getPts(pointer->getId());
-    if (targets.empty() || targets.test(IRGraph::BlackHole))
+    if (targets.empty() || targets.test(PAG::BlackHole))
         return objects;
     for (NodeID id : targets)
         if (const auto* object = SVFUtil::dyn_cast<ObjVar>(ir_.getGNode(id)))

@@ -26,8 +26,9 @@
  // Author: Jiawei Wang, Xiao Cheng, Jiawei Yang, Jiawei Ren, Yulei Sui
  */
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AETestDriver.h"
 #include "SVF-LLVM/ImpactSourceVariables.h"
-#include "SVF-LLVM/SVFIRBuilder.h"
+#include "SVF-LLVM/PAGBuilder.h"
 #include "Util/CommandLine.h"
 #include "Util/Options.h"
 #include "WPA/Andersen.h"
@@ -166,6 +167,9 @@ int main(int argc, char** argv)
                                  arguments.data(), "Static Symbolic Execution",
                                  "[options] <input-bitcode...>");
 
+    if (runAEDomainTests())
+        return 0;
+
     if (Options::AESparsity() == AbstractInterpretation::Sparse &&
             Options::AEDomain() != AbstractInterpretation::Box &&
             !AbstractInterpretation::usesPackSSA())
@@ -276,8 +280,8 @@ int main(int argc, char** argv)
 
     const auto frontendStart = std::chrono::steady_clock::now();
     LLVMModuleSet::getLLVMModuleSet()->buildSVFModule(modules);
-    SVFIRBuilder builder;
-    SVFIR* pag = builder.build();
+    PAGBuilder builder;
+    PAG* pag = builder.build();
     AndersenWaveDiff* ander = AndersenWaveDiff::createAndersenWaveDiff(pag);
     builder.updateCallGraph(ander->getCallGraph());
 

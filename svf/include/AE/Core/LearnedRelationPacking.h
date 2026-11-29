@@ -48,6 +48,7 @@ struct PackingFeatureContext
     std::map<Variable,PackingVariableFacts> variables;
     std::map<RelationEdge,std::array<bool,6>> relations;
     PairFeatures features(Variable x, Variable y) const;
+    /// Write V2 with full Variable identity; read also accepts Value-only V1.
     void write(std::ostream&) const;
     static PackingFeatureContext read(std::istream&);
 };

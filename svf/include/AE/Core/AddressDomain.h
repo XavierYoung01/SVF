@@ -170,7 +170,8 @@ private:
 
     AddressSetStorage storage_;
     std::uint8_t inlineSize_ = 0;
-    std::variant<Small, Shared, Private, std::unique_ptr<Hash>> contents_{Small{}};
+    std::variant<Small, Shared, Private, std::unique_ptr<Hash>> contents_{
+        Small{Location{}, Location{}, Location{}, Location{}}};
 };
 
 /// Address value split into modeled-object, null, and raw-address components.

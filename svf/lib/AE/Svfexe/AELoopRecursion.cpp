@@ -32,7 +32,7 @@
 
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/AbstractInterpretation.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/Options.h"
 #include "WPA/Andersen.h"
 #include <cstdlib>

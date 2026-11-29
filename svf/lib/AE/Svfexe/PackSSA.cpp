@@ -20,7 +20,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AE/Svfexe/PackSSA.h"
-#include "SVFIR/SVFVariables.h"
+#include "SVFValues/SVFVariables.h"
 #include <algorithm>
 #include <deque>
 #include <ostream>

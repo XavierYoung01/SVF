@@ -1,4 +1,4 @@
-//===- SVFIRAdapter.h -- SVFIR to abstract-domain symbols ----*- C++ -*-===//
+//===- SVFIRAdapter.h -- PAG to abstract-domain symbols ----*- C++ -*-===//
 //
 //                     SVF: Static Value-Flow Analysis
 //
@@ -38,20 +38,20 @@ namespace SVF
 
 class FunObjVar;
 class ObjVar;
-class SVFIR;
+class PAG;
 class ValVar;
 class SVFVar;
 class LoadStmt;
 class ICFGNode;
 
 /// Owns the IR-specific identity mapping. Abstract-domain states only see
-/// Variable and Location; they never depend on SVF NodeID or SVFIR classes.
+/// Variable and Location; they never depend on SVF NodeID or PAG classes.
 class SVFIRAdapter
 {
 public:
-    explicit SVFIRAdapter(const SVFIR& svfir);
+    explicit SVFIRAdapter(const PAG& svfir);
 
-    /// SVFIR's double projection can overflow for extended FP constants.
+    /// PAG's double projection can overflow for extended FP constants.
     /// Such values have no rational singleton; retain an unconstrained number.
     static SVF::Interval floatingConstant(double value);
 
@@ -72,11 +72,12 @@ public:
     const ObjVar* contentObject(SVF::Variable variable) const;
     bool isPointer(SVF::Variable variable) const;
     const ObjVar& object(SVF::Location location) const;
-    /// Allocate an analysis-internal numerical coordinate with no SVFIR
-    /// counterpart (for example a MemorySSA content version). It is neither
-    /// a ValVar slot nor an object content slot.
+    /// Allocate an analysis-internal numerical coordinate with no PAG
+    /// counterpart. MemorySSA content versions use ObjectContent storage;
+    /// allocation sizes and pointer offsets use Value storage.
     SVF::Variable syntheticVariable(
-        const SVF::NumericType& type) const;
+        const SVF::NumericType& type,
+        SVF::Variable::Role role = SVF::Variable::Role::Value) const;
     bool isSynthetic(SVF::Variable variable) const
     {
         return syntheticVariables_.count(variable.id()) != 0;
@@ -89,7 +90,9 @@ public:
     std::vector<const ObjVar*> objectsRegisteredAfter(SVF::Variable frontier) const;
     SVF::Variable firstObjectContentVariable() const
     {
-        return SVF::Variable(firstObjectContentVariableId_);
+        return SVF::Variable(firstObjectContentVariableId_,
+                             SVF::NumericType::integer(),
+                             SVF::Variable::Role::ObjectContent);
     }
 
     const SVF::MemoryLayout& memoryLayout() const

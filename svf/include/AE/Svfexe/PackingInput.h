@@ -25,13 +25,13 @@
 
 namespace SVF
 {
-class SVFIR;
+class PAG;
 class SVFIRAdapter;
 
 /// The typed coordinates for this module. References are valid during the call.
 struct PackingInput
 {
-    const SVFIR& ir;
+    const PAG& ir;
     const SVFIRAdapter& adapter;
     const std::vector<Variable>& vocabulary;
 };

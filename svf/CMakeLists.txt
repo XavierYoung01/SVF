@@ -6,7 +6,9 @@ set(ABSTRACT_DOMAIN_CORE_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/PackedRelationalDomain.h
     ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/RelationPacking.h
     ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/ConvexPolyhedraDomain.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/PolyhedraDomain.h
     ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/AbstractDomain.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/BoxDomain.h
     ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/NumericalDomain.h
     ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/PartialRelationalDomain.h
     ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/AddressDomain.h
@@ -18,9 +20,11 @@ set(ABSTRACT_DOMAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/PackedRelationalDomain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/RelationPacking.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/ConvexPolyhedraDomain.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/PolyhedraDomain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/AbstractDomain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/AddressDomain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/BoxAddressDomain.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/BoxDomain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/NumericalDomain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/PartialRelationalDomain.cpp
 )

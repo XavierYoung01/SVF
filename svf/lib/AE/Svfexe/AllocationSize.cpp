@@ -19,7 +19,7 @@
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "AE/Svfexe/AllocationSize.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/ExtAPI.h"
 #include <cstdlib>
 #include <sstream>
@@ -68,7 +68,7 @@ bool contains(const std::string& name, const char* part)
 }
 } // namespace
 
-std::optional<MainArgumentEnvironment> AllocationSizeModel::mainArguments(SVFIR& ir)
+std::optional<MainArgumentEnvironment> AllocationSizeModel::mainArguments(PAG& ir)
 {
     const char* profile = std::getenv("SVF_AE_MAIN_ENV");
     if (!profile)
@@ -177,7 +177,7 @@ const CallICFGNode* AllocationSizeModel::allocationCall(const AddrStmt* site)
     return nullptr;
 }
 
-AllocationSizeModel::AllocationSizeModel(SVFIR& ir)
+AllocationSizeModel::AllocationSizeModel(PAG& ir)
 {
     const auto main = mainArguments(ir);
     for (const SVFStmt* statement : ir.getSVFStmtSet(SVFStmt::Addr))

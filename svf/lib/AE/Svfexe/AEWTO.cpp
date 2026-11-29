@@ -34,7 +34,7 @@
 
 using namespace SVF;
 
-AEWTO::AEWTO(SVFIR* pag, ICFG* icfg)
+AEWTO::AEWTO(PAG* pag, ICFG* icfg)
     : svfir(pag), icfg(icfg), pta(nullptr), callGraph(nullptr), callGraphSCC(nullptr)
 {
     pta = AndersenWaveDiff::createAndersenWaveDiff(svfir);

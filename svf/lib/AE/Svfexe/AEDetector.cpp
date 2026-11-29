@@ -243,7 +243,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
         {
             if (const GepStmt* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
             {
-                SVFIR* svfir = PAG::getPAG();
+                PAG* svfir = PAG::getPAG();
                 bool unsupported = false;
                 bool mayOverflow = false;
                 bool checkedTarget = false;
@@ -963,7 +963,7 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
 SVF::Interval BufOverflowDetector::getAccessOffset(SVF::NodeID objId,
         const SVF::GepStmt* gep)
 {
-    SVFIR* svfir = PAG::getPAG();
+    PAG* svfir = PAG::getPAG();
     auto obj = svfir->getSVFVar(objId);
 
     if (SVFUtil::isa<BaseObjVar>(obj))
@@ -1010,7 +1010,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         SVF::AddressSet objAddrs,
         SVF::Interval offset)
 {
-    SVFIR* svfir = PAG::getPAG();
+    PAG* svfir = PAG::getPAG();
     auto& ae = AbstractInterpretation::getAEInstance();
     (void)node;
 
@@ -1152,7 +1152,7 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value,
 {
     if (info)
         *info = {};
-    SVFIR* svfir = PAG::getPAG();
+    PAG* svfir = PAG::getPAG();
     auto& ae = AbstractInterpretation::getAEInstance();
 
     const SVF::AddressSet ptrVal = ae.getAddressSet(value, node);

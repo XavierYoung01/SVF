@@ -198,7 +198,7 @@ void FiniteLocationSet::assign(std::vector<Location> locations)
     }
     else if (locations.size() <= inlineCapacity())
     {
-        Small small{};
+        Small small{Location{}, Location{}, Location{}, Location{}};
         std::copy(locations.begin(), locations.end(), small.begin());
         contents_ = small;
         inlineSize_ = static_cast<std::uint8_t>(locations.size());
@@ -211,7 +211,7 @@ void FiniteLocationSet::assign(std::vector<Location> locations)
 
 void FiniteLocationSet::clear()
 {
-    contents_ = Small{};
+    contents_ = Small{Location{}, Location{}, Location{}, Location{}};
     inlineSize_ = 0;
 }
 

@@ -25,6 +25,7 @@
 #define SVF_AE_OCTAGON_DOMAIN_H
 
 #include "AE/Core/NumericalDomain.h"
+#include "AE/Core/BoxDomain.h"
 
 #include <memory>
 #include <string>

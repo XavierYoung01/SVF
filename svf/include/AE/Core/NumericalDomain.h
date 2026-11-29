@@ -88,6 +88,22 @@ public:
 
     /// Ordering used by upper bounds: tighter/smaller first.
     static int compare(const Bound& lhs, const Bound& rhs);
+    /// Order lower bounds, with strict bounds larger at the same value.
+    static int compareLower(const Bound& lhs, const Bound& rhs)
+    {
+        if (lhs.kind() != rhs.kind())
+            return static_cast<int>(lhs.kind()) < static_cast<int>(rhs.kind()) ? -1
+                   : 1;
+        if (!lhs.isFinite())
+            return 0;
+        if (lhs.value() < rhs.value())
+            return -1;
+        if (rhs.value() < lhs.value())
+            return 1;
+        if (lhs.isStrict() == rhs.isStrict())
+            return 0;
+        return lhs.isStrict() ? 1 : -1;
+    }
     static Bound min(const Bound& lhs, const Bound& rhs);
     static Bound max(const Bound& lhs, const Bound& rhs);
     static Bound add(const Bound& lhs, const Bound& rhs);
@@ -495,150 +511,6 @@ protected:
 
 private:
     mutable OperationMetadata lastOperation_;
-};
-
-struct BoxSemanticConfig
-{
-    bool integerTightening = true;
-    std::shared_ptr<DiagnosticSink> diagnostics;
-
-    bool operationCompatible(const BoxSemanticConfig& other) const
-    {
-        return integerTightening == other.integerTightening;
-    }
-};
-
-/// Non-relational numerical property with finite non-Top support over stable
-/// typed Variables. Variable IDs are the global sparse page coordinates.
-class BoxDomain final : public NumericalDomain
-{
-    friend class BoxAddressDomain;
-
-public:
-    using NumericalDomain::assignParallel;
-    using NumericalDomain::bound;
-    using NumericalDomain::substitute;
-    using NumericalDomain::substituteParallel;
-
-    static BoxDomain top(const BoxSemanticConfig& config = {});
-    static BoxDomain bottom(const BoxSemanticConfig& config = {});
-    static BoxDomain fromConstraints(const LinearConstraintSet& constraints,
-                                     const BoxSemanticConfig& config = {});
-
-    BoxDomain(const BoxDomain& other);
-    BoxDomain(BoxDomain&& other) noexcept = default;
-    BoxDomain& operator=(const BoxDomain& other) = default;
-    BoxDomain& operator=(BoxDomain&& other) noexcept = default;
-
-    DomainKind kind() const noexcept override
-    {
-        return DomainKind::Box;
-    }
-    std::unique_ptr<AbstractDomain> clone() const override;
-    const BoxSemanticConfig& config() const
-    {
-        return config_;
-    }
-
-    void assign(Variable target, const LinearExpression& expression) override;
-    void assign(Variable target, const TreeExpression& expression) override;
-    void assignParallel(const LinearAssignmentList& assignments) override;
-    void substitute(Variable target,
-                    const LinearExpression& expression) override;
-    void substituteParallel(const LinearAssignmentList& assignments) override;
-    void assume(const LinearConstraint& constraint) override;
-    void assume(const TreeConstraint& constraint) override;
-    void assumeAll(const LinearConstraintSet& constraints) override;
-    void forget(Variable variable) override;
-    void project(const std::vector<Variable>& retained) override;
-    void expand(Variable source, const std::vector<Variable>& copies) override;
-    void fold(Variable target, const std::vector<Variable>& folded) override;
-
-    CheckResult entails(const LinearConstraint& constraint) const override;
-    Interval bound(Variable variable) const override;
-    Interval bound(const LinearExpression& expression) const override;
-    /// Variables whose bounds are represented explicitly because they are
-    /// stricter than the analysis-wide Top default. This is a storage
-    /// observation for sparse scheduling; absence never means undefined.
-    std::vector<Variable> constrainedVariables() const;
-    std::vector<Variable> constrainedVariablesBefore(
-        Variable upperBound) const;
-    std::vector<Variable> supportVariables() const override
-    {
-        return constrainedVariables();
-    }
-    LinearConstraintSet toConstraints() const override;
-    void close() override;
-    void canonicalize() override;
-
-    BoxDomain join(const BoxDomain& other) const;
-    BoxDomain meet(const BoxDomain& other) const;
-    BoxDomain widen(const BoxDomain& next) const;
-    BoxDomain widen(const BoxDomain& next, const WideningPolicy& policy) const;
-    BoxDomain narrow(const BoxDomain& next) const;
-
-private:
-    static constexpr std::size_t BoundsPerPage = 16;
-
-    struct BoundSlot
-    {
-        Variable variable;
-        Interval interval;
-
-        friend bool operator==(const BoundSlot& lhs, const BoundSlot& rhs)
-        {
-            return lhs.variable == rhs.variable && lhs.interval == rhs.interval;
-        }
-    };
-
-    struct BoundPage
-    {
-        std::array<std::optional<BoundSlot>, BoundsPerPage> bounds;
-    };
-
-    struct BoundPageEntry
-    {
-        std::size_t index;
-        std::shared_ptr<BoundPage> page;
-    };
-
-    using BoundPageDirectory = std::vector<BoundPageEntry>;
-    BoxDomain(BoxSemanticConfig config, bool bottom);
-
-    const void* dynamicTypeToken() const noexcept override
-    {
-        return staticTypeToken<BoxDomain>();
-    }
-    bool hasCompatibleDomain(const AbstractDomain& other) const override;
-    void joinDomain(const AbstractDomain& other) override;
-    void meetDomain(const AbstractDomain& other) override;
-    void widenDomain(const AbstractDomain& next) override;
-    void narrowDomain(const AbstractDomain& next) override;
-    bool isBottomDomain() const override;
-    bool isTopDomain() const override;
-    bool leqDomain(const AbstractDomain& other) const override;
-    std::string domainToString() const override;
-
-    const BoxDomain& requireBox(const AbstractDomain& other) const;
-    const Interval& boundAt(Variable variable) const;
-    BoundPage& writablePage(std::size_t pageIndex);
-    void eraseBound(Variable variable);
-    static bool pageIsEmpty(const BoundPage& page);
-    std::vector<Variable> boundedVariables() const;
-    std::vector<Variable> boundedVariablesBefore(
-        std::uint32_t upperBound) const;
-    void makeBottom();
-    void canonicalize(Variable variable);
-    void assignInterval(Variable target, const Interval& value) override;
-    void setBound(Variable variable, Interval interval);
-    void report(OperationKind operation, ApproximationKind approximation,
-                std::string reason, bool best = true) const;
-    BoxSemanticConfig config_;
-    /// Missing pages and empty slots denote top. Active pages are kept sorted,
-    /// shared by property copies, and detached only when one of their bounds
-    /// changes.
-    BoundPageDirectory boundPages_;
-    bool bottom_ = false;
 };
 
 class LinearExpression

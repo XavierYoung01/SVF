@@ -31,7 +31,16 @@ namespace SVF
 {
 void PackingFeatureContext::write(std::ostream& out) const
 {
-    out<<"SVF_PACK_CONTEXT_V1 "<<static_cast<unsigned>(schema)<<' '<<variables.size()<<' '<<relations.size()<<'\n';
+    // V2 preserves the complete Variable identity. V1 encoded only ID and
+    // numeric kind, so object contents and IEEE formats could not round-trip.
+    const auto writeVariable = [&](Variable variable)
+    {
+        out<<variable.id()<<' '<<static_cast<unsigned>(variable.type().kind)<<' '
+           <<static_cast<unsigned>(variable.role())<<' '
+           <<variable.type().floatFormat.exponentBits<<' '
+           <<variable.type().floatFormat.significandBits;
+    };
+    out<<"SVF_PACK_CONTEXT_V2 "<<static_cast<unsigned>(schema)<<' '<<variables.size()<<' '<<relations.size()<<'\n';
     for(const auto& [v,f]:variables)
     {
         std::uint32_t bits=0;
@@ -40,7 +49,8 @@ void PackingFeatureContext::write(std::ostream& out) const
                             };
         for(unsigned k=0; k<13; ++k)if(flags[k])bits|=1u<<k;
         for(unsigned k=0; k<5; ++k)if(f.nonOctagonal[k])bits|=1u<<(13+k);
-        out<<v.id()<<' '<<static_cast<unsigned>(v.type().kind)<<' '<<bits<<' '<<std::quoted(f.name)<<' '
+        writeVariable(v);
+        out<<' '<<bits<<' '<<std::quoted(f.name)<<' '
            <<std::quoted(f.function)<<' '<<f.accessedBy.size();
         for(const auto& fn:f.accessedBy)out<<' '<<std::quoted(fn);
         out<<'\n';
@@ -49,8 +59,10 @@ void PackingFeatureContext::write(std::ostream& out) const
     {
         unsigned bits=0;
         for(unsigned k=0; k<6; ++k)if(f[k])bits|=1u<<k;
-        out<<edge.first.id()<<' '<<static_cast<unsigned>(edge.first.type().kind)<<' '
-           <<edge.second.id()<<' '<<static_cast<unsigned>(edge.second.type().kind)<<' '<<bits<<'\n';
+        writeVariable(edge.first);
+        out<<' ';
+        writeVariable(edge.second);
+        out<<' '<<bits<<'\n';
     }
 }
 PackingFeatureContext PackingFeatureContext::read(std::istream& input)
@@ -58,24 +70,33 @@ PackingFeatureContext PackingFeatureContext::read(std::istream& input)
     std::string magic;
     unsigned schema;
     std::size_t n,e;
-    if(!(input>>magic>>schema>>n>>e)||magic!="SVF_PACK_CONTEXT_V1"||(schema!=1&&schema!=2)||n>10000000||e>100000000)
+    if(!(input>>magic>>schema>>n>>e)||
+            (magic!="SVF_PACK_CONTEXT_V1"&&magic!="SVF_PACK_CONTEXT_V2")||
+            (schema!=1&&schema!=2)||n>10000000||e>100000000)
         throw std::invalid_argument("invalid feature context header");
+    const bool version2=magic=="SVF_PACK_CONTEXT_V2";
     PackingFeatureContext result;
     result.schema=static_cast<PackingFeatureSchema>(schema);
-    const auto variable=[](std::uint32_t id,unsigned kind)
+    const auto readVariable=[&]()
     {
-        if(kind>2)throw std::invalid_argument("invalid feature variable type");
+        std::uint32_t id;
+        unsigned kind,role=0,exponentBits=0,significandBits=0;
+        if(!(input>>id>>kind)||
+                (version2&&!(input>>role>>exponentBits>>significandBits))||
+                kind>2||role>static_cast<unsigned>(Variable::Role::ObjectContent))
+            throw std::invalid_argument("invalid feature variable identity");
         NumericType type;
         type.kind=static_cast<NumericKind>(kind);
-        return Variable(id,type);
+        type.floatFormat={exponentBits,significandBits};
+        return Variable(id,type,static_cast<Variable::Role>(role));
     };
     for(std::size_t i=0; i<n; ++i)
     {
-        std::uint32_t id,bits;
-        unsigned kind;
+        const Variable value=readVariable();
+        std::uint32_t bits;
         std::size_t count;
         PackingVariableFacts f;
-        if(!(input>>id>>kind>>bits>>std::quoted(f.name)>>std::quoted(f.function)>>count)||bits>=(1u<<18)||count>10000000)
+        if(!(input>>bits>>std::quoted(f.name)>>std::quoted(f.function)>>count)||bits>=(1u<<18)||count>10000000)
             throw std::invalid_argument("invalid feature facts");
         bool* flags[]= {&f.global,&f.field,&f.arraySize,&f.temporary,&f.recursive,&f.equalsOne,&f.globalArraySize,
                         &f.libraryResult,&f.local,&f.localArraySize,&f.selfUpdating,&f.finiteInterval,&f.constantStringSize
@@ -88,16 +109,17 @@ PackingFeatureContext PackingFeatureContext::read(std::istream& input)
             if(!(input>>std::quoted(fn)))throw std::invalid_argument("truncated access facts");
             f.accessedBy.insert(fn);
         }
-        if(!result.variables.emplace(variable(id,kind),std::move(f)).second)throw std::invalid_argument("duplicate feature variable");
+        if(!result.variables.emplace(value,std::move(f)).second)throw std::invalid_argument("duplicate feature variable");
     }
     for(std::size_t i=0; i<e; ++i)
     {
-        std::uint32_t a,b;
-        unsigned ak,bk,bits;
-        if(!(input>>a>>ak>>b>>bk>>bits)||bits>=64)throw std::invalid_argument("invalid feature relation");
+        const Variable first=readVariable();
+        const Variable second=readVariable();
+        unsigned bits;
+        if(!(input>>bits)||bits>=64)throw std::invalid_argument("invalid feature relation");
         std::array<bool,6> slots{};
         for(unsigned k=0; k<6; ++k)slots[k]=(bits&(1u<<k))!=0;
-        if(!result.relations.emplace(RelationEdge{variable(a,ak),variable(b,bk)},slots).second)throw std::invalid_argument("duplicate feature relation");
+        if(!result.relations.emplace(RelationEdge{first,second},slots).second)throw std::invalid_argument("duplicate feature relation");
     }
     std::string extra;
     if(input>>extra)throw std::invalid_argument("trailing feature context data");

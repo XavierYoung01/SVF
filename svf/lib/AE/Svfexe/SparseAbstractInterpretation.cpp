@@ -26,7 +26,7 @@
 
 #include "Graphs/SVFG.h"
 #include "MSSA/SVFGBuilder.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/Options.h"
 #include "Util/ExtAPI.h"
 
@@ -795,7 +795,7 @@ SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(
     (void)node;
     if (!value)
         return SVF::AddressSet::top();
-    if (value->getId() == IRGraph::NullPtr ||
+    if (value->getId() == PAG::NullPtr ||
             SVFUtil::isa<ConstNullPtrValVar>(value))
         return SVF::AddressSet::singleton(SVF::Location::null());
     if (value->getId() == this->svfir->getBlkPtr() ||

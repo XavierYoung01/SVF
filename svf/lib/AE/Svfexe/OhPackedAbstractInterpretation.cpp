@@ -19,6 +19,7 @@
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "AE/Svfexe/OhPackedAbstractInterpretation.h"
+#include "AE/Core/BoxDomain.h"
 #include "Util/Options.h"
 #include <chrono>
 #include <functional>

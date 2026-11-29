@@ -21,7 +21,7 @@
 #include "AE/Svfexe/StatementRelationPacking.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "MemoryModel/PointerAnalysis.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -110,13 +110,13 @@ RelationPacking StatementRelationPacking::packDuet(const std::vector<Variable>& 
     const auto addContents = [&](Event& event, const ValVar* address)
     {
         const auto& targets = pointsTo_.getPts(address->getId());
-        if (targets.empty() || targets.test(IRGraph::BlackHole))
+        if (targets.empty() || targets.test(PAG::BlackHole))
             event.resolved = false;
         for (NodeID id : targets)
         {
             const auto* object = SVFUtil::dyn_cast<ObjVar>(ir_.getGNode(id));
             const auto* base = ir_.getBaseObject(id);
-            if (!object || !base || id == IRGraph::BlackHole || object->isPointer() ||
+            if (!object || !base || id == PAG::BlackHole || object->isPointer() ||
                     base->isConstDataOrConstGlobal() ||
                     !permitted.count(adapter_.contentVariable(*object)))
             {

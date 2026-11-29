@@ -20,7 +20,7 @@
 #include "AE/Svfexe/FlowInsensitivePackingRanges.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "AE/Svfexe/AllocationSize.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "MemoryModel/PointerAnalysis.h"
 #include <deque>
 #include <functional>
@@ -28,7 +28,7 @@
 #include <set>
 namespace SVF
 {
-std::map<SVF::Variable,SVF::Interval> flowInsensitivePackingRanges(SVFIR& ir,const SVFIRAdapter& adapter,
+std::map<SVF::Variable,SVF::Interval> flowInsensitivePackingRanges(PAG& ir,const SVFIRAdapter& adapter,
         PointerAnalysis& pts,const std::vector<SVF::Variable>& vocabulary,const AllocationSizeModel& sizes)
 {
     using V=SVF::Variable;

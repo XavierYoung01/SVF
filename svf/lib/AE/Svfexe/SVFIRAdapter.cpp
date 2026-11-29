@@ -1,4 +1,4 @@
-//===- SVFIRAdapter.cpp -- SVFIR to abstract-domain symbols ------------===//
+//===- SVFIRAdapter.cpp -- PAG to abstract-domain symbols ------------===//
 //
 //                     SVF: Static Value-Flow Analysis
 //
@@ -25,9 +25,9 @@
 #include <cstdlib>
 #include "AE/Svfexe/SVFIRAdapter.h"
 
-#include "SVFIR/SVFIR.h"
-#include "SVFIR/SVFType.h"
-#include "SVFIR/SVFVariables.h"
+#include "Graphs/PAG.h"
+#include "SVFValues/SVFType.h"
+#include "SVFValues/SVFVariables.h"
 #include "Util/Options.h"
 #include "Util/SVFUtil.h"
 
@@ -203,14 +203,15 @@ SVF::NumericType contentNumericType(const ObjVar& object)
 }
 
 Variable nextVariable(std::uint64_t& next,
-                      SVF::NumericType type)
+                      SVF::NumericType type,
+                      Variable::Role role = Variable::Role::Value)
 {
     if (next > std::numeric_limits<std::uint32_t>::max())
     {
         assert(false && "too many abstract-domain variables");
         std::abort();
     }
-    return Variable(static_cast<std::uint32_t>(next++), type);
+    return Variable(static_cast<std::uint32_t>(next++), type, role);
 }
 
 Location nextLocation(std::uint64_t& next)
@@ -233,7 +234,7 @@ SVF::Interval SVFIRAdapter::floatingConstant(double value)
                SVF::Rational::fromDouble(value));
 }
 
-SVFIRAdapter::SVFIRAdapter(const SVFIR& svfir)
+SVFIRAdapter::SVFIRAdapter(const PAG& svfir)
 {
     auto addScalars = [&](bool pointers)
     {
@@ -309,7 +310,8 @@ void SVFIRAdapter::registerObject(const ObjVar& object) const
         if (summary == runtimeFieldSummaries_.end())
         {
             const Variable variable =
-                nextVariable(nextVariableId_, contentNumericType(object));
+                nextVariable(nextVariableId_, contentNumericType(object),
+                             Variable::Role::ObjectContent);
             contentObjectsByVariableId_.resize(variable.id() + 1);
             contentObjectsByVariableId_[variable.id()] = base;
             summary = runtimeFieldSummaries_.emplace(base, variable).first;
@@ -322,7 +324,8 @@ void SVFIRAdapter::registerObject(const ObjVar& object) const
         return;
     }
     const Variable content =
-        nextVariable(nextVariableId_, contentNumericType(object));
+        nextVariable(nextVariableId_, contentNumericType(object),
+                     Variable::Role::ObjectContent);
     locations_.emplace(&object, location);
     objects_.emplace(location, &object);
     contentVariables_.emplace(&object, content);
@@ -385,9 +388,10 @@ const ObjVar* SVFIRAdapter::contentObject(Variable variable) const
            : nullptr;
 }
 
-Variable SVFIRAdapter::syntheticVariable(const SVF::NumericType& type) const
+Variable SVFIRAdapter::syntheticVariable(
+    const SVF::NumericType& type, Variable::Role role) const
 {
-    const Variable variable = nextVariable(nextVariableId_, type);
+    const Variable variable = nextVariable(nextVariableId_, type, role);
     syntheticVariables_.insert(variable.id());
     return variable;
 }

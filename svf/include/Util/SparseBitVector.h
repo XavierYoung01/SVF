@@ -1149,6 +1149,12 @@ public:
         return Elements.empty();
     }
 
+    // Return true if exactly one bit is set.
+    bool isSingleElement() const
+    {
+        return !empty() && find_first() == find_last();
+    }
+
     unsigned count() const
     {
         unsigned BitCount = 0;
@@ -1241,7 +1247,7 @@ void dump(const SparseBitVector<ElementSize> &LHS, std::ostream &out)
     out << "[";
 
     typename SparseBitVector<ElementSize>::iterator bi = LHS.begin(),
-                                                    be = LHS.end();
+             be = LHS.end();
     if (bi != be)
     {
         out << *bi;

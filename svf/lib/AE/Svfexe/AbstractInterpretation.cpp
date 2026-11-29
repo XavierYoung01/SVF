@@ -29,6 +29,7 @@
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Core/NumericalDomain.h"
 #include "AE/Core/OctagonDomain.h"
+#include "AE/Core/BoxDomain.h"
 #include "AE/Core/PackedRelationalDomain.h"
 #include "AE/Core/PartialRelationalDomain.h"
 #include "AE/Svfexe/AbsExtAPI.h"
@@ -41,7 +42,7 @@
 #include "Graphs/CallGraph.h"
 #include "Graphs/SparseObjGraph.h"
 #include "MSSA/SVFGBuilder.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/Options.h"
 #include "Util/WorkList.h"
 #include "WPA/Andersen.h"
@@ -174,10 +175,10 @@ static std::string escapeQueryField(const std::string& field)
 SVF::AddressSet AbstractInterpretation::blackHoleAddressSet() const
 {
     const auto* object = SVFUtil::dyn_cast<ObjVar>(
-                             svfir->getGNode(IRGraph::BlackHole));
+                             svfir->getGNode(PAG::BlackHole));
     if (!object)
     {
-        assert(false && "SVFIR has no BlackHole object");
+        assert(false && "PAG has no BlackHole object");
         std::abort();
     }
     return SVF::AddressSet::singleton(adapter_.location(*object));
@@ -1303,6 +1304,29 @@ AbstractInterpretation::AbstractInterpretation(bool intervalPreanalysis)
       unknownTargetTelemetryEnabled_(
           std::getenv("SVF_AE_UNKNOWN_TARGET_STATS") != nullptr)
 {
+    if (Options::AEHashStorage())
+    {
+        boxStorage_ = {BoxStorage::Hash, BoxStorage::Hash};
+        addressStorage_ = AddressSetStorage::Hash;
+    }
+    else
+    {
+        switch (Options::AESparsity())
+        {
+        case AESparsity::SemiSparse:
+            boxStorage_ = {BoxStorage::Hash, BoxStorage::Page8};
+            addressStorage_ = AddressSetStorage::FourWithPrivateOverflow;
+            break;
+        case AESparsity::Sparse:
+        case AESparsity::OhPackedSparse:
+        case AESparsity::VersionedSparse:
+            boxStorage_ = {BoxStorage::Page16, BoxStorage::Page16};
+            break;
+        default:
+            boxStorage_ = {BoxStorage::Page4, BoxStorage::Page16};
+            break;
+        }
+    }
     stat = new AEStat(this);
     // Run Andersen's pointer analysis and build WTO
     svfir = PAG::getPAG();
@@ -2084,7 +2108,7 @@ void AbstractInterpretation::collectSwitchRefinement(
     if (!targets.isSingleton() || targets.hasUnknownObject())
         return;
     const ObjVar* object = objectAt(*targets.begin());
-    if (object && object->getId() != IRGraph::NullPtr && object->getId() != IRGraph::BlackHole)
+    if (object && object->getId() != PAG::NullPtr && object->getId() != PAG::BlackHole)
         recordBranchRefinement(object->getId(),
                                SVF::Interval::singleton(SVF::Rational(caseValue)), state,
                                load->getICFGNode(), edge->getDstNode());
@@ -2119,8 +2143,8 @@ std::set<SVF::Variable> AbstractInterpretation::branchWrites(const IntraCFGEdge*
                 predicate != CmpStmt::ICMP_SLT && predicate != CmpStmt::ICMP_SLE &&
                 predicate != CmpStmt::ICMP_SGT && predicate != CmpStmt::ICMP_SGE)
             return writes;
-        if (comparison->getOpVarID(0) == IRGraph::NullPtr ||
-                comparison->getOpVarID(1) == IRGraph::NullPtr)
+        if (comparison->getOpVarID(0) == PAG::NullPtr ||
+                comparison->getOpVarID(1) == PAG::NullPtr)
             return writes;
         for (const auto* operand : comparison->getOpndVars())
             if (const auto* load = findBackingLoad(operand))
@@ -2145,7 +2169,7 @@ std::set<SVF::Variable> AbstractInterpretation::branchWrites(const IntraCFGEdge*
         for (NodeID id : targets)
         {
             const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(id));
-            unknown |= !object || id == IRGraph::BlackHole;
+            unknown |= !object || id == PAG::BlackHole;
             if (object && !object->isPointer())
                 writes.insert(adapter_.contentVariable(*object));
         }
@@ -2196,8 +2220,8 @@ void AbstractInterpretation::collectBranchRefinement(
                 predicate!=CmpStmt::ICMP_SGT && predicate!=CmpStmt::ICMP_SGE)
             return;
 
-        if (cmpStmt->getOpVarID(0) == IRGraph::NullPtr ||
-                cmpStmt->getOpVarID(1) == IRGraph::NullPtr)
+        if (cmpStmt->getOpVarID(0) == PAG::NullPtr ||
+                cmpStmt->getOpVarID(1) == PAG::NullPtr)
         {
             // p == NULL / p != NULL: no interval obj to refine.
         }

@@ -28,8 +28,8 @@
  *      Author: Yulei Sui
  */
 
-#ifndef INCLUDE_SVFIR_SVFSTATEMENT_H_
-#define INCLUDE_SVFIR_SVFSTATEMENT_H_
+#ifndef INCLUDE_PAG_SVFSTATEMENT_H_
+#define INCLUDE_PAG_SVFSTATEMENT_H_
 
 #include "Graphs/GenericGraph.h"
 #include "MemoryModel/AccessPath.h"
@@ -49,7 +49,7 @@ class FunExitICFGNode;
 class SVFBasicBlock;
 
 /*
- * SVFIR program statements (PAGEdges)
+ * PAG program statements (PAGEdges)
  */
 typedef GenericEdge<SVFVar> GenericPAGEdgeTy;
 class SVFStmt : public GenericPAGEdgeTy
@@ -57,7 +57,7 @@ class SVFStmt : public GenericPAGEdgeTy
     friend class GraphDBClient;
 
 public:
-    /// Types of SVFIR statements
+    /// Types of PAG statements
     /// Gep represents (base + offset) for field sensitivity
     /// ThreadFork/ThreadJoin is to model parameter passings between thread
     /// spawners and spawnees.
@@ -89,7 +89,7 @@ private:
     u64_t accessBytes_ = 0;          ///< Fixed-size LLVM load/store width; 0 = unknown
 
 protected:
-    /// Private constructor for reading SVFIR from file without side-effect
+    /// Private constructor for reading PAG from file without side-effect
     SVFStmt(GEdgeFlag k)
         : GenericPAGEdgeTy({}, {}, k), value{}, basicBlock{}, icfgNode{}
     {
@@ -1141,6 +1141,8 @@ private:
     BinaryOPStmt(const BinaryOPStmt&);   ///< place holder
     void operator=(const BinaryOPStmt&); ///< place holder
     u32_t opcode;
+    bool noSignedWrap = false;
+    bool noUnsignedWrap = false;
 
 public:
     /// OpCode for BinaryOPStmt, enum value is same to llvm BinaryOperator (llvm/IR/Instruction.def)
@@ -1192,6 +1194,20 @@ public:
     u32_t getOpcode() const
     {
         return opcode;
+    }
+
+    void setWrapFlags(bool signedWrap, bool unsignedWrap)
+    {
+        noSignedWrap = signedWrap;
+        noUnsignedWrap = unsignedWrap;
+    }
+    bool hasNoSignedWrap() const
+    {
+        return noSignedWrap;
+    }
+    bool hasNoUnsignedWrap() const
+    {
+        return noUnsignedWrap;
     }
 
     virtual const std::string toString() const override;
@@ -1426,4 +1442,4 @@ public:
 
 } // End namespace SVF
 
-#endif /* INCLUDE_SVFIR_SVFSTATEMENT_H_ */
+#endif /* INCLUDE_PAG_SVFSTATEMENT_H_ */

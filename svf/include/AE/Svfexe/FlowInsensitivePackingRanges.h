@@ -22,13 +22,13 @@
 #include <map>
 namespace SVF
 {
-class SVFIR;
+class PAG;
 class SVFIRAdapter;
 class PointerAnalysis;
 class AllocationSizeModel;
 // Feature-only interval equations over all definitions, weak memory writes,
 // actual/formal/return bindings. Never consumes or changes downstream AE state.
 std::map<SVF::Variable,SVF::Interval> flowInsensitivePackingRanges(
-    SVFIR&,const SVFIRAdapter&,PointerAnalysis&,
+    PAG&,const SVFIRAdapter&,PointerAnalysis&,
     const std::vector<SVF::Variable>&,const AllocationSizeModel&);
 }

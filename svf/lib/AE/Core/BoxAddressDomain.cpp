@@ -48,10 +48,10 @@ std::unique_ptr<NumericalDomain> cloneNumerical(
 
 BoxAddressDomain::BoxAddressDomain(
     std::unique_ptr<NumericalDomain> numerical, MemoryLayout memoryLayout,
-    bool trackInitialization)
+    bool trackInitialization, AddressSetStorage addressStorage)
     : numerical_(std::move(numerical)),
       memoryLayout_(std::move(memoryLayout)),
-      addresses_(AddressDomain::top()), lifetimes_(LifetimeDomain::bottom()),
+      addresses_(AddressDomain::top(addressStorage)), lifetimes_(LifetimeDomain::bottom()),
       trackInitialization_(trackInitialization)
 {
     if (!numerical_)
@@ -175,7 +175,7 @@ const Interval& BoxAddressDomain::boxInterval(Variable variable) const
 {
     static const Interval bottom = Interval::bottom();
     if (isBottomDomain() || (trackInitialization_ &&
-            !mayBeInitialized(numericalInitialization_.value(variable))))
+                             !mayBeInitialized(numericalInitialization_.value(variable))))
         return bottom;
     return static_cast<const BoxDomain&>(*numerical_).boundAt(variable);
 }
@@ -197,20 +197,25 @@ bool BoxAddressDomain::hasSameValues(const BoxAddressDomain& other) const
 {
     if (isBottomDomain() != other.isBottomDomain())
         return false;
-    const auto check = [&](const BoxAddressDomain& source, bool compare) {
+    const auto check = [&](const BoxAddressDomain& source, bool compare)
+    {
         if (!source.trackInitialization_)
             return true;
-        for (const auto* facet : {&source.numericalInitialization_,
-                                  &source.addressInitialization_})
+        for (const auto* facet :
+                {
+                    &source.numericalInitialization_,
+                    &source.addressInitialization_
+                })
             for (const auto& entry : *facet->pages_)
             {
                 auto bits = entry.page->uninitialized | entry.page->initialized;
                 while (bits)
                 {
                     const Variable variable(entry.key.id() * InitializationDomain::ValuesPerPage +
-                                            countTrailingZeros(bits), entry.key.type());
+                                            countTrailingZeros(bits), entry.key.type(),
+                                            entry.key.role());
                     if (compare ? !hasSameValue(variable, other)
-                                : (!hasValue(variable) && other.hasValue(variable)))
+                            : (!hasValue(variable) && other.hasValue(variable)))
                         return false;
                     bits &= bits - 1;
                 }
@@ -340,29 +345,9 @@ BoxAddressDomain BoxAddressDomain::withoutValues(
         return *this;
 
     const auto& numbers = static_cast<const BoxDomain&>(*numerical_);
-    BoxAddressDomain result(BoxDomain::top(numbers.config()), memoryLayout_,
+    BoxAddressDomain result(numbers.withoutBounds(omitted), memoryLayout_,
                             trackInitialization_);
     result.lifetimes_ = lifetimes_;
-    auto& selectedNumbers = static_cast<BoxDomain&>(*result.numerical_);
-    selectedNumbers.boundPages_.reserve(numbers.boundPages_.size());
-    for (const auto& entry : numbers.boundPages_)
-    {
-        std::shared_ptr<BoxDomain::BoundPage> selected;
-        for (std::size_t i = 0; i < BoxDomain::BoundsPerPage; ++i)
-        {
-            const auto& slot = entry.page->bounds[i];
-            if (slot && omitted.count(slot->variable))
-            {
-                if (!selected)
-                    selected = std::make_shared<BoxDomain::BoundPage>(*entry.page);
-                selected->bounds[i].reset();
-            }
-        }
-        if (!selected)
-            selectedNumbers.boundPages_.push_back(entry);
-        else if (!BoxDomain::pageIsEmpty(*selected))
-            selectedNumbers.boundPages_.push_back({entry.index, std::move(selected)});
-    }
 
     result.addresses_ = addresses_.without(omitted);
 
@@ -379,7 +364,7 @@ BoxAddressDomain BoxAddressDomain::withoutValues(
                     variable != omitted.end() &&
                     variable->id() < first + InitializationDomain::ValuesPerPage;
                     ++variable)
-                if (variable->type() == it->key.type())
+                if (variable->type() == it->key.type() && variable->role() == it->key.role())
                     mask |= std::uint64_t{1} << (variable->id() % InitializationDomain::ValuesPerPage);
             const auto& page = *it->page;
             if (!((page.uninitialized | page.initialized) & mask))
@@ -584,7 +569,6 @@ LifetimeDomain LifetimeDomain::bottom()
 {
     return LifetimeDomain(false);
 }
-
 
 std::unique_ptr<AbstractDomain> LifetimeDomain::clone() const
 {
@@ -909,7 +893,7 @@ InitializationState InitializationDomain::defaultState() const
 
 InitializationState InitializationDomain::value(Variable variable) const
 {
-    const Variable key(variable.id() / ValuesPerPage, variable.type());
+    const Variable key(variable.id() / ValuesPerPage, variable.type(), variable.role());
     const auto it = std::lower_bound(pages_->begin(), pages_->end(), key,
                                      [](const PageEntry& entry, Variable target)
     {
@@ -939,7 +923,7 @@ void InitializationDomain::assign(Variable variable, InitializationState state)
     }
     if (pages_.use_count() != 1)
         pages_ = std::make_shared<Directory>(*pages_);
-    const Variable key(variable.id() / ValuesPerPage, variable.type());
+    const Variable key(variable.id() / ValuesPerPage, variable.type(), variable.role());
     auto it = std::lower_bound(pages_->begin(), pages_->end(), key,
                                [](const PageEntry& entry, Variable target)
     {
@@ -991,7 +975,8 @@ std::vector<Variable> InitializationDomain::nonDefaultVariables(
             while (bits)
             {
                 const auto slot = countTrailingZeros(bits);
-                const Variable variable(index * ValuesPerPage + slot, it->key.type());
+                const Variable variable(index * ValuesPerPage + slot, it->key.type(),
+                                        it->key.role());
                 if (upperBound && !(variable < *upperBound))
                     break;
                 variables.push_back(variable);
@@ -1001,8 +986,8 @@ std::vector<Variable> InitializationDomain::nonDefaultVariables(
             ++it;
         }
         while (it != pages_->end() && it->key.id() == index);
-        // Different types can share the same numeric ID. Preserve the public
-        // Variable ordering (ID first), not the internal page/type ordering.
+        // Preserve the public ID order when a page index has multiple
+        // type and role groups.
         if (types > 1)
             std::sort(variables.begin() + first, variables.end());
     }

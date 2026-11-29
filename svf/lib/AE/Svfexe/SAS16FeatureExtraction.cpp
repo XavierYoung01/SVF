@@ -23,12 +23,12 @@
 #include "AE/Svfexe/AllocationSize.h"
 #include "AE/Svfexe/FlowInsensitivePackingRanges.h"
 #include "MemoryModel/PointerAnalysis.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include <functional>
 #include <optional>
 namespace SVF
 {
-SVF::PackingFeatureContext extractSAS16Features(SVFIR& ir,const SVFIRAdapter& adapter,
+SVF::PackingFeatureContext extractSAS16Features(PAG& ir,const SVFIRAdapter& adapter,
         PointerAnalysis& pts,const std::vector<SVF::Variable>& vocabulary,bool legacy)
 {
     SVF::PackingFeatureContext ctx;

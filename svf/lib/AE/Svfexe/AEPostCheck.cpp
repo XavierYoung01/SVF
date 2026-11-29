@@ -187,7 +187,7 @@ std::set<SVF::Variable> definedScalars(const ICFGNode* node,
 }
 
 Map<const ICFGNode*, std::set<SVF::Variable>> computeAvailability(
-    ICFG* graph, const SVFIR& svfir, const SVFIRAdapter& adapter,
+    ICFG* graph, const PAG& svfir, const SVFIRAdapter& adapter,
     const Map<const ICFGNode*, AbstractInterpretation::State>& reachable,
     const std::vector<const FunObjVar*>& roots,
     const Map<const ICFGNode*, const CallICFGNode*>& summaryReturns)

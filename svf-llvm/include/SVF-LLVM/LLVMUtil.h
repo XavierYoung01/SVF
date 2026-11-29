@@ -32,15 +32,12 @@
 
 #include "Util/SVFUtil.h"
 #include "SVF-LLVM/BasicTypes.h"
+#include "SVFValues/SVFVariables.h"
 #include "Util/ThreadAPI.h"
 #include "Util/Options.h"
 
 #include <llvm/Config/llvm-config.h>
-#if LLVM_VERSION_MAJOR < 16
-#include <llvm/ADT/Triple.h>
-#else
 #include <llvm/TargetParser/Triple.h>
-#endif
 
 namespace SVF
 {
@@ -96,12 +93,20 @@ inline double getDoubleValue(const ConstantFP* fpValue)
     return dval;
 }
 
-inline std::pair<s64_t, u64_t> getIntegerValue(const ConstantInt* intValue)
+inline std::pair<s64_t, u64_t> getIntegerValue(const ConstantInt* integer)
 {
-    if (intValue->getBitWidth() <= 64 && intValue->getBitWidth() >= 1)
-        return std::make_pair(intValue->getSExtValue(), intValue->getZExtValue());
-    else
-        return std::make_pair(0,0);
+    const auto& bits = integer->getValue();
+    return {bits.isSignedIntN(64) ? bits.getSExtValue() : 0,
+            bits.isIntN(64) ? bits.getZExtValue() : 0};
+}
+
+inline IntegerLiteral getIntegerLiteral(const ConstantInt* integer)
+{
+    const auto& bits = integer->getValue();
+    IntegerLiteral result{bits.getBitWidth(), bits.isSignedIntN(64), {}};
+    if (result.bitWidth > 64)
+        result.wideWords.assign(bits.getRawData(), bits.getRawData() + bits.getNumWords());
+    return result;
 }
 
 /// Return LLVM callsite given a value
@@ -143,20 +148,6 @@ inline bool isBlackholeSym(const Value* val)
 inline bool isNullPtrSym(const Value* val)
 {
     return SVFUtil::dyn_cast<ConstantPointerNull>(val);
-}
-
-static inline Type* getPtrElementType(const PointerType* pty)
-{
-#if (LLVM_VERSION_MAJOR < 14)
-    return pty->getPointerElementType();
-#elif (LLVM_VERSION_MAJOR < 17)
-    assert(!pty->isOpaque() && "Opaque Pointer is used, please recompile the source adding '-Xclang -no-opaque-pointers'");
-    return pty->getNonOpaquePointerElementType();
-#else
-    (void)pty; // Suppress warning of unused variable under release build
-    assert(false && "llvm version 17+ only support opaque pointers!");
-    return nullptr;
-#endif
 }
 
 /// Return size of this object based on LLVM value

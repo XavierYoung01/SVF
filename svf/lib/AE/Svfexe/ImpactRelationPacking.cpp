@@ -42,7 +42,7 @@
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "Graphs/CallGraph.h"
 #include "MemoryModel/PointerAnalysis.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/Options.h"
 #include <algorithm>
 #include <chrono>
@@ -318,7 +318,7 @@ bool ImpactRelationPacking::isExternalObject(NodeID object)
     return externalObjectSet().count(object) != 0;
 }
 
-ImpactRelationPacking::ImpactRelationPacking(SVFIR& ir, const SVFIRAdapter& adapter,
+ImpactRelationPacking::ImpactRelationPacking(PAG& ir, const SVFIRAdapter& adapter,
         PointerAnalysis& pointsTo, std::vector<const ICFGNode*> entries,
         const AllocationSizeModel* sizes, const AbstractInterpretation* intervals)
     : ir_(ir), adapter_(adapter), pointsTo_(pointsTo), entries_(std::move(entries)),

@@ -30,7 +30,7 @@
 
 #include <cmath>
 #include "AE/Svfexe/AbstractInterpretation.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/Options.h"
 
 #include <algorithm>

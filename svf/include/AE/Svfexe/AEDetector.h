@@ -30,7 +30,7 @@
 #include "AE/Core/NumericalDomain.h"
 #include "Util/SVFBugReport.h"
 #include <limits>
-#include <SVFIR/SVFIR.h>
+#include <Graphs/PAG.h>
 
 namespace SVF
 {
@@ -304,18 +304,10 @@ public:
         }
 
         // Add the bug to the recorder with details from the event stack
-        const auto value = [](const Bound& bound)
-        {
-            if (bound.isFinite())
-                return bound.value().toDouble();
-            return bound.kind() == Bound::Kind::MinusInfinity
-                   ? -std::numeric_limits<double>::infinity()
-                   : std::numeric_limits<double>::infinity();
-        };
         recoder.addAbsExecBug(GenericBug::FULLBUFOVERFLOW, eventStack,
-                              info.bufferLowerBound, info.bufferSize,
-                              value(info.accessOffset.lower()),
-                              value(info.accessOffset.upper()));
+                              Interval::closed(Rational(info.bufferLowerBound),
+                                               Rational(info.bufferSize)),
+                              info.accessOffset);
         nodeToBugInfo[node] =
             e.what(); // Record the exception information for the node
     }
@@ -453,8 +445,7 @@ public:
         {
             bugLoc.insert(loc); // Otherwise, mark this location as reported
         }
-        recoder.addAbsExecBug(GenericBug::FULLNULLPTRDEREFERENCE, eventStack, 0,
-                              0, 0, 0);
+        recoder.addAbsExecBug(GenericBug::FULLNULLPTRDEREFERENCE, eventStack);
         nodeToBugInfo[node] =
             e.what(); // Record the exception information for the node
     }

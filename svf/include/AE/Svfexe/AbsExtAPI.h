@@ -29,7 +29,7 @@
 #include <functional>
 
 #include "AE/Core/NumericalDomain.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/GeneralType.h"
 
 namespace SVF
@@ -132,7 +132,7 @@ public:
 protected:
     AbstractInterpretation*
     ae;       ///< Owning AbstractInterpretation; provides state access.
-    SVFIR* svfir; ///< Pointer to the SVF intermediate representation.
+    PAG* svfir; ///< Pointer to the SVF intermediate representation.
     ICFG* icfg;   ///< Pointer to the interprocedural control flow graph.
     Map<std::string, std::function<void(const CallICFGNode*)>>
     func_map; ///< Map of function names to handlers.

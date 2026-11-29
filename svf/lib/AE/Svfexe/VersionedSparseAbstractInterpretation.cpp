@@ -32,7 +32,7 @@
 #include "AE/Core/ICFGWTO.h"
 #include "AE/Svfexe/AEWTO.h"
 #include "Graphs/ICFG.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/Options.h"
 
 using namespace SVF;
@@ -157,7 +157,7 @@ staticTargets(const SVFVar* pointer, bool& havocAll) const
     };
     for (NodeID id : pts)
     {
-        if (SVFIR::isBlkObj(id))
+        if (PAG::isBlkObj(id))
         {
             havocAll = true;
             return {};
@@ -198,7 +198,7 @@ reachableTargets(const SVFVar* pointer, bool& havocAll) const
             this->preAnalysis->getPointerAnalysis()->getPts(current);
         for (NodeID id : pts)
         {
-            if (SVFIR::isBlkObj(id))
+            if (PAG::isBlkObj(id))
             {
                 havocAll = true;
                 return {};
@@ -249,7 +249,8 @@ SVF::Variable VersionedSparseAbstractInterpretation::versionFor(
     const auto* objectVar =
         SVFUtil::cast<ObjVar>(this->svfir->getGNode(object));
     const SVF::Variable version = this->adapter_.syntheticVariable(
-                                      this->adapter_.contentVariable(*objectVar).type());
+                                      this->adapter_.contentVariable(*objectVar).type(),
+                                      SVF::Variable::Role::ObjectContent);
     table.emplace(key, version);
     versionVariables_.insert(version);
     return version;

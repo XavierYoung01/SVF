@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "AE/Svfexe/BoxTransferReplay.h"
 #include "Graphs/ICFGNode.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/Options.h"
 #include <charconv>
 #include <fstream>
@@ -114,7 +114,7 @@ const ValVar* BoxTransferReplay::comparedWithNull(const CmpStmt& comparison)
         return nullptr;
     const auto isNull = [](const SVFVar* value)
     {
-        return value->getId() == IRGraph::NullPtr || SVFUtil::isa<ConstNullPtrValVar>(value);
+        return value->getId() == PAG::NullPtr || SVFUtil::isa<ConstNullPtrValVar>(value);
     };
     const auto* lhs = comparison.getOpVar(0);
     const auto* rhs = comparison.getOpVar(1);

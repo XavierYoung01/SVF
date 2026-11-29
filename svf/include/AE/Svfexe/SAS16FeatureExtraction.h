@@ -23,13 +23,13 @@
 #include "AE/Core/LearnedRelationPacking.h"
 namespace SVF
 {
-class SVFIR;
+class PAG;
 class SVFIRAdapter;
 class PointerAnalysis;
 /// SVF-coordinate adaptation of all 30 feature formulas; see LearnedPacking.md.
 /// It does not run impact or the downstream numerical interpreter.
 SVF::PackingFeatureContext extractSAS16Features(
-    SVFIR& ir, const SVFIRAdapter& adapter, PointerAnalysis& pts,
+    PAG& ir, const SVFIRAdapter& adapter, PointerAnalysis& pts,
     const std::vector<SVF::Variable>& vocabulary, bool legacy=false);
 }
 #endif

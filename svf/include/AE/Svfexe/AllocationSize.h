@@ -32,7 +32,7 @@ class AddrStmt;
 class BaseObjVar;
 class CallICFGNode;
 class FunEntryICFGNode;
-class SVFIR;
+class PAG;
 class SVFVar;
 class ValVar;
 
@@ -80,8 +80,8 @@ struct AllocationSize
 class AllocationSizeModel
 {
 public:
-    explicit AllocationSizeModel(SVFIR& ir);
-    static std::optional<MainArgumentEnvironment> mainArguments(SVFIR& ir);
+    explicit AllocationSizeModel(PAG& ir);
+    static std::optional<MainArgumentEnvironment> mainArguments(PAG& ir);
     const AllocationSize* find(const BaseObjVar* object) const;
     const AllocationSize* find(const AddrStmt* site) const;
     const std::vector<AllocationSize>& all() const

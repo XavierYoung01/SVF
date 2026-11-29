@@ -31,7 +31,7 @@
 
 namespace SVF
 {
-class SVFIR;
+class PAG;
 class SVFIRAdapter;
 class PointerAnalysis;
 class ICFGNode;
@@ -66,7 +66,7 @@ struct ImpactPackingResult
 class ImpactRelationPacking
 {
 public:
-    ImpactRelationPacking(SVFIR& ir, const SVFIRAdapter& adapter,
+    ImpactRelationPacking(PAG& ir, const SVFIRAdapter& adapter,
                           PointerAnalysis& pointsTo,
                           std::vector<const ICFGNode*> entries = {},
                           const AllocationSizeModel* sizes = nullptr,
@@ -82,7 +82,7 @@ public:
     static bool isExternalObject(NodeID object);
 
 private:
-    SVFIR& ir_;
+    PAG& ir_;
     const SVFIRAdapter& adapter_;
     PointerAnalysis& pointsTo_;
     std::vector<const ICFGNode*> entries_;

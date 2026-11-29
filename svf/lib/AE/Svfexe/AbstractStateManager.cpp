@@ -35,7 +35,7 @@
 #include "AE/Core/PartialRelationalDomain.h"
 #include "AE/Core/PackedRelationalDomain.h"
 
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/Options.h"
 
 #include <cassert>
@@ -300,7 +300,7 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
         return SVF::AddressSet::bottom();
 
     // A finite narrow range must retain its signed offsets: negative GEPs are
-    // common in C++ vtable and subobject adjustment. SVFIR canonicalizes each
+    // common in C++ vtable and subobject adjustment. PAG canonicalizes each
     // signed offset modulo the base object's field limit. For an unbounded or
     // wider range, enumerating one complete global field window covers every
     // possible canonical field without an unbounded loop.
@@ -555,13 +555,15 @@ const ObjVar* AbstractInterpretation::objectAt(SVF::Location location) const
 AbstractInterpretation::State AbstractInterpretation::topState()
 const
 {
-    return State(makeNumericalDomain(false), adapter_.memoryLayout(), true);
+    return State(makeNumericalDomain(false), adapter_.memoryLayout(), true,
+                 addressStorage_);
 }
 
 AbstractInterpretation::State AbstractInterpretation::
 bottomState() const
 {
-    return State(makeNumericalDomain(true), adapter_.memoryLayout(), true);
+    return State(makeNumericalDomain(true), adapter_.memoryLayout(), true,
+                 addressStorage_);
 }
 
 std::unique_ptr<SVF::NumericalDomain>
@@ -599,6 +601,14 @@ AbstractInterpretation::makeNumericalDomain(bool bottom) const
                        kind, relationalVocabulary_)
                    : SVF::PartialRelationalDomain::top(
                        kind, relationalVocabulary_));
+    }
+    if (numericalDomain() == AENumericalDomain::Box)
+    {
+        SVF::BoxSemanticConfig config;
+        config.storage = boxStorage_;
+        return std::make_unique<SVF::BoxDomain>(
+                   bottom ? SVF::BoxDomain::bottom(config)
+                   : SVF::BoxDomain::top(config));
     }
     SVF::DomainKind kind = SVF::DomainKind::Box;
     switch (numericalDomain())
@@ -910,7 +920,7 @@ SVF::Interval AbstractInterpretation::getDefinedInterval(const ValVar* var,
     SVF::Interval constant;
     if (constantInterval(var, constant, numericalDomain()))
         return constant;
-    // SVFIR also uses its canonical unknown pointer as the numeric source of
+    // PAG also uses its canonical unknown pointer as the numeric source of
     // nondeterministic external-input stores (STORE_TOP annotations).
     if (var->getId() == svfir->getBlkPtr() ||
             SVFUtil::isa<BlackHoleValVar>(var))
@@ -952,7 +962,7 @@ SVF::Interval AbstractInterpretation::getInterval(const SVFVar* var,
 SVF::AddressSet AbstractInterpretation::getAddressSet(const ValVar* var,
         const ICFGNode* node)
 {
-    if (var->getId() == IRGraph::NullPtr ||
+    if (var->getId() == PAG::NullPtr ||
             SVFUtil::isa<ConstNullPtrValVar>(var))
         return SVF::AddressSet::singleton(SVF::Location::null());
     if (var->getId() == svfir->getBlkPtr() ||

@@ -26,7 +26,7 @@
 
 #include "AE/Core/AbstractDomain.h"
 #include "AE/Core/AddressDomain.h"
-#include "AE/Core/NumericalDomain.h"
+#include "AE/Core/BoxDomain.h"
 
 #include <cstdlib>
 #include <cassert>
@@ -218,11 +218,15 @@ class BoxAddressDomain final : public AbstractDomain
 public:
     BoxAddressDomain(std::unique_ptr<NumericalDomain> numerical,
                      MemoryLayout memoryLayout,
-                     bool trackInitialization = false);
+                     bool trackInitialization = false,
+                     AddressSetStorage addressStorage =
+                         AddressSetStorage::OneWithSharedOverflow);
     BoxAddressDomain(BoxDomain numerical, MemoryLayout memoryLayout,
-                     bool trackInitialization = false)
+                     bool trackInitialization = false,
+                     AddressSetStorage addressStorage =
+                         AddressSetStorage::OneWithSharedOverflow)
         : BoxAddressDomain(std::make_unique<BoxDomain>(std::move(numerical)),
-                           std::move(memoryLayout), trackInitialization)
+                           std::move(memoryLayout), trackInitialization, addressStorage)
     {
     }
 

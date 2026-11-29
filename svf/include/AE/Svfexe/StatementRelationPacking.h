@@ -30,7 +30,7 @@ namespace SVF
 class ICFGNode;
 class SVFStmt;
 class SVFVar;
-class SVFIR;
+class PAG;
 class SVFIRAdapter;
 class PointerAnalysis;
 class AllocationSizeModel;
@@ -72,7 +72,7 @@ class StatementRelationPacking
 {
 public:
     /// With `sizes`, D-005 adds Size(o)-size and Size(o)-index edges.
-    StatementRelationPacking(SVFIR& ir, const SVFIRAdapter& adapter,
+    StatementRelationPacking(PAG& ir, const SVFIRAdapter& adapter,
                              PointerAnalysis& pointsTo,
                              const AllocationSizeModel* sizes = nullptr)
         : ir_(ir), adapter_(adapter), pointsTo_(pointsTo), sizes_(sizes) {}
@@ -87,7 +87,7 @@ public:
         const SVF::RelationPacking& full,
         const std::vector<StatementPackingQuery>& queries) const;
 private:
-    SVFIR& ir_;
+    PAG& ir_;
     const SVFIRAdapter& adapter_;
     PointerAnalysis& pointsTo_;
     const AllocationSizeModel* sizes_;

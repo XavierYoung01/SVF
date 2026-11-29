@@ -22,10 +22,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         include:
-          - os: [ubuntu-latest]
+          - os: ubuntu-latest
+          - os: ubuntu-latest
             sanitizer: address
+          - os: ubuntu-latest
+            rtti_mode: nortti
+          - os: macos-latest
     steps:
       # checkout the repo
       - uses: actions/checkout@v4
@@ -158,17 +161,18 @@ jobs:
 
       - name: create-coverage-report-and-remove-system-files
         working-directory: ${{github.workspace}}/Release-build
-        if: runner.os == 'Linux' && matrix.sanitizer == ''
+        if: runner.os == 'Linux' && matrix.sanitizer == '' && matrix.rtti_mode == ''
         run: |
-          lcov --capture --directory ./ --output-file coverage.info
-          lcov --remove coverage.info '/usr/*' --output-file coverage.info --ignore-errors unused
-          lcov --remove coverage.info '${{github.workspace}}/z3.obj/*' --output-file coverage.info --ignore-errors unused
-          lcov --remove coverage.info '${{github.workspace}}/llvm-*.obj/*' --output-file coverage.info --ignore-errors unused
-          lcov --remove coverage.info '${{github.workspace}}/svf/include/FastCluster/*' --output-file coverage.info --ignore-errors unused
-          lcov --remove coverage.info '${{github.workspace}}/svf/lib/FastCluster/*' --output-file coverage.info --ignore-errors unused
+          if command -v llvm-cov >/dev/null 2>&1; then
+            printf '#!/usr/bin/env bash\nexec llvm-cov gcov "$@"\n' > /tmp/llvm-gcov.sh
+            chmod +x /tmp/llvm-gcov.sh
+            GCOV_TOOL_ARG="--gcov-tool /tmp/llvm-gcov.sh"
+          fi
+          lcov ${GCOV_TOOL_ARG:-} --capture --directory ./ --output-file coverage.info --ignore-errors version,unused,gcov,source --rc check_data_consistency=0 || lcov --capture --directory ./ --output-file coverage.info --ignore-errors version,unused,gcov,source --rc check_data_consistency=0 || true
+          lcov --remove coverage.info '/usr/*' '${{github.workspace}}/z3.obj/*' '${{github.workspace}}/llvm-*.obj/*' '${{github.workspace}}/svf/include/FastCluster/*' '${{github.workspace}}/svf/lib/FastCluster/*' --output-file coverage.info --ignore-errors unused --rc check_data_consistency=0 || true
 
       - name: upload-coverage
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.sanitizer == '' && matrix.rtti_mode == ''
         uses: codecov/codecov-action@v5
         with:
           files: coverage.info

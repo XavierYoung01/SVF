@@ -32,6 +32,7 @@
 #include "AE/Core/AbstractDomain.h"
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/BoxAddressDomain.h"
+#include "AE/Core/BoxDomain.h"
 #include "AE/Core/ICFGWTO.h"
 #include "AE/Core/NumericalDomain.h"
 #include "AE/Svfexe/AEDetector.h"
@@ -43,7 +44,7 @@
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "Graphs/CallGraph.h"
 #include "Graphs/SCC.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/SVFBugReport.h"
 #include "Util/WorkList.h"
 #include <memory>
@@ -709,12 +710,15 @@ protected:
     void assumeCondition(const SVFVar* condition, bool taken, State& state,
                          const ICFGNode* source, unsigned depth = 0);
 
-    SVFIR* svfir{nullptr};
+    PAG* svfir{nullptr};
     AEWTO* preAnalysis{nullptr};
     bool intervalPreanalysis_ = false;
     bool recordBoxTransfers_ = false;
     BoxTransferReplay::Records recordedBoxTransfers_;
     SVFIRAdapter adapter_;
+    BoxStorageConfig boxStorage_;
+    AddressSetStorage addressStorage_ =
+        AddressSetStorage::OneWithSharedOverflow;
     std::shared_ptr<AllocationSizeModel> allocationSizeModel_;
     std::shared_ptr<const std::vector<SVF::Variable>>
     relationalVocabulary_;

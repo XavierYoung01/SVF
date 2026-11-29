@@ -24,7 +24,7 @@
 #include "AE/Svfexe/AllocationSize.h"
 #include "AE/Svfexe/PackSSA.h"
 #include "MemoryModel/PointerAnalysis.h"
-#include "SVFIR/SVFIR.h"
+#include "Graphs/PAG.h"
 #include "Util/Options.h"
 #include <algorithm>
 #include <functional>
@@ -638,7 +638,7 @@ StatementPackingDemand StatementRelationPacking::selectDemand(
         for (const auto target : targets)
         {
             const auto* object = SVFUtil::dyn_cast<ObjVar>(ir_.getGNode(target));
-            if (object && target != IRGraph::BlackHole)
+            if (object && target != PAG::BlackHole)
                 pendingValues.push_back(object);
         }
     };

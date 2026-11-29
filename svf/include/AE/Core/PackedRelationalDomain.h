@@ -21,6 +21,7 @@
 #ifndef SVF_AE_PACKED_RELATIONAL_DOMAIN_H
 #define SVF_AE_PACKED_RELATIONAL_DOMAIN_H
 #include "AE/Core/OctagonDomain.h"
+#include "AE/Core/BoxDomain.h"
 #include <functional>
 #include <set>
 #include <map>

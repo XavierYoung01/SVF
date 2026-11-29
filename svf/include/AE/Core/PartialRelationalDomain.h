@@ -28,6 +28,7 @@
 #define SVF_AE_PARTIAL_RELATIONAL_DOMAIN_H
 
 #include "AE/Core/NumericalDomain.h"
+#include "AE/Core/BoxDomain.h"
 
 #include <memory>
 #include <set>
