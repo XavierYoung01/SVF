@@ -641,6 +641,8 @@ private:
     LifetimeDomain lifetimes_;
     enum class Combination { Join, Meet, Widen };
     void combineInitialized(const BoxAddressDomain& other, Combination operation);
+    void combineBoxNumbers(const BoxAddressDomain& other,
+                           BoxAddressDomain& result, Combination operation) const;
     bool initializedSubsetOf(const BoxAddressDomain& other) const;
     bool trackInitialization_ = false;
     InitializationDomain numericalInitialization_ =

@@ -469,50 +469,7 @@ void BoxAddressDomain::combineInitialized(
             result.numerical_->joinWith(*other.numerical_);
     }
     else
-    {
-        const auto numbers = mergedVariables(numerical_->supportVariables(),
-                                             other.numerical_->supportVariables());
-        for (Variable variable : numbers)
-        {
-            if (result.isBottomDomain())
-                break;
-            const auto& leftBox = static_cast<const BoxDomain&>(*numerical_);
-            const auto& rightBox = static_cast<const BoxDomain&>(*other.numerical_);
-            if (mayBeInitialized(numericalInitialization_.value(variable)) &&
-                    mayBeInitialized(other.numericalInitialization_.value(variable)) &&
-                    leftBox.boundAt(variable) == rightBox.boundAt(variable))
-                continue;
-            Interval number = interval(variable);
-            const Interval nextNumber = other.interval(variable);
-            if (intersect)
-                number.meetWith(nextNumber);
-            else
-            {
-                if (operation == Combination::Widen && !number.isBottom() &&
-                        !nextNumber.isBottom())
-                    number.widenWith(nextNumber);
-                else
-                    number.joinWith(nextNumber);
-            }
-            if (number.isBottom())
-            {
-                // Clear even a latent raw constraint under an inactive guard:
-                // mutable domain access must not make it survive a combination.
-                result.numerical_->forget(variable);
-                if (intersect)
-                {
-                    const auto guard =
-                        result.numericalInitialization_.value(variable);
-                    result.numericalInitialization_.assign(
-                        variable,
-                        static_cast<InitializationState>(
-                            static_cast<unsigned>(guard) & 1U));
-                }
-            }
-            else if (number != numerical_->bound(variable))
-                result.numerical_->assignBound(variable, number);
-        }
-    }
+        combineBoxNumbers(other, result, operation);
     const auto pointers = mergedVariables(addresses_.nonDefaultVariables(),
                                           other.addresses_.nonDefaultVariables());
     for (Variable variable : pointers)
@@ -539,6 +496,111 @@ void BoxAddressDomain::combineInitialized(
             result.addresses_.assign(variable, std::move(addresses));
     }
     *this = std::move(result);
+}
+
+void BoxAddressDomain::combineBoxNumbers(
+    const BoxAddressDomain& other, BoxAddressDomain& result,
+    Combination operation) const
+{
+    if (result.isBottomDomain())
+        return;
+
+    // Walk the sorted Box pages directly. Resolve the initialization bits
+    // once per group of coordinates in the same typed guard page.
+    const auto initialized = [](const InitializationDomain& guards)
+    {
+        return [&guards, cachedKey = std::optional<Variable>{},
+                mask = std::uint64_t{0}](Variable variable) mutable
+        {
+            const auto width = InitializationDomain::ValuesPerPage;
+            const Variable key(variable.id() / width, variable.type());
+            if (cachedKey != key)
+            {
+                const auto& pages = *guards.pages_;
+                const auto it = std::lower_bound(
+                    pages.begin(), pages.end(), key,
+                    [](const InitializationDomain::PageEntry& entry, Variable target)
+                {
+                    return entry.key < target;
+                });
+                const auto* page = it != pages.end() && it->key == key
+                                   ? it->page.get() : nullptr;
+                mask = InitializationDomain::expanded(page, guards.default_).initialized;
+                cachedKey = key;
+            }
+            return (mask & (std::uint64_t{1} << (variable.id() % width))) != 0;
+        };
+    };
+    auto leftInitialized = initialized(numericalInitialization_);
+    auto rightInitialized = initialized(other.numericalInitialization_);
+
+    const auto& leftBox = static_cast<const BoxDomain&>(*numerical_);
+    const auto& rightBox = static_cast<const BoxDomain&>(*other.numerical_);
+    auto& output = static_cast<BoxDomain&>(*result.numerical_);
+    auto left = leftBox.boundPages_.begin();
+    auto right = rightBox.boundPages_.begin();
+    const auto leftEnd = leftBox.boundPages_.end();
+    const auto rightEnd = rightBox.boundPages_.end();
+    const BoxDomain::BoundPage emptyPage;
+    const Interval top = Interval::top();
+    const Interval bottom = Interval::bottom();
+    while (left != leftEnd || right != rightEnd)
+    {
+        const bool takeLeft = left != leftEnd &&
+                              (right == rightEnd || left->index <= right->index);
+        const bool takeRight = right != rightEnd &&
+                               (left == leftEnd || right->index <= left->index);
+        const auto& leftPage = takeLeft ? *left++->page : emptyPage;
+        const auto& rightPage = takeRight ? *right++->page : emptyPage;
+        for (std::size_t slot = 0; slot < BoxDomain::BoundsPerPage; ++slot)
+        {
+            const auto& a = leftPage.bounds[slot];
+            const auto& b = rightPage.bounds[slot];
+            if (!a && !b)
+                continue;
+            if (a && b && a->variable != b->variable)
+            {
+                assert(false && "Variable ID was reused with a different numeric type");
+                std::abort();
+            }
+            const Variable variable = a ? a->variable : b->variable;
+            const Interval& first = a ? a->interval : top;
+            const Interval& second = b ? b->interval : top;
+            const bool firstInitialized = leftInitialized(variable);
+            const bool secondInitialized = rightInitialized(variable);
+            if (firstInitialized && secondInitialized &&
+                    (&first == &second || first == second))
+                continue;
+
+            Interval number = firstInitialized ? first : bottom;
+            const Interval& incoming = secondInitialized ? second : bottom;
+            if (operation == Combination::Meet)
+                number.meetWith(incoming);
+            else if (operation == Combination::Widen &&
+                     firstInitialized && secondInitialized)
+                number.widenWith(incoming);
+            else
+                number.joinWith(incoming);
+
+            if (number.isBottom())
+            {
+                // A payload with no initialized alternative cannot
+                // constrain the result, even if it was stored explicitly.
+                output.forget(variable);
+                if (operation == Combination::Meet)
+                {
+                    auto& guards = result.numericalInitialization_;
+                    const auto guard = guards.value(variable);
+                    guards.assign(variable, static_cast<InitializationState>(
+                                      static_cast<unsigned>(guard) & 1U));
+                    if (result.isBottomDomain())
+                        return;
+                }
+            }
+            else if (number != first)
+                output.assignBound(variable, number);
+        }
+    }
 }
 
 bool BoxAddressDomain::initializedSubsetOf(const BoxAddressDomain& other) const
