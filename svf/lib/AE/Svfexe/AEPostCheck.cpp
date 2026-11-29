@@ -20,9 +20,11 @@
 #include "AE/Svfexe/AbstractInterpretation.h"
 
 #include "AE/Svfexe/AbsExtAPI.h"
+#include "Util/BitVector.h"
 #include "Util/Options.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -186,22 +188,55 @@ std::set<SVF::Variable> definedScalars(const ICFGNode* node,
     return result;
 }
 
-Map<const ICFGNode*, std::set<SVF::Variable>> computeAvailability(
+struct ScalarAvailability
+{
+    Map<const ICFGNode*, BitVector> bits;
+    std::vector<SVF::Variable> variablesById;
+
+    std::set<SVF::Variable> at(const ICFGNode* node) const
+    {
+        std::set<SVF::Variable> result;
+        auto hint = result.end();
+        for (u32_t id : bits.at(node))
+        {
+            if (variablesById.at(id).id() != id)
+                throw std::logic_error("Post availability has an unknown scalar ID");
+            hint = result.emplace_hint(hint, variablesById.at(id));
+        }
+        return result;
+    }
+};
+
+ScalarAvailability computeAvailability(
     ICFG* graph, const PAG& svfir, const SVFIRAdapter& adapter,
     const Map<const ICFGNode*, AbstractInterpretation::State>& reachable,
     const std::vector<const FunObjVar*>& roots,
     const Map<const ICFGNode*, const CallICFGNode*>& summaryReturns)
 {
-    std::set<SVF::Variable> universe;
+    ScalarAvailability result;
+    BitVector universe;
     for (auto iterator = svfir.begin(); iterator != svfir.end(); ++iterator)
     {
         const auto* value = SVFUtil::dyn_cast<ValVar>(iterator->second);
         if (value && adapter.contains(*value))
-            universe.insert(adapter.variable(*value));
+        {
+            const SVF::Variable variable = adapter.variable(*value);
+            if (result.variablesById.size() <= variable.id())
+                result.variablesById.resize(variable.id() + 1);
+            if (universe.test(variable.id()) &&
+                    result.variablesById[variable.id()] != variable)
+                throw std::logic_error("Post scalar ID has two numerical types");
+            result.variablesById[variable.id()] = variable;
+            universe.set(variable.id());
+        }
     }
 
+    const bool profile = std::getenv("SVF_AE_POST_AVAIL_PROFILE") != nullptr;
+    if (profile)
+        std::cerr << "AE_POST_AVAIL start universe=" << universe.count()
+                  << " reachable=" << reachable.size() << '\n';
     std::vector<const ICFGNode*> nodes;
-    Map<const ICFGNode*, std::set<SVF::Variable>> available;
+    auto& available = result.bits;
     for (const auto& [node, state] : reachable)
     {
         (void)state;
@@ -213,9 +248,18 @@ Map<const ICFGNode*, std::set<SVF::Variable>> computeAvailability(
     {
         return left->getId() < right->getId();
     });
+    if (profile)
+        std::cerr << "AE_POST_AVAIL initialized reachable="
+                  << nodes.size() << '\n';
 
     const ICFGNode* global = graph->getGlobalICFGNode();
-    std::set<SVF::Variable> globalOut = definedScalars(global, adapter);
+    BitVector globalDefinitions;
+    BitVector globalOut;
+    for (SVF::Variable variable : definedScalars(global, adapter))
+    {
+        globalDefinitions.set(variable.id());
+        globalOut.set(variable.id());
+    }
     for (const FunObjVar* root : roots)
     {
         const FunEntryICFGNode* entry = graph->getFunEntryICFGNode(root);
@@ -223,22 +267,24 @@ Map<const ICFGNode*, std::set<SVF::Variable>> computeAvailability(
         {
             const auto* value = SVFUtil::dyn_cast<ValVar>(argument);
             if (value && adapter.contains(*value))
-                globalOut.insert(adapter.variable(*value));
+                globalOut.set(adapter.variable(*value).id());
         }
     }
     if (available.count(global))
         available[global] = globalOut;
 
     bool changed = true;
+    unsigned rounds = 0;
     while (changed)
     {
+        ++rounds;
         changed = false;
         for (const ICFGNode* node : nodes)
         {
             if (node == global)
                 continue;
             bool first = true;
-            std::set<SVF::Variable> incoming;
+            BitVector incoming;
             // A TOP summary bypasses the unexecuted callee exit. Its return
             // keeps the caller's available SSA names, including addresses.
             const auto summary = summaryReturns.find(node);
@@ -255,7 +301,7 @@ Map<const ICFGNode*, std::set<SVF::Variable>> computeAvailability(
                 if (!isEquationEdge(edge, reachable) ||
                         reachable.count(predecessor) == 0)
                     continue;
-                std::set<SVF::Variable> edgeAvailable =
+                BitVector edgeAvailable =
                     available.at(predecessor);
                 // RetPE consumes its callee's formal-return ghost on the
                 // return edge.  After that edge only the caller frame remains
@@ -276,20 +322,12 @@ Map<const ICFGNode*, std::set<SVF::Variable>> computeAvailability(
                     first = false;
                 }
                 else
-                {
-                    std::set<SVF::Variable> intersection;
-                    std::set_intersection(
-                        incoming.begin(), incoming.end(),
-                        edgeAvailable.begin(), edgeAvailable.end(),
-                        std::inserter(intersection, intersection.end()));
-                    incoming = std::move(intersection);
-                }
+                    incoming &= edgeAvailable;
             }
             if (first)
                 incoming.clear();
-            const std::set<SVF::Variable> definitions =
-                definedScalars(node, adapter);
-            incoming.insert(definitions.begin(), definitions.end());
+            for (SVF::Variable variable : definedScalars(node, adapter))
+                incoming.set(variable.id());
             if (incoming != available.at(node))
             {
                 available[node] = std::move(incoming);
@@ -297,7 +335,98 @@ Map<const ICFGNode*, std::set<SVF::Variable>> computeAvailability(
             }
         }
     }
-    return available;
+    BitVector stackAddressDefinitions;
+    for (const ICFGNode* node : nodes)
+        for (const SVFStmt* statement : node->getSVFStmts())
+        {
+            const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement);
+            const auto* value = address
+                ? SVFUtil::dyn_cast<ValVar>(address->getLHSVar()) : nullptr;
+            const auto* object = address
+                ? SVFUtil::dyn_cast<ObjVar>(address->getRHSVar()) : nullptr;
+            const BaseObjVar* base = object
+                ? svfir.getBaseObject(object->getId()) : nullptr;
+            if (value && adapter.contains(*value) && base && base->isStack())
+                stackAddressDefinitions.set(adapter.variable(*value).id());
+        }
+    std::size_t restoredStackUses = 0;
+    std::size_t restoredCallActualUses = 0;
+    // An LLVM alloca address is a single-definition SSA value. Its definition
+    // dominates each direct use, even if an orphan return in the Post graph
+    // erased an unrelated CFG availability bit. Keep the address only at
+    // that use; heap allocation results can depend on the executed path.
+    for (const ICFGNode* node : nodes)
+    {
+        const auto addAddressUse = [&](const SVFVar* operand)
+        {
+            if (!operand)
+                return;
+            const auto* value = SVFUtil::dyn_cast<ValVar>(operand);
+            if (!value || !adapter.contains(*value))
+                return;
+            const u32_t id = adapter.variable(*value).id();
+            if (globalDefinitions.test(id) ||
+                    stackAddressDefinitions.test(id))
+            {
+                if (stackAddressDefinitions.test(id) &&
+                        !available.at(node).test(id))
+                    ++restoredStackUses;
+                available.at(node).set(id);
+            }
+        };
+        // CallPEs live at the callee entry, but their actual parameters are
+        // read from the caller's call state when the call edge is replayed.
+        // Retain immutable address operands at that source coordinate too.
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+            for (const ValVar* actual : call->getActualParms())
+            {
+                if (actual && adapter.contains(*actual))
+                {
+                    const u32_t id = adapter.variable(*actual).id();
+                    if ((globalDefinitions.test(id) ||
+                            stackAddressDefinitions.test(id)) &&
+                            !available.at(node).test(id))
+                        ++restoredCallActualUses;
+                }
+                addAddressUse(actual);
+            }
+        for (const SVFStmt* statement : node->getSVFStmts())
+        {
+            if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(statement))
+            {
+                // CallPE alternatives are read at their individual caller
+                // nodes. Adding all of them at this shared callee entry
+                // imports one caller's stack address into another caller.
+                if (SVFUtil::isa<CallPE>(statement))
+                    continue;
+                for (u32_t index = 0; index < multi->getOpVarNum(); ++index)
+                    addAddressUse(multi->getOpVar(index));
+            }
+            else if (const auto* assign = SVFUtil::dyn_cast<AssignStmt>(statement))
+            {
+                addAddressUse(assign->getRHSVar());
+                if (SVFUtil::isa<StoreStmt>(statement))
+                    addAddressUse(assign->getLHSVar());
+            }
+            else if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
+                addAddressUse(branch->getCondition());
+        }
+    }
+    if (profile)
+    {
+        std::cerr << "AE_POST_AVAIL stack_direct_uses="
+                  << restoredStackUses
+                  << " call_actual_uses=" << restoredCallActualUses << '\n';
+        std::size_t finalBits = 0;
+        for (const auto& [node, mask] : available)
+        {
+            (void)node;
+            finalBits += mask.count();
+        }
+        std::cerr << "AE_POST_AVAIL done rounds=" << rounds
+                  << " final_bits=" << finalBits << '\n';
+    }
+    return result;
 }
 
 void writeReport(const std::vector<EquationRecord>& records)
@@ -510,6 +639,17 @@ void AbstractInterpretation::verifyPostFixpoint()
             "AE Post check currently requires exactly one analysis entry");
     }
 
+    const bool profilePost = std::getenv("SVF_AE_POST_AVAIL_PROFILE") != nullptr;
+    const auto postStarted = std::chrono::steady_clock::now();
+    const auto tracePhase = [&](const char* phase)
+    {
+        if (profilePost)
+            std::cerr << "AE_POST_PHASE " << phase << " elapsed_s="
+                      << std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - postStarted).count()
+                      << '\n';
+    };
+    tracePhase("start");
     const Map<const ICFGNode*, State> storedStates = abstractTrace_;
     Map<const ICFGNode*, const CallICFGNode*> summaryReturns;
     for (const auto& [node, stored] : storedStates)
@@ -523,6 +663,7 @@ void AbstractInterpretation::verifyPostFixpoint()
     auto availability =
         computeAvailability(icfg, *svfir, adapter_, storedStates, roots,
                             summaryReturns);
+    tracePhase("availability");
     // Phi transfer reads each operand at its annotated predecessor program
     // point. Keep those coordinates observable in the predecessor's Post
     // state even when the ordinary CFG availability recurrence does not carry
@@ -539,12 +680,12 @@ void AbstractInterpretation::verifyPostFixpoint()
             for (u32_t index = 0; index < phi->getOpVarNum(); ++index)
             {
                 const ICFGNode* operandNode = phi->getOpICFGNode(index);
-                const auto point = availability.find(operandNode);
+                const auto point = availability.bits.find(operandNode);
                 const auto* operand =
                     SVFUtil::dyn_cast<ValVar>(phi->getOpVar(index));
-                if (point != availability.end() && operand &&
+                if (point != availability.bits.end() && operand &&
                         adapter_.contains(*operand))
-                    point->second.insert(adapter_.variable(*operand));
+                    point->second.set(adapter_.variable(*operand).id());
             }
         }
     }
@@ -555,6 +696,7 @@ void AbstractInterpretation::verifyPostFixpoint()
         finalStates.emplace(node,
                             reconstructPostState(node, availability.at(node)));
     }
+    tracePhase("reconstruction");
     if (strictQueryCoverage())
         recheckQueriesOnFinalStates(finalStates, queryLedgerPath() + ".recheck.tsv");
     else if (const char* recheck = std::getenv("SVF_AE_QUERY_RECHECK"))
@@ -562,6 +704,7 @@ void AbstractInterpretation::verifyPostFixpoint()
             finalStates, std::string(recheck) == "auto"
             ? queryLedgerPath() + ".recheck.tsv"
             : std::string(recheck));
+    tracePhase("recheck");
 
     // Replay through a separate dense interpreter. This prevents virtual
     // sparse transfer hooks from mutating the analyzed SSA carrier while the
@@ -577,11 +720,76 @@ void AbstractInterpretation::verifyPostFixpoint()
     replay.utils = new AbsExtAPI(&replay);
     const ICFGNode* global = icfg->getGlobalICFGNode();
 
+    std::size_t replayNodes = 0;
+    std::size_t replayMapCopies = 0;
+    std::size_t replayDirtyRestores = 0;
+    std::size_t targetInputSets = 0;
+    std::size_t normalizationSets = 0;
+    double replayNodeSeconds = 0.0;
+    double replayMapCopySeconds = 0.0;
+    double replayDirtyRestoreSeconds = 0.0;
+    double targetInputSeconds = 0.0;
+    double normalizationSetSeconds = 0.0;
+    const auto secondsSince = [](std::chrono::steady_clock::time_point start)
+    {
+        return std::chrono::duration<double>(
+                   std::chrono::steady_clock::now() - start).count();
+    };
+    const auto traceWork = [&]()
+    {
+        if (!profilePost)
+            return;
+        std::cerr << "AE_POST_WORK replay_nodes=" << replayNodes
+                  << " replay_map_size=" << finalStates.size()
+                  << " replay_map_copies=" << replayMapCopies
+                  << " replay_map_copy_s=" << replayMapCopySeconds
+                  << " replay_dirty_restores=" << replayDirtyRestores
+                  << " replay_dirty_restore_s=" << replayDirtyRestoreSeconds
+                  << " target_input_sets=" << targetInputSets
+                  << " target_input_s=" << targetInputSeconds
+                  << " normalization_sets=" << normalizationSets
+                  << " normalization_set_s=" << normalizationSetSeconds
+                  << " replay_node_s=" << replayNodeSeconds
+                  << " elapsed_s=" << secondsSince(postStarted) << '\n';
+    };
+    const bool transactionalBoxReplay =
+        Options::AEDomain() == AENumericalDomain::Box;
+    bool replayTracePrepared = false;
+    std::vector<const ICFGNode*> dirtyReplayNodes;
+
     const auto replayNode = [&](const ICFGNode* node,
                                 const State& incoming) -> State
     {
-        replay.abstractTrace_ = finalStates;
+        const auto replayStarted = std::chrono::steady_clock::now();
+        const auto resetStarted = std::chrono::steady_clock::now();
+        if (transactionalBoxReplay && replayTracePrepared)
+        {
+            // The original checker resets the whole trace immediately before
+            // each node replay. Keep the previous replay visible to the edge
+            // preparation above, then restore only the entries it could write.
+            for (const ICFGNode* dirty : dirtyReplayNodes)
+            {
+                const auto previous = finalStates.find(dirty);
+                if (previous == finalStates.end())
+                    replay.abstractTrace_.erase(dirty);
+                else
+                    replay.abstractTrace_.insert_or_assign(dirty,
+                                                          previous->second);
+            }
+            dirtyReplayNodes.clear();
+            ++replayDirtyRestores;
+            replayDirtyRestoreSeconds += secondsSince(resetStarted);
+        }
+        else
+        {
+            replay.abstractTrace_ = finalStates;
+            ++replayMapCopies;
+            replayMapCopySeconds += secondsSince(resetStarted);
+            replayTracePrepared = true;
+        }
         replay.abstractTrace_.insert_or_assign(node, incoming);
+        if (transactionalBoxReplay)
+            dirtyReplayNodes.push_back(node);
         for (const SVFStmt* statement : node->getSVFStmts())
         {
             if (SVFUtil::isa<RetICFGNode>(node) &&
@@ -602,6 +810,8 @@ void AbstractInterpretation::verifyPostFixpoint()
                      replay.isRecursiveFun(call->getCalledFunction()))
             {
                 replay.skipRecursionWithTop(call);
+                if (transactionalBoxReplay)
+                    dirtyReplayNodes.push_back(call->getRetICFGNode());
             }
             else if (!call->getCalledFunction())
             {
@@ -626,7 +836,43 @@ void AbstractInterpretation::verifyPostFixpoint()
         }
         replay.finalizeAbstractState(node);
         State result = replay.state(node);
-        normalizePostReplayState(result, availability.at(node));
+        if (transactionalBoxReplay &&
+                std::getenv("SVF_AE_POST_DIRTY_ASSERT") &&
+                finalStates.size() <= 128)
+        {
+            const std::set<const ICFGNode*> allowed(
+                dirtyReplayNodes.begin(), dirtyReplayNodes.end());
+            for (const auto& [point, observed] : replay.abstractTrace_)
+            {
+                (void)observed;
+                if (!allowed.count(point) && !finalStates.count(point))
+                    throw std::logic_error(
+                        "Post replay added a node outside its dirty set");
+            }
+            for (const auto& [point, expected] : finalStates)
+            {
+                if (allowed.count(point))
+                    continue;
+                const auto found = replay.abstractTrace_.find(point);
+                if (found == replay.abstractTrace_.end() ||
+                        found->second.isSubsetOf(expected) !=
+                        SVF::CheckResult::True ||
+                        expected.isSubsetOf(found->second) !=
+                        SVF::CheckResult::True)
+                    throw std::logic_error(
+                        "Post replay wrote outside its dirty nodes");
+            }
+        }
+        const auto normalizationStarted = std::chrono::steady_clock::now();
+        const std::set<SVF::Variable> availableScalars =
+            availability.at(node);
+        ++normalizationSets;
+        normalizationSetSeconds += secondsSince(normalizationStarted);
+        normalizePostReplayState(result, availableScalars);
+        ++replayNodes;
+        replayNodeSeconds += secondsSince(replayStarted);
+        if (replayNodes % 500 == 0)
+            traceWork();
         return result;
     };
 
@@ -704,6 +950,11 @@ void AbstractInterpretation::verifyPostFixpoint()
                   : "return state does not cover recursive TOP summary",
                   "");
     }
+    // Summary replay above resets and mutates the trace directly. The first
+    // ordinary edge must see that state during edge preparation, then perform
+    // the original full reset immediately before its node replay.
+    replayTracePrepared = false;
+    dirtyReplayNodes.clear();
 
     std::vector<const ICFGEdge*> edges;
     for (auto nodeIterator = icfg->begin(); nodeIterator != icfg->end();
@@ -781,25 +1032,28 @@ void AbstractInterpretation::verifyPostFixpoint()
         if (Options::AESparsity() == AESparsity::Dense ||
                 packSSAEnabled())
             replay.applyRelationalCallBoundary(incoming, edge, target);
-        const auto targetAvailability = availability.find(target);
-        if (targetAvailability != availability.end())
+        const auto targetAvailability = availability.bits.find(target);
+        if (targetAvailability != availability.bits.end())
         {
+            const auto targetInputStarted = std::chrono::steady_clock::now();
             std::set<SVF::Variable> targetInputs =
-                targetAvailability->second;
+                availability.at(target);
             for (SVF::Variable definition : definedScalars(target, adapter_))
                 targetInputs.erase(definition);
+            ++targetInputSets;
+            targetInputSeconds += secondsSince(targetInputStarted);
             preparePostReplayState(incoming, target, targetInputs);
         }
         if (const auto* ret = SVFUtil::dyn_cast<RetCFGEdge>(edge))
         {
             const CallICFGNode* call = ret->getCallSite();
             const auto callerFinal = finalStates.find(call);
-            const auto callerAvailability = availability.find(call);
+            const auto callerAvailability = availability.bits.find(call);
             if (callerFinal != finalStates.end() &&
-                    callerAvailability != availability.end())
+                    callerAvailability != availability.bits.end())
                 restorePostReplayCallerFrame(
                     incoming, SVFUtil::cast<RetICFGNode>(target),
-                    callerFinal->second, callerAvailability->second);
+                    callerFinal->second, availability.at(call));
             replay.applyReturnEdgeTransfer(incoming, ret);
         }
         if (conditional && conditional->getCondition())
@@ -858,7 +1112,10 @@ void AbstractInterpretation::verifyPostFixpoint()
     {
         return left.id < right.id;
     });
+    traceWork();
+    tracePhase("equations");
     writeReport(records);
+    tracePhase("report");
     if (failed)
         throw std::runtime_error("AE Post check failed; see " +
                                  Options::AEPostCheckFile());
