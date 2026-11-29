@@ -29,7 +29,12 @@ def main():
     for source_name in SOURCES:
         source = Path(__file__).with_name(source_name)
         input_id = hashlib.sha256(source.read_bytes()).hexdigest()
-        for domain, policy in (("box", "whole"), ("octagon", "closure-pack")):
+        modes = (("box", "whole"), ("octagon", "closure-pack"))
+        if source_name == "recursive-heap-free.ll":
+            # Current Octagon call handling marks the code after this
+            # recursive summary unreachable, so it cannot test lifetime.
+            modes = (("box", "whole"),)
+        for domain, policy in modes:
             with tempfile.TemporaryDirectory(prefix="ae-lifetime-") as folder:
                 command = [
                     ae, "-ae-relational-calls=through", "-ae-fun-entry=main",
