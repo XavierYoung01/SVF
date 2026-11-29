@@ -1217,14 +1217,173 @@ void SemiSparseAbstractInterpretation::restoreCallerFrameAfterSharedCallee(
                                  ? this->svfir->getBaseObject(object->getId()) : nullptr;
         if (!base)
             return;
-        if (base->isStack() && !exposesAllObjects &&
-                !exposedBases.test(base->getId()))
+        const bool privateStack = base->isStack() && !exposesAllObjects &&
+                                  !exposedBases.test(base->getId());
+        if (privateStack)
             denseState.restoreMissingMemoryFrom(caller, content);
         else
             denseState.restoreMissingAddressFrom(caller, content);
+        // A shared callee may carry initialized Top from another callsite.
+        // Restore this call's pointer only if its private stack allocation
+        // cannot escape and no reached callee transfer can write it. Leave
+        // mixed initialization and all uncertain mod/ref cases untouched.
+        if (privateStack && base->getFunction() == call->getCaller() &&
+                caller.addressInitialization().value(content) ==
+                InitializationState::Initialized &&
+                denseState.addressInitialization().value(content) ==
+                InitializationState::Initialized &&
+                caller.addressSet(content).isFinite() &&
+                !caller.addressSet(content).empty() &&
+                denseState.addressSet(content).isTop() &&
+                callerStackUnmodifiedByCallee(returnSite, base))
+            denseState.assignValueFrom(content, caller, content);
     };
     for (SVF::Variable content : nonDefaultVariables(caller))
         restore(content);
+}
+
+bool SemiSparseAbstractInterpretation::callerStackUnmodifiedByCallee(
+    const RetICFGNode* returnSite, const BaseObjVar* object) const
+{
+    const CallICFGNode* call = returnSite ? returnSite->getCallICFGNode() : nullptr;
+    const FunObjVar* caller = call ? call->getCaller() : nullptr;
+    if (!object || !object->isStack() || !caller ||
+            object->getFunction() != caller ||
+            this->preAnalysis->getPointerAnalysis()->isInRecursion(caller))
+        return false;
+
+    const auto key = std::make_pair(returnSite, object->getId());
+    const auto cached = unmodifiedCallerStackCache_.find(key);
+    if (cached != unmodifiedCallerStackCache_.end())
+        return cached->second;
+    const auto finish = [&](bool result, const char* reason)
+    {
+        unmodifiedCallerStackCache_.emplace(key, result);
+        if (std::getenv("SVF_AE_DIAGNOSTIC_STACK_MODREF") &&
+                caller->getName() == "str_make" &&
+                call->getCalledFunction() &&
+                call->getCalledFunction()->getName() == "xmalloc")
+            std::cerr << "AE_STACK_MODREF\tcall=" << call->getId()
+                      << "\tobject=" << object->getName()
+                      << "\tbase=" << object->getId()
+                      << "\tunmodified=" << result
+                      << "\treason=" << reason << '\n';
+        return result;
+    };
+    auto* pointsTo = this->preAnalysis->getPointerAnalysis();
+    if (!capturedStackBases_)
+    {
+        NodeBS captured;
+        const auto capture = [&](const SVFVar* value)
+        {
+            if (!value || !value->isPointer())
+                return;
+            for (NodeID target : pointsTo->getPts(value->getId()))
+                if (const auto* pointee = SVFUtil::dyn_cast<ObjVar>(
+                        this->svfir->getGNode(target)))
+                    if (const auto* base = this->svfir->getBaseObject(
+                                                pointee->getId()))
+                        if (base->isStack())
+                            captured.set(base->getId());
+        };
+        // A stack allocation is private only if its address is never stored,
+        // passed, returned, or converted to an integer anywhere in the IR.
+        // Andersen propagates concrete allocation sites through pointer SSA;
+        // an unknown-object target does not erase those concrete sites.
+        for (const SVFStmt* statement :
+                this->svfir->getSVFStmtSet(SVFStmt::Store))
+            capture(SVFUtil::cast<StoreStmt>(statement)->getRHSVar());
+        for (const SVFStmt* statement :
+                this->svfir->getSVFStmtSet(SVFStmt::Ret))
+            capture(SVFUtil::cast<RetPE>(statement)->getRHSVar());
+        for (const SVFStmt* statement :
+                this->svfir->getSVFStmtSet(SVFStmt::ThreadFork))
+            for (const ValVar* actual :
+                    SVFUtil::cast<TDForkPE>(statement)->getOpndVars())
+                capture(actual);
+        for (const SVFStmt* statement :
+                this->svfir->getSVFStmtSet(SVFStmt::Copy))
+        {
+            const auto* copy = SVFUtil::cast<CopyStmt>(statement);
+            if (copy->getCopyKind() == CopyStmt::PTRTOINT)
+                capture(copy->getRHSVar());
+        }
+        for (const CallICFGNode* site : this->svfir->getCallSiteSet())
+            for (const ValVar* actual : site->getActualParms())
+                capture(actual);
+        capturedStackBases_ = std::move(captured);
+    }
+    if (capturedStackBases_->test(object->getId()))
+        return finish(false, "captured-address");
+
+    const FunObjVar* callee = call->getCalledFunction();
+    if (!callee || SVFUtil::isExtCall(callee))
+        return finish(false, "unresolved-or-external-root");
+    std::vector<const FunObjVar*> pending{callee};
+    std::set<const FunObjVar*> visited;
+    while (!pending.empty())
+    {
+        const FunObjVar* function = pending.back();
+        pending.pop_back();
+        if (function == caller || pointsTo->isInRecursion(function))
+            return finish(false, "recursive-callee");
+        if (!visited.insert(function).second)
+            continue;
+
+        for (auto it = this->icfg->begin(); it != this->icfg->end(); ++it)
+        {
+            const ICFGNode* node = it->second;
+            if (node->getFun() != function)
+                continue;
+            for (const SVFStmt* statement : node->getSVFStmts())
+            {
+                const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement);
+                if (!store)
+                    continue;
+                const auto& targets = pointsTo->getPts(store->getLHSVarID());
+                if (targets.empty() || targets.test(this->svfir->getBlackHoleNode()))
+                    return finish(false, "unknown-store-target");
+                for (NodeID target : targets)
+                {
+                    const auto* pointee = SVFUtil::dyn_cast<ObjVar>(
+                                              this->svfir->getGNode(target));
+                    if (!pointee)
+                        return finish(false, "non-object-store-target");
+                    if (this->svfir->getBaseObject(pointee->getId()) == object)
+                        return finish(false, "callee-store-alias");
+                }
+            }
+        }
+        for (const CallICFGNode* site : this->svfir->getCallSiteSet())
+        {
+            if (site->getCaller() != function)
+                continue;
+            if (const FunObjVar* direct = site->getCalledFunction())
+            {
+                if (!SVFUtil::isExtCall(direct))
+                    pending.push_back(direct);
+                continue;
+            }
+            const SVFVar* pointer = site->getIndFunPtr();
+            if (!pointer || !this->callGraph->hasIndCSCallees(site))
+                return finish(false, "unresolved-indirect-call");
+            const auto& targets = pointsTo->getPts(pointer->getId());
+            const auto& resolved = this->callGraph->getIndCSCallees(site);
+            if (targets.empty() || resolved.empty())
+                return finish(false, "empty-indirect-targets");
+            for (NodeID target : targets)
+            {
+                const auto* indirect = SVFUtil::dyn_cast<FunObjVar>(
+                                           this->svfir->getGNode(target));
+                if (!indirect || resolved.count(indirect) == 0)
+                    return finish(false, "incomplete-indirect-targets");
+            }
+            for (const FunObjVar* indirect : resolved)
+                if (!SVFUtil::isExtCall(indirect))
+                    pending.push_back(indirect);
+        }
+    }
+    return finish(true, "no-escape-or-mod");
 }
 
 bool SemiSparseAbstractInterpretation::isSharedFunction(

@@ -162,6 +162,11 @@ protected:
     bool preservesCallerFrame(const RetICFGNode* returnSite) const;
     bool callerFrameCannotBeReentered(const RetICFGNode* returnSite) const;
     mutable Map<const RetICFGNode*, bool> nonReentrantReturnCache_;
+    bool callerStackUnmodifiedByCallee(const RetICFGNode* returnSite,
+                                       const BaseObjVar* object) const;
+    mutable std::optional<NodeBS> capturedStackBases_;
+    mutable std::map<std::pair<const RetICFGNode*, NodeID>, bool>
+    unmodifiedCallerStackCache_;
     void applyScalarRefinement(State& state, const State& checkpoint);
     void scatterCycleValues(const ICFGCycleWTO* cycle, const State& state);
     void initializeScalarAvailability();
