@@ -215,6 +215,8 @@ public:
 protected:
     State reconstructPostState(
         const ICFGNode*, const std::set<SVF::Variable>&) override;
+    void completePostReplayObjectRoutes(State&,
+                                        const ICFGNode*) override;
     void restorePostReplayCallerFrame(
         State&, const RetICFGNode*, const State&,
         const std::set<SVF::Variable>&) const override;

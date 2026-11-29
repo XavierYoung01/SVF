@@ -469,6 +469,11 @@ AbstractInterpretation::State AbstractInterpretation::reconstructPostState(
     return state(node);
 }
 
+void AbstractInterpretation::completePostReplayObjectRoutes(
+    State&, const ICFGNode*)
+{
+}
+
 void AbstractInterpretation::normalizePostReplayState(
     State&, const std::set<SVF::Variable>&) const
 {
@@ -836,6 +841,10 @@ void AbstractInterpretation::verifyPostFixpoint()
         }
         replay.finalizeAbstractState(node);
         State result = replay.state(node);
+        // A full-sparse solver may materialize object values from independent
+        // object routes at this point. Replay that route transfer before the
+        // ordinary edge equation is compared with the reconstructed state.
+        completePostReplayObjectRoutes(result, node);
         if (transactionalBoxReplay &&
                 std::getenv("SVF_AE_POST_DIRTY_ASSERT") &&
                 finalStates.size() <= 128)

@@ -2484,8 +2484,15 @@ FullSparseAbstractInterpretation::reconstructPostState(
     const ICFGNode* node, const std::set<SVF::Variable>& availableScalars)
 {
     State result = Base::reconstructPostState(node, availableScalars);
+    completePostReplayObjectRoutes(result, node);
+    return result;
+}
+
+void FullSparseAbstractInterpretation::completePostReplayObjectRoutes(
+    State& result, const ICFGNode* node)
+{
     if (!objectRoutes_ || objectRouteFallbackAll_ || result.isBottom())
-        return result;
+        return;
 
     std::map<NodeID, std::set<SVF::Variable>> groups;
     for (const auto& [location, content] : adapter_.memoryLayout().cells())
@@ -2511,6 +2518,10 @@ FullSparseAbstractInterpretation::reconstructPostState(
     {
         const auto base = group.first;
         const auto& contents = group.second;
+        const bool missingContent = std::any_of(contents.begin(), contents.end(),
+            [&](SVF::Variable content) { return !result.hasValue(content); });
+        if (!missingContent)
+            continue;
         const auto represented = [&](const ICFGNode* point)
         {
             if (point == icfg->getGlobalICFGNode() || point->getInEdges().empty())
@@ -2581,9 +2592,9 @@ FullSparseAbstractInterpretation::reconstructPostState(
         }
         if (found)
             for (auto content : contents)
-                result.assignValueFrom(content, values, content);
+                if (!result.hasValue(content))
+                    result.assignValueFrom(content, values, content);
     }
-    return result;
 }
 void FullSparseAbstractInterpretation::restorePostReplayCallerFrame(
     State& replayed, const RetICFGNode* returnSite, const State& caller,

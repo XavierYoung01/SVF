@@ -813,6 +813,10 @@ protected:
     virtual State reconstructPostState(
         const ICFGNode* node,
         const std::set<SVF::Variable>& availableScalars);
+    /// Complete object values carried by sparse object routes when replaying
+    /// an ordinary ICFG edge. Dense and semi-sparse analyses have no routes.
+    virtual void completePostReplayObjectRoutes(State& state,
+                                                const ICFGNode* node);
     virtual void normalizePostReplayState(
         State& state,
         const std::set<SVF::Variable>& availableScalars) const;
