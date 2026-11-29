@@ -401,7 +401,7 @@ const AllocationSizeModel& AbstractInterpretation::allocationSizeModel()
 std::optional<s64_t> AbstractInterpretation::allocationByteLowerBound(
     const BaseObjVar* base)
 {
-    if (!base)
+    if (!base || base->isBlackHoleObj())
         return std::nullopt;
     const AllocationSize* size = allocationSizeModel().find(base);
     if (size && size->known && !size->sizeValue && size->elementBytes > 0)
