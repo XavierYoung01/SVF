@@ -887,6 +887,20 @@ void SemiSparseAbstractInterpretation::addUninitializedNumericalAlternative(
     }
 }
 
+void SemiSparseAbstractInterpretation::addUninitializedAddressAlternative(
+    const ValVar* value, const ICFGNode* node)
+{
+    (void)node;
+    if (value && this->adapter_.contains(*value))
+    {
+        const SVF::Variable variable = this->adapter_.variable(*value);
+        scalarState().addUninitializedAddressAlternative(variable);
+        const auto summary = scalarDefinitions_.find(variable);
+        if (summary != scalarDefinitions_.end())
+            summary->second.addUninitializedAddressAlternative(variable);
+    }
+}
+
 void SemiSparseAbstractInterpretation::copyAbstractState(
     const ICFGNode* source, const ICFGNode* destination)
 {
@@ -1217,14 +1231,184 @@ void SemiSparseAbstractInterpretation::restoreCallerFrameAfterSharedCallee(
                                  ? this->svfir->getBaseObject(object->getId()) : nullptr;
         if (!base)
             return;
-        if (base->isStack() && !exposesAllObjects &&
-                !exposedBases.test(base->getId()))
+        // A shared callee may carry initialized Top from another callsite.
+        // Restore this call's pointer only if its private stack allocation
+        // cannot escape and no reached callee transfer can write it. A mixed
+        // initialization guard can arise because another caller has not
+        // created this stack slot; it is not an uninitialized alternative for
+        // the current caller, whose slot is definitely initialized here.
+        const InitializationState mergedAddressInitialization =
+            denseState.addressInitialization().value(content);
+        const bool provedUnmodified = base->isStack() &&
+                base->getFunction() == call->getCaller() &&
+                caller.addressInitialization().value(content) ==
+                InitializationState::Initialized &&
+                (mergedAddressInitialization == InitializationState::Initialized ||
+                 mergedAddressInitialization == InitializationState::Top) &&
+                caller.addressSet(content).isFinite() &&
+                !caller.addressSet(content).empty() &&
+                denseState.addressSet(content).isTop() &&
+                callerStackUnmodifiedByCallee(returnSite, base);
+        // A reconstructed Post caller can have an unknown actual argument
+        // even when the forward caller had a finite one. That broad flag does
+        // not defeat the object-specific no-escape/no-mod proof above.
+        const bool privateStack = base->isStack() &&
+                                  ((!exposesAllObjects &&
+                                    !exposedBases.test(base->getId())) ||
+                                   provedUnmodified);
+        if (privateStack)
             denseState.restoreMissingMemoryFrom(caller, content);
         else
             denseState.restoreMissingAddressFrom(caller, content);
+        if (provedUnmodified)
+            denseState.assignValueFrom(content, caller, content);
     };
     for (SVF::Variable content : nonDefaultVariables(caller))
         restore(content);
+}
+
+bool SemiSparseAbstractInterpretation::callerStackUnmodifiedByCallee(
+    const RetICFGNode* returnSite, const BaseObjVar* object) const
+{
+    const CallICFGNode* call = returnSite ? returnSite->getCallICFGNode() : nullptr;
+    const FunObjVar* caller = call ? call->getCaller() : nullptr;
+    if (!object || !object->isStack() || !caller ||
+            object->getFunction() != caller ||
+            this->preAnalysis->getPointerAnalysis()->isInRecursion(caller))
+        return false;
+
+    const auto key = std::make_pair(returnSite, object->getId());
+    const auto cached = unmodifiedCallerStackCache_.find(key);
+    if (cached != unmodifiedCallerStackCache_.end())
+        return cached->second;
+    const auto finish = [&](bool result, const char* reason)
+    {
+        unmodifiedCallerStackCache_.emplace(key, result);
+        if (std::getenv("SVF_AE_DIAGNOSTIC_STACK_MODREF") &&
+                caller->getName() == "str_make" &&
+                call->getCalledFunction() &&
+                call->getCalledFunction()->getName() == "xmalloc")
+            std::cerr << "AE_STACK_MODREF\tcall=" << call->getId()
+                      << "\tobject=" << object->getName()
+                      << "\tbase=" << object->getId()
+                      << "\tunmodified=" << result
+                      << "\treason=" << reason << '\n';
+        return result;
+    };
+    auto* pointsTo = this->preAnalysis->getPointerAnalysis();
+    if (!capturedStackBases_)
+    {
+        NodeBS captured;
+        const auto capture = [&](const SVFVar* value)
+        {
+            if (!value || !value->isPointer())
+                return;
+            for (NodeID target : pointsTo->getPts(value->getId()))
+                if (const auto* pointee = SVFUtil::dyn_cast<ObjVar>(
+                        this->svfir->getGNode(target)))
+                    if (const auto* base = this->svfir->getBaseObject(
+                                                pointee->getId()))
+                        if (base->isStack())
+                            captured.set(base->getId());
+        };
+        // A stack allocation is private only if its address is never stored,
+        // passed, returned, or converted to an integer anywhere in the IR.
+        // Andersen propagates concrete allocation sites through pointer SSA;
+        // an unknown-object target does not erase those concrete sites.
+        for (const SVFStmt* statement :
+                this->svfir->getSVFStmtSet(SVFStmt::Store))
+            capture(SVFUtil::cast<StoreStmt>(statement)->getRHSVar());
+        for (const SVFStmt* statement :
+                this->svfir->getSVFStmtSet(SVFStmt::Ret))
+            capture(SVFUtil::cast<RetPE>(statement)->getRHSVar());
+        for (const SVFStmt* statement :
+                this->svfir->getSVFStmtSet(SVFStmt::ThreadFork))
+            for (const ValVar* actual :
+                    SVFUtil::cast<TDForkPE>(statement)->getOpndVars())
+                capture(actual);
+        for (const SVFStmt* statement :
+                this->svfir->getSVFStmtSet(SVFStmt::Copy))
+        {
+            const auto* copy = SVFUtil::cast<CopyStmt>(statement);
+            if (copy->getCopyKind() == CopyStmt::PTRTOINT)
+                capture(copy->getRHSVar());
+        }
+        for (const CallICFGNode* site : this->svfir->getCallSiteSet())
+            for (const ValVar* actual : site->getActualParms())
+                capture(actual);
+        capturedStackBases_ = std::move(captured);
+    }
+    if (capturedStackBases_->test(object->getId()))
+        return finish(false, "captured-address");
+
+    const FunObjVar* callee = call->getCalledFunction();
+    if (!callee || SVFUtil::isExtCall(callee))
+        return finish(false, "unresolved-or-external-root");
+    std::vector<const FunObjVar*> pending{callee};
+    std::set<const FunObjVar*> visited;
+    while (!pending.empty())
+    {
+        const FunObjVar* function = pending.back();
+        pending.pop_back();
+        if (function == caller || pointsTo->isInRecursion(function))
+            return finish(false, "recursive-callee");
+        if (!visited.insert(function).second)
+            continue;
+
+        for (auto it = this->icfg->begin(); it != this->icfg->end(); ++it)
+        {
+            const ICFGNode* node = it->second;
+            if (node->getFun() != function)
+                continue;
+            for (const SVFStmt* statement : node->getSVFStmts())
+            {
+                const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement);
+                if (!store)
+                    continue;
+                const auto& targets = pointsTo->getPts(store->getLHSVarID());
+                if (targets.empty() || targets.test(this->svfir->getBlackHoleNode()))
+                    return finish(false, "unknown-store-target");
+                for (NodeID target : targets)
+                {
+                    const auto* pointee = SVFUtil::dyn_cast<ObjVar>(
+                                              this->svfir->getGNode(target));
+                    if (!pointee)
+                        return finish(false, "non-object-store-target");
+                    if (this->svfir->getBaseObject(pointee->getId()) == object)
+                        return finish(false, "callee-store-alias");
+                }
+            }
+        }
+        for (const CallICFGNode* site : this->svfir->getCallSiteSet())
+        {
+            if (site->getCaller() != function)
+                continue;
+            if (const FunObjVar* direct = site->getCalledFunction())
+            {
+                if (!SVFUtil::isExtCall(direct))
+                    pending.push_back(direct);
+                continue;
+            }
+            const SVFVar* pointer = site->getIndFunPtr();
+            if (!pointer || !this->callGraph->hasIndCSCallees(site))
+                return finish(false, "unresolved-indirect-call");
+            const auto& targets = pointsTo->getPts(pointer->getId());
+            const auto& resolved = this->callGraph->getIndCSCallees(site);
+            if (targets.empty() || resolved.empty())
+                return finish(false, "empty-indirect-targets");
+            for (NodeID target : targets)
+            {
+                const auto* indirect = SVFUtil::dyn_cast<FunObjVar>(
+                                           this->svfir->getGNode(target));
+                if (!indirect || resolved.count(indirect) == 0)
+                    return finish(false, "incomplete-indirect-targets");
+            }
+            for (const FunObjVar* indirect : resolved)
+                if (!SVFUtil::isExtCall(indirect))
+                    pending.push_back(indirect);
+        }
+    }
+    return finish(true, "no-escape-or-mod");
 }
 
 bool SemiSparseAbstractInterpretation::isSharedFunction(
@@ -1487,11 +1671,12 @@ void SemiSparseAbstractInterpretation::materializeScalarDefinitions(
 
 void SemiSparseAbstractInterpretation::loadValue(
     const ValVar* pointer, SVF::Interval& interval, SVF::AddressSet& addresses,
-    bool& numericalMayBeUninitialized,
+    bool& numericalMayBeUninitialized, bool& addressMayBeUninitialized,
     const ICFGNode* node)
 {
     Base::loadValue(pointer, interval, addresses,
-                    numericalMayBeUninitialized, node);
+                    numericalMayBeUninitialized, addressMayBeUninitialized,
+                    node);
     if (pointer && this->adapter_.contains(*pointer))
         this->forgetValue(this->ensureState(node),
                           this->adapter_.variable(*pointer));
@@ -2003,11 +2188,11 @@ void AbstractInterpretation::pullSparseObjectRoutes(const ICFGNode* node,
                 continue;
             const auto from = memoryVariable(*object, *source),
                        to = memoryVariable(*object, merged);
-            if (pulled.test(id))
+            if (pulled.test(content.id()))
                 merged.joinValueFrom(to, *source, from);
             else
                 merged.assignValueFrom(to, *source, from);
-            pulled.set(id);
+            pulled.set(content.id());
             objectRouteDefinitions_[node].insert(content);
         }
     }
@@ -2016,8 +2201,284 @@ void AbstractInterpretation::pullSparseObjectRoutes(const ICFGNode* node,
 FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
 {
     initializeSparseObjectRoutes();
+    reuseWTOInputs_ = numericalDomain() == AENumericalDomain::Box &&
+                     std::getenv("SVF_AE_DIAGNOSTIC_WTO_INPUT_REUSE");
+    reuseCallInputs_ = numericalDomain() == AENumericalDomain::Box &&
+                      std::getenv("SVF_AE_DIAGNOSTIC_WTO_CALL_REUSE");
+    reuseNestedInputs_ = std::getenv("SVF_AE_DIAGNOSTIC_WTO_NESTED_REUSE");
 }
 FullSparseAbstractInterpretation::~FullSparseAbstractInterpretation() = default;
+
+FullSparseAbstractInterpretation::WTOInputScope
+FullSparseAbstractInterpretation::collectWTOInputScope(
+    const ICFGWTOComp* component) const
+{
+    Set<const ICFGNode*> body;
+    std::vector<const ICFGWTOComp*> pending{component};
+    while (!pending.empty())
+    {
+        const ICFGWTOComp* next = pending.back();
+        pending.pop_back();
+        if (const auto* node = SVFUtil::dyn_cast<ICFGSingletonWTO>(next))
+            body.insert(node->getICFGNode());
+        else
+        {
+            const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(next);
+            body.insert(cycle->head()->getICFGNode());
+            for (const auto* child : cycle->getWTOComponents())
+                pending.push_back(child);
+        }
+    }
+
+    WTOInputScope scope;
+    std::set<SVF::Variable> scalars;
+    std::set<const ICFGNode*> boundary;
+    Set<const FunObjVar*> callees;
+    Set<const ICFGNode*> visited;
+    std::vector<const ICFGNode*> nodes(body.begin(), body.end());
+    const auto addValue = [&](const SVFVar* value)
+    {
+        if (!value)
+            return;
+        if (const auto* scalar = SVFUtil::dyn_cast<ValVar>(value);
+                scalar && adapter_.contains(*scalar))
+            scalars.insert(adapter_.variable(*scalar));
+    };
+    const auto addOperands = [&](const SVFStmt* statement)
+    {
+        if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
+            addValue(branch->getCondition());
+        else if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(statement))
+        {
+            addValue(multi->getRes());
+            for (u32_t index = 0; index < multi->getOpVarNum(); ++index)
+                addValue(multi->getOpVar(index));
+        }
+        else if (const auto* assignment = SVFUtil::dyn_cast<AssignStmt>(statement))
+        {
+            addValue(assignment->getLHSVar());
+            addValue(assignment->getRHSVar());
+        }
+        if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(statement))
+            for (const auto& offset : gep->getOffsetVarAndGepTypePairVec())
+                addValue(offset.first);
+        if (const auto* select = SVFUtil::dyn_cast<SelectStmt>(statement))
+            addValue(select->getCondition());
+    };
+    const auto watch = [&](const ICFGNode* node)
+    {
+        if (node && !body.count(node))
+            boundary.insert(node);
+    };
+    const auto watchBranch = [&](const IntraCFGEdge* edge)
+    {
+        const auto* condition = edge ? edge->getCondition() : nullptr;
+        if (!condition)
+            return;
+        addValue(condition);
+        for (const auto* definition : condition->getInEdges())
+            addOperands(definition);
+    };
+    while (!nodes.empty())
+    {
+        const ICFGNode* node = nodes.back();
+        nodes.pop_back();
+        if (!visited.insert(node).second)
+            continue;
+        for (const ICFGEdge* edge : node->getInEdges())
+        {
+            watch(edge->getSrcNode());
+            watchBranch(SVFUtil::dyn_cast<IntraCFGEdge>(edge));
+            if (const auto* ret = SVFUtil::dyn_cast<RetCFGEdge>(edge))
+                if (const auto* binding = ret->getRetPE())
+                    addOperands(binding);
+        }
+        for (const auto* edge : objectRoutes_->getInputs(node))
+        {
+            const auto* source = edge->getSrcNode();
+            watch(source->getICFGNode());
+            watchBranch(source->branch);
+        }
+        for (const SVFStmt* statement : node->getSVFStmts())
+        {
+            addOperands(statement);
+            if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
+                for (u32_t index = 0; index < phi->getOpVarNum(); ++index)
+                    watch(phi->getOpICFGNode(index));
+        }
+        if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+        {
+            watch(ret->getCallICFGNode());
+            addValue(ret->getActualRet());
+        }
+        const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+        if (!call)
+            continue;
+        for (const auto* argument : call->getActualParms())
+            addValue(argument);
+        watch(call->getRetICFGNode());
+        addValue(call->getRetICFGNode()->getActualRet());
+        const FunObjVar* callee = call->getCalledFunction();
+        if (!callee || preAnalysis->getPointerAnalysis()->isInRecursion(callee))
+        {
+            scope.supported = false;
+            return scope;
+        }
+        if (SVFUtil::isExtCall(callee) || !callees.insert(callee).second)
+            continue;
+        const auto* entry = icfg->getFunEntryICFGNode(callee);
+        const auto* exit = icfg->getFunExitICFGNode(callee);
+        for (const auto* formal : entry->getFormalParms())
+            addValue(formal);
+        for (const ICFGNode* endpoint : {static_cast<const ICFGNode*>(entry),
+                                         static_cast<const ICFGNode*>(exit)})
+        {
+            watch(endpoint);
+            nodes.push_back(endpoint);
+        }
+        for (const auto* block : callee->getReachableBBs())
+            for (const auto* child : block->getICFGNodeList())
+            {
+                watch(child);
+                nodes.push_back(child);
+            }
+    }
+    scope.scalars.assign(scalars.begin(), scalars.end());
+    scope.boundary.assign(boundary.begin(), boundary.end());
+    return scope;
+}
+
+FullSparseAbstractInterpretation::WTOInput
+FullSparseAbstractInterpretation::snapshotWTOInput(
+    const WTOInputScope& scope, const ICFGNode* head)
+{
+    const auto at = [](const auto& traces, const ICFGNode* node)
+        -> std::optional<State>
+    {
+        const auto found = traces.find(node);
+        return found == traces.end() ? std::nullopt :
+               std::optional<State>(found->second);
+    };
+    const auto support = objectRouteDefinitions_.find(head);
+    const auto previousSupport = objectRoutePreviousDefinitions_.find(head);
+    WTOInput input{state(head), at(refinementTrace_, head),
+                   flowState(), flowState(), {}, {}, {},
+                   support == objectRouteDefinitions_.end() ?
+                   std::set<SVF::Variable>{} : support->second,
+                   previousSupport == objectRoutePreviousDefinitions_.end() ?
+                   std::set<SVF::Variable>{} : previousSupport->second,
+                   objectRouteFallback_.size(),
+                   adapter_.memoryLayout().cells().size(),
+                   objectRouteFallbackAll_,
+                   summaryIteration_ >= Options::WidenDelay()};
+    if (const auto* carrier = findScalarState())
+        for (SVF::Variable variable : scope.scalars)
+            input.values.assignValueFrom(variable, *carrier, variable);
+    for (SVF::Variable variable : scope.scalars)
+        if (const auto definition = scalarDefinitions_.find(variable);
+                definition != scalarDefinitions_.end())
+        {
+            input.definitions.assignValueFrom(variable, definition->second,
+                                              variable);
+            input.defined.set(variable.id());
+        }
+    input.boundary.reserve(scope.boundary.size());
+    input.boundaryRefinements.reserve(scope.boundary.size());
+    for (const ICFGNode* node : scope.boundary)
+    {
+        input.boundary.push_back(at(abstractTrace_, node));
+        input.boundaryRefinements.push_back(at(refinementTrace_, node));
+    }
+    return input;
+}
+
+bool FullSparseAbstractInterpretation::WTOInput::covers(
+    const WTOInput& incoming) const
+{
+    const auto equal = [](const std::optional<State>& a,
+                          const std::optional<State>& b)
+    {
+        return a.has_value() == b.has_value() &&
+               (!a || a->isEquivalentTo(*b) == CheckResult::True);
+    };
+    return fallbackObjects == incoming.fallbackObjects &&
+           fallbackAll == incoming.fallbackAll && memoryCells == incoming.memoryCells &&
+           widenSummary == incoming.widenSummary &&
+           memorySupport == incoming.memorySupport &&
+           previousMemorySupport == incoming.previousMemorySupport &&
+           defined == incoming.defined &&
+           merged.isEquivalentTo(incoming.merged) == CheckResult::True &&
+           equal(refinement, incoming.refinement) &&
+           values.isEquivalentTo(incoming.values) == CheckResult::True &&
+           definitions.isEquivalentTo(incoming.definitions) == CheckResult::True &&
+           std::equal(boundary.begin(), boundary.end(), incoming.boundary.begin(), equal) &&
+           std::equal(boundaryRefinements.begin(), boundaryRefinements.end(),
+                      incoming.boundaryRefinements.begin(), equal);
+}
+
+bool FullSparseAbstractInterpretation::mergeWTOComponentHead(
+    const ICFGWTOComp* component, const ICFGNode* head, bool nested)
+{
+    if ((!reuseWTOInputs_ && !reuseCallInputs_) ||
+            (nested && !reuseNestedInputs_) || intervalPreanalysis_ ||
+            recordBoxTransfers_)
+        return mergeStatesFromPredecessors(head);
+    if (SVFUtil::isa<ICFGCycleWTO>(component))
+    {
+        if (!reuseWTOInputs_)
+            return mergeStatesFromPredecessors(head);
+    }
+    else if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(head);
+             !reuseCallInputs_ || !call || !call->getCalledFunction() ||
+             isExtCall(call))
+        return mergeStatesFromPredecessors(head);
+    auto scope = wtoInputScopes_.find(component);
+    if (scope == wtoInputScopes_.end())
+        scope = wtoInputScopes_.emplace(component,
+                                       collectWTOInputScope(component)).first;
+    if (!scope->second.supported)
+        return mergeStatesFromPredecessors(head);
+
+    // The merge writes the incoming equation over the previous cycle
+    // output. Preserve the published output and its routing provenance if
+    // the last invocation can cover this input.
+    const auto old = wtoInputs_.find(component);
+    std::optional<State> output, refinement;
+    std::optional<std::set<SVF::Variable>> definitions, previousDefinitions;
+    const auto save = [&](const auto& traces, auto& snapshot)
+    {
+        const auto it = traces.find(head);
+        if (it != traces.end())
+            snapshot = it->second;
+    };
+    if (old != wtoInputs_.end())
+    {
+        save(abstractTrace_, output);
+        save(refinementTrace_, refinement);
+        save(objectRouteDefinitions_, definitions);
+        save(objectRoutePreviousDefinitions_, previousDefinitions);
+    }
+    if (!mergeStatesFromPredecessors(head))
+        return false;
+    auto incoming = snapshotWTOInput(scope->second, head);
+    if (output && old->second.covers(incoming))
+    {
+        const auto restore = [&](auto& traces, auto& snapshot)
+        {
+            if (snapshot)
+                traces.insert_or_assign(head, std::move(*snapshot));
+            else
+                traces.erase(head);
+        };
+        restore(abstractTrace_, output);
+        restore(refinementTrace_, refinement);
+        restore(objectRouteDefinitions_, definitions);
+        restore(objectRoutePreviousDefinitions_, previousDefinitions);
+        return false;
+    }
+    wtoInputs_.insert_or_assign(component, std::move(incoming));
+    return true;
+}
 FullSparseAbstractInterpretation::State
 FullSparseAbstractInterpretation::reconstructPostState(
     const ICFGNode* node, const std::set<SVF::Variable>& availableScalars)

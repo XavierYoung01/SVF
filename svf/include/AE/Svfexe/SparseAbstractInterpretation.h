@@ -71,6 +71,8 @@ protected:
                      const ICFGNode* node) override;
     void addUninitializedNumericalAlternative(
         const ValVar* var, const ICFGNode* node) override;
+    void addUninitializedAddressAlternative(
+        const ValVar* var, const ICFGNode* node) override;
     using Base::updateValue;
 
     void copyAbstractState(const ICFGNode* source,
@@ -136,6 +138,7 @@ protected:
     void loadValue(const ValVar* pointer, SVF::Interval& interval,
                    SVF::AddressSet& addresses,
                    bool& numericalMayBeUninitialized,
+                   bool& addressMayBeUninitialized,
                    const ICFGNode* node) override;
     void storeValue(const ValVar* pointer,
                     const SVF::Interval& interval,
@@ -162,6 +165,11 @@ protected:
     bool preservesCallerFrame(const RetICFGNode* returnSite) const;
     bool callerFrameCannotBeReentered(const RetICFGNode* returnSite) const;
     mutable Map<const RetICFGNode*, bool> nonReentrantReturnCache_;
+    bool callerStackUnmodifiedByCallee(const RetICFGNode* returnSite,
+                                       const BaseObjVar* object) const;
+    mutable std::optional<NodeBS> capturedStackBases_;
+    mutable std::map<std::pair<const RetICFGNode*, NodeID>, bool>
+    unmodifiedCallerStackCache_;
     void applyScalarRefinement(State& state, const State& checkpoint);
     void scatterCycleValues(const ICFGCycleWTO* cycle, const State& state);
     void initializeScalarAvailability();
@@ -211,6 +219,8 @@ protected:
         State&, const RetICFGNode*, const State&,
         const std::set<SVF::Variable>&) const override;
     bool mergeStatesFromPredecessors(const ICFGNode*) override;
+    bool mergeWTOComponentHead(const ICFGWTOComp*,
+                               const ICFGNode*, bool nested) override;
     State propagatedState(const State&) const override;
     bool widenCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&,
                          const ICFGCycleWTO*) override;
@@ -218,6 +228,41 @@ protected:
                           const SVF::AbstractDomain&,
                           const ICFGCycleWTO*) override;
     using Base = SemiSparseAbstractInterpretation;
+
+private:
+    struct WTOInputScope
+    {
+        std::vector<SVF::Variable> scalars;
+        std::vector<const ICFGNode*> boundary;
+        bool supported = true;
+    };
+
+    struct WTOInput
+    {
+        State merged;
+        std::optional<State> refinement;
+        State values;
+        State definitions;
+        NodeBS defined;
+        std::vector<std::optional<State>> boundary;
+        std::vector<std::optional<State>> boundaryRefinements;
+        std::set<SVF::Variable> memorySupport;
+        std::set<SVF::Variable> previousMemorySupport;
+        std::size_t fallbackObjects;
+        std::size_t memoryCells;
+        bool fallbackAll;
+        bool widenSummary;
+
+        bool covers(const WTOInput&) const;
+    };
+
+    WTOInputScope collectWTOInputScope(const ICFGWTOComp*) const;
+    WTOInput snapshotWTOInput(const WTOInputScope&, const ICFGNode*);
+    bool reuseWTOInputs_ = false;
+    bool reuseCallInputs_ = false;
+    bool reuseNestedInputs_ = false;
+    Map<const ICFGWTOComp*, WTOInputScope> wtoInputScopes_;
+    Map<const ICFGWTOComp*, WTOInput> wtoInputs_;
 };
 
 } // namespace SVF

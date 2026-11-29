@@ -148,10 +148,21 @@ void LLVMModuleSet::buildStackMemoryVersions()
                             stores.push_back(store);
                     }
                 }
+                if (loads.size() + stores.size() != slot->getNumUses())
+                    continue;
+
+                // Promotion can leave synthetic accesses in unreachable blocks.
+                // Keep the original detector sites and version reachable accesses.
+                const auto unreachable = [&](const Instruction* access)
+                {
+                    return !dominance.isReachableFromEntry(access->getParent());
+                };
+                loads.erase(std::remove_if(loads.begin(), loads.end(), unreachable), loads.end());
+                stores.erase(std::remove_if(stores.begin(), stores.end(), unreachable), stores.end());
+
                 // Versioning a single write site cannot separate two store
                 // definitions. Keep the original coordinate for those slots.
                 if ((!includeSingleStores && stores.size() < 2) || loads.empty() ||
-                        loads.size() + stores.size() != slot->getNumUses() ||
                         !llvm::any_of(stores, [&](const auto* store)
                 {
                     return llvm::all_of(loads, [&](const auto* load)

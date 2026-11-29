@@ -152,6 +152,22 @@ void BoxAddressDomain::addUninitializedNumericalAlternative(Variable variable)
                            InitializationState::Uninitialized));
 }
 
+bool BoxAddressDomain::addressMayBeUninitialized(Variable variable) const
+{
+    return trackInitialization_ &&
+           mayBeUninitialized(addressInitialization_.value(variable));
+}
+
+void BoxAddressDomain::addUninitializedAddressAlternative(Variable variable)
+{
+    if (!trackInitialization_ || isBottomDomain())
+        return;
+    addressInitialization_.assign(
+        variable,
+        joinInitialization(addressInitialization_.value(variable),
+                           InitializationState::Uninitialized));
+}
+
 AddressSet BoxAddressDomain::addressSet(Variable variable) const
 {
     if (isBottomDomain() || (trackInitialization_ &&

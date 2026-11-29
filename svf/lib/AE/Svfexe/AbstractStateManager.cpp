@@ -401,7 +401,7 @@ const AllocationSizeModel& AbstractInterpretation::allocationSizeModel()
 std::optional<s64_t> AbstractInterpretation::allocationByteLowerBound(
     const BaseObjVar* base)
 {
-    if (!base)
+    if (!base || base->isBlackHoleObj())
         return std::nullopt;
     const AllocationSize* size = allocationSizeModel().find(base);
     if (size && size->known && !size->sizeValue && size->elementBytes > 0)
@@ -878,7 +878,7 @@ SVF::Variable AbstractInterpretation::memoryVariable(
 {
     // Original's getIDFromAddr redirects freed-object accesses to its
     // BlackHole memory cell. This is an interpreter policy, not Address Top.
-    if (denseState.lifetimes().mayBeFreed(adapter_.location(object)))
+    if (mayBeFreedObject(object, denseState))
         return adapter_.contentVariable(*SVFUtil::cast<ObjVar>(
                                             svfir->getGNode(svfir->getBlackHoleNode())));
     return adapter_.contentVariable(object);
@@ -1054,6 +1054,14 @@ void AbstractInterpretation::addUninitializedNumericalAlternative(
             adapter_.variable(*var));
 }
 
+void AbstractInterpretation::addUninitializedAddressAlternative(
+    const ValVar* var, const ICFGNode* node)
+{
+    if (var && adapter_.contains(*var))
+        ensureState(node).addUninitializedAddressAlternative(
+            adapter_.variable(*var));
+}
+
 void AbstractInterpretation::updateValue(const ObjVar* var,
         const SVF::Interval& interval,
         const SVF::AddressSet& addresses,
@@ -1106,8 +1114,24 @@ void AbstractInterpretation::updateMemoryValue(
 void AbstractInterpretation::markFreedMemory(SVF::Location location,
         const ICFGNode* node)
 {
-    if (!location.isNull())
-        ensureState(node).lifetimes().release(location);
+    if (location.isNull())
+        return;
+    const ObjVar* object = objectAt(location);
+    const BaseObjVar* base = object ? svfir->getBaseObject(object->getId()) : nullptr;
+    if (base && base->isStack())
+        return;
+    ensureState(node).lifetimes().release(location);
+}
+
+bool AbstractInterpretation::mayBeFreedObject(
+    const ObjVar& object, const State& state) const
+{
+    const BaseObjVar* base = svfir->getBaseObject(object.getId());
+    // A defined free cannot end a stack allocation. Keep conservative
+    // lifetime behavior for every other allocation class.
+    if (base && base->isStack())
+        return false;
+    return state.lifetimes().mayBeFreed(adapter_.location(object));
 }
 
 bool AbstractInterpretation::isFreedMemory(SVF::Location location,
@@ -1115,7 +1139,18 @@ bool AbstractInterpretation::isFreedMemory(SVF::Location location,
 {
     if (abstractTrace_.count(node) == 0 || location.isNull())
         return false;
-    return state(node).lifetimes().mayBeFreed(location);
+    const auto& denseState = state(node);
+    const ObjVar* object = objectAt(location);
+    if (object && mayBeFreedObject(*object, denseState))
+        return true;
+    // A GEP selects a subobject of the same allocation. Registering a new
+    // field after free must not make that field appear live.
+    const auto* field = SVFUtil::dyn_cast<GepObjVar>(objectAt(location));
+    if (!field)
+        return false;
+    const auto* base = field->getBaseObj();
+    return adapter_.contains(*base) &&
+           mayBeFreedObject(*base, denseState);
 }
 
 void AbstractInterpretation::updateValue(const SVFVar* var,
@@ -1139,9 +1174,11 @@ void AbstractInterpretation::loadValue(const ValVar* pointer,
                                        SVF::Interval& interval,
                                        SVF::AddressSet& addresses,
                                        bool& numericalMayBeUninitialized,
+                                       bool& addressMayBeUninitialized,
                                        const ICFGNode* node)
 {
     numericalMayBeUninitialized = false;
+    addressMayBeUninitialized = false;
     if (!adapter_.contains(*pointer))
     {
         interval = SVF::Interval::bottom();
@@ -1188,6 +1225,8 @@ void AbstractInterpretation::loadValue(const ValVar* pointer,
             const SVF::Variable content = memoryVariable(*object, denseState);
             numericalMayBeUninitialized |=
                 denseState.numericalMayBeUninitialized(content);
+            addressMayBeUninitialized |=
+                denseState.addressMayBeUninitialized(content);
             interval.joinWith(denseState.interval(content));
             addresses.joinWith(denseState.addressSet(content));
         }
@@ -1210,7 +1249,7 @@ bool AbstractInterpretation::canStrongStore(
                (!pta->isArrayMemObj(id) || svfir->isGepObjVar(id)) &&
                base->getType()->getTypeInfo()->getNumOfFlattenElements() <=
                base->getMaxFieldOffsetLimit() &&
-               !state.lifetimes().mayBeFreed(adapter_.location(object));
+               !mayBeFreedObject(object, state);
     }
     const auto* field = SVFUtil::dyn_cast<GepObjVar>(&object);
     const bool preciseArray = base &&
@@ -1226,7 +1265,7 @@ bool AbstractInterpretation::canStrongStore(
            !base->isFieldInsensitive() &&
            !(base->isStack() && isRecursiveFun(base->getFunction())) &&
            !adapter_.isRuntimeFieldSummary(object) &&
-           !state.lifetimes().mayBeFreed(adapter_.location(object));
+           !mayBeFreedObject(object, state);
 }
 
 bool AbstractInterpretation::canRefineMemory(
@@ -1275,7 +1314,7 @@ bool AbstractInterpretation::canRefineMemory(
            !base->isFieldInsensitive() &&
            (box || !(base->isStack() && isRecursiveFun(base->getFunction()))) &&
            !adapter_.isRuntimeFieldSummary(object) &&
-           !state.lifetimes().mayBeFreed(adapter_.location(object));
+           !mayBeFreedObject(object, state);
 }
 
 void AbstractInterpretation::storeValue(const ValVar* pointer,

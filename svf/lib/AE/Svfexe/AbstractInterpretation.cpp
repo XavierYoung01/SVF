@@ -2487,25 +2487,28 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
            "Missing WTO for function");
 
     Map<const ICFGNode*, State> before;
-    for (auto nodeIterator = icfg->begin(); nodeIterator != icfg->end();
-            ++nodeIterator)
+    if (!caller)
     {
-        const ICFGNode* node = nodeIterator->second;
-        if (node->getFun() == funEntry->getFun() && hasAbsState(node))
-            before.emplace(node, state(node));
+        for (const auto& entry : *icfg)
+        {
+            const ICFGNode* node = entry.second;
+            if (node->getFun() == funEntry->getFun() && hasAbsState(node))
+                before.emplace(node, state(node));
+        }
     }
 
     const bool sparseBox = numericalDomain() == AENumericalDomain::Box &&
                            sparsity() != Dense;
     auto scalarSummary = caller ? nullptr : cloneScalarSummary();
     std::optional<State> previousEntry;
-    if (sparseBox && caller && hasAbsState(funEntry))
+    if (caller && hasAbsState(funEntry))
     {
         previousEntry = state(funEntry);
-        for (const SVFVar* formal :
-                SVFUtil::cast<FunEntryICFGNode>(funEntry)->getFormalParms())
-            materializeValue(*previousEntry,
-                             SVFUtil::cast<ValVar>(formal), funEntry);
+        if (sparseBox)
+            for (const SVFVar* formal :
+                    SVFUtil::cast<FunEntryICFGNode>(funEntry)->getFormalParms())
+                materializeValue(*previousEntry,
+                                 SVFUtil::cast<ValVar>(formal), funEntry);
     }
 
     // Push all top-level WTO components into the worklist in WTO order
@@ -2521,11 +2524,10 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
             const ICFGNode* node = singleton->getICFGNode();
             if (replaySingleton(node))
                 continue;
-            if (mergeStatesFromPredecessors(node))
+            if (mergeWTOComponentHead(comp, node))
             {
                 handleICFGNode(node);
-                const auto previous = before.find(node);
-                if (node == funEntry && caller && previous != before.end() &&
+                if (node == funEntry && previousEntry &&
                         (sparsity() == Dense || packSSAEnabled() || sparseBox) &&
                         summaryIteration_ >= Options::WidenDelay())
                 {
@@ -2538,8 +2540,7 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
                         for (const SVFVar* formal : formals)
                             materializeValue(current,
                                              SVFUtil::cast<ValVar>(formal), node);
-                    State widened = previousEntry ? *previousEntry
-                                    : previous->second;
+                    State widened = *previousEntry;
                     widened.widenWith(current);
                     ensureState(node) = widened;
                     if (sparseBox)
@@ -2560,10 +2561,13 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
         else if (const ICFGCycleWTO* cycle =
                      SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
         {
-            if (mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
+            if (mergeWTOComponentHead(comp, cycle->head()->getICFGNode()))
                 handleLoopOrRecursion(cycle, caller);
         }
     }
+    // Only the root iteration consumes the whole-function convergence result.
+    if (caller)
+        return false;
     for (auto nodeIterator = icfg->begin(); nodeIterator != icfg->end();
             ++nodeIterator)
     {
@@ -2715,6 +2719,10 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode* callNode)
     if (skipRecursiveCall(callNode))
         return;
 
+    // Full-sparse Box merges returns in the caller WTO. The root iteration
+    // still revisits continuations whose shared callee summaries grow.
+    const bool deferReturns = numericalDomain() == Box && sparsity() == Sparse;
+
     // Direct call: callee is known
     if (const FunObjVar* callee = callNode->getCalledFunction())
     {
@@ -2722,6 +2730,8 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode* callNode)
         handleFunction(calleeEntry, callNode);
         const RetICFGNode* retNode = callNode->getRetICFGNode();
         copyAbstractState(callNode, retNode);
+        if (deferReturns)
+            return;
         // The caller WTO can place a continuation before this return node.
         // Propagate the freshly enlarged context-insensitive callee summary
         // immediately; otherwise the continuation may retain a transiently
@@ -2770,6 +2780,8 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode* callNode)
     }
     // Resume return node from caller's state (context-insensitive)
     copyAbstractState(callNode, retNode);
+    if (deferReturns)
+        return;
     if (analyzedCallee)
     {
         if (mergeStatesFromPredecessors(retNode))
@@ -2989,16 +3001,24 @@ void AbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
 {
     if (intervalPreanalysis_)
         intervalStatementInputs_.insert_or_assign(stmt, state(stmt->getICFGNode()));
-    // Memory-copy annotations synthesize pointer-analysis loads/stores. The
-    // byte-aware external model owns their numerical effects; applying both
-    // models can havoc memory even for a zero-length copy.
+    // External string copies synthesize pointer-analysis loads/stores. Keep
+    // those edges in SVFIR for sparse dependencies, but let the byte-aware
+    // external model own destination writes. Replaying the synthetic stores
+    // can havoc unrelated memory when their destination points-to set is
+    // unknown. The same transfer path is used by the Post equation replay.
     if (SVFUtil::isa<LoadStmt>(stmt) || SVFUtil::isa<StoreStmt>(stmt))
     {
         const auto* call = SVFUtil::dyn_cast<CallICFGNode>(stmt->getICFGNode());
         const FunObjVar* callee = call ? call->getCalledFunction() : nullptr;
-        if (callee && SVFUtil::isExtCall(callee) &&
-                ExtAPI::getExtAPI()->hasExtFuncAnnotation(callee, "MEMCPY"))
-            return;
+        if (callee && SVFUtil::isExtCall(callee))
+        {
+            ExtAPI* extAPI = ExtAPI::getExtAPI();
+            if (extAPI->hasExtFuncAnnotation(callee, "MEMCPY") ||
+                    (SVFUtil::isa<StoreStmt>(stmt) &&
+                     (extAPI->hasExtFuncAnnotation(callee, "STRCPY") ||
+                      extAPI->hasExtFuncAnnotation(callee, "STRCAT"))))
+                return;
+        }
     }
     if (const AddrStmt* addr = SVFUtil::dyn_cast<AddrStmt>(stmt))
     {
@@ -4244,8 +4264,9 @@ void AbstractInterpretation::updateStateOnLoad(const LoadStmt* load)
     SVF::Interval interval;
     SVF::AddressSet addresses;
     bool numericalMayBeUninitialized = false;
+    bool addressMayBeUninitialized = false;
     loadValue(SVFUtil::cast<ValVar>(load->getRHSVar()), interval, addresses,
-              numericalMayBeUninitialized, node);
+              numericalMayBeUninitialized, addressMayBeUninitialized, node);
     if (std::getenv("SVF_AE_TRACE_ADDRESS_TRANSFER") &&
             load->getLHSVar()->isPointer())
         SVFUtil::outs()
@@ -4267,6 +4288,8 @@ void AbstractInterpretation::updateStateOnLoad(const LoadStmt* load)
     updateValue(load->getLHSVar(), interval, addresses, node);
     if (numericalMayBeUninitialized)
         addUninitializedNumericalAlternative(load->getLHSVar(), node);
+    if (addressMayBeUninitialized)
+        addUninitializedAddressAlternative(load->getLHSVar(), node);
     if (const auto* version = load->memoryVersion())
     {
         if (numericalDomain() != AENumericalDomain::Box &&

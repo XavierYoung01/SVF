@@ -275,6 +275,8 @@ public:
                              const ICFGNode* node);
     virtual void addUninitializedNumericalAlternative(
         const ValVar* var, const ICFGNode* node);
+    virtual void addUninitializedAddressAlternative(
+        const ValVar* var, const ICFGNode* node);
 
     void updateInterval(const SVFVar* var,
                         const SVF::Interval& interval,
@@ -313,6 +315,7 @@ public:
                                  const ICFGNode* node);
     virtual bool isFreedMemory(SVF::Location location,
                                const ICFGNode* node) const;
+    bool mayBeFreedObject(const ObjVar& object, const State& state) const;
 
     // ---- State Access -------------------------------------------------
 
@@ -345,6 +348,7 @@ public:
                            SVF::Interval& interval,
                            SVF::AddressSet& addresses,
                            bool& numericalMayBeUninitialized,
+                           bool& addressMayBeUninitialized,
                            const ICFGNode* node);
     virtual void storeValue(const ValVar* pointer,
                             const SVF::Interval& interval,
@@ -438,6 +442,12 @@ protected:
     /// Virtual so full-sparse can layer per-MRSVFGNode obj pulls on top of the
     /// base ICFG-edge merge.
     virtual bool mergeStatesFromPredecessors(const ICFGNode* node);
+    virtual bool mergeWTOComponentHead(const ICFGWTOComp*,
+                                       const ICFGNode* node, bool nested = false)
+    {
+        (void)nested;
+        return mergeStatesFromPredecessors(node);
+    }
     void initializeSparseObjectRoutes();
     State sparseObjectPredecessor(const State&) const;
     void pullSparseObjectRoutes(const ICFGNode*, const State* previous);
@@ -499,8 +509,8 @@ protected:
     virtual void handleLoopOrRecursion(const ICFGCycleWTO* cycle,
                                        const CallICFGNode* caller);
 
-    /// Handle a function body via worklist-driven WTO traversal starting from
-    /// funEntry
+    /// Analyze a function in WTO order. For root invocations, report whether
+    /// the root trace or its scalar summary changed.
     bool handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller);
 
     /// A context-insensitive callee can grow when a later call site is
