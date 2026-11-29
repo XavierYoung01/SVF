@@ -498,8 +498,8 @@ protected:
     virtual void handleLoopOrRecursion(const ICFGCycleWTO* cycle,
                                        const CallICFGNode* caller);
 
-    /// Handle a function body via worklist-driven WTO traversal starting from
-    /// funEntry
+    /// Analyze a function in WTO order. For root invocations, report whether
+    /// the root trace or its scalar summary changed.
     bool handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller);
 
     /// A context-insensitive callee can grow when a later call site is

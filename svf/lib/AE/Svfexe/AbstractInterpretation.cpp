@@ -2463,25 +2463,28 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
            "Missing WTO for function");
 
     Map<const ICFGNode*, State> before;
-    for (auto nodeIterator = icfg->begin(); nodeIterator != icfg->end();
-            ++nodeIterator)
+    if (!caller)
     {
-        const ICFGNode* node = nodeIterator->second;
-        if (node->getFun() == funEntry->getFun() && hasAbsState(node))
-            before.emplace(node, state(node));
+        for (const auto& entry : *icfg)
+        {
+            const ICFGNode* node = entry.second;
+            if (node->getFun() == funEntry->getFun() && hasAbsState(node))
+                before.emplace(node, state(node));
+        }
     }
 
     const bool sparseBox = numericalDomain() == AENumericalDomain::Box &&
                            sparsity() != Dense;
     auto scalarSummary = caller ? nullptr : cloneScalarSummary();
     std::optional<State> previousEntry;
-    if (sparseBox && caller && hasAbsState(funEntry))
+    if (caller && hasAbsState(funEntry))
     {
         previousEntry = state(funEntry);
-        for (const SVFVar* formal :
-                SVFUtil::cast<FunEntryICFGNode>(funEntry)->getFormalParms())
-            materializeValue(*previousEntry,
-                             SVFUtil::cast<ValVar>(formal), funEntry);
+        if (sparseBox)
+            for (const SVFVar* formal :
+                    SVFUtil::cast<FunEntryICFGNode>(funEntry)->getFormalParms())
+                materializeValue(*previousEntry,
+                                 SVFUtil::cast<ValVar>(formal), funEntry);
     }
 
     // Push all top-level WTO components into the worklist in WTO order
@@ -2500,8 +2503,7 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
             if (mergeStatesFromPredecessors(node))
             {
                 handleICFGNode(node);
-                const auto previous = before.find(node);
-                if (node == funEntry && caller && previous != before.end() &&
+                if (node == funEntry && previousEntry &&
                         (sparsity() == Dense || packSSAEnabled() || sparseBox) &&
                         summaryIteration_ >= Options::WidenDelay())
                 {
@@ -2514,8 +2516,7 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
                         for (const SVFVar* formal : formals)
                             materializeValue(current,
                                              SVFUtil::cast<ValVar>(formal), node);
-                    State widened = previousEntry ? *previousEntry
-                                    : previous->second;
+                    State widened = *previousEntry;
                     widened.widenWith(current);
                     ensureState(node) = widened;
                     if (sparseBox)
@@ -2540,6 +2541,9 @@ bool AbstractInterpretation::handleFunction(const ICFGNode* funEntry,
                 handleLoopOrRecursion(cycle, caller);
         }
     }
+    // Only the root iteration consumes the whole-function convergence result.
+    if (caller)
+        return false;
     for (auto nodeIterator = icfg->begin(); nodeIterator != icfg->end();
             ++nodeIterator)
     {
