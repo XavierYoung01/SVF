@@ -9,6 +9,9 @@ set(ABSTRACT_DOMAIN_CORE_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/BoxDomain.h
     ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/OctagonDomain.h
     ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/PolyhedraDomain.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/RelationPacking.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/PackedRelationalDomain.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/AE/Core/PartialRelationalDomain.h
 )
 set(ABSTRACT_DOMAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/AbstractDomain.cpp
@@ -18,6 +21,9 @@ set(ABSTRACT_DOMAIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/NumericalDomain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/OctagonDomain.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/PolyhedraDomain.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/RelationPacking.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/PackedRelationalDomain.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/lib/AE/Core/PartialRelationalDomain.cpp
 )
 add_library(AbstractDomainCore)
 add_library(SVF::AbstractDomainCore ALIAS AbstractDomainCore)
