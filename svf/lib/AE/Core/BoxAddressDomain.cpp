@@ -338,6 +338,34 @@ void BoxAddressDomain::joinValueFrom(Variable target,
         std::abort();
     }
 
+    if (trackInitialization_ &&
+            numerical_->kind() == DomainKind::Box &&
+            sourceState.numerical_->kind() == DomainKind::Box &&
+            !isBottomDomain() && !sourceState.isBottomDomain())
+    {
+        const auto targetNumeric = numericalInitialization_.value(target);
+        const auto sourceNumeric = sourceState.numericalInitialization_.value(source);
+        const auto targetAddress = addressInitialization_.value(target);
+        const auto sourceAddress = sourceState.addressInitialization_.value(source);
+
+        const auto& lhs = static_cast<const BoxDomain&>(*numerical_);
+        const auto& rhs = static_cast<const BoxDomain&>(*sourceState.numerical_);
+        Interval number = mayBeInitialized(targetNumeric)
+                          ? lhs.boundAt(target) : Interval::bottom();
+        if (mayBeInitialized(sourceNumeric))
+            number.joinWith(rhs.boundAt(source));
+        AddressSet pointers = mayBeInitialized(targetAddress)
+                              ? addresses_.addressSet(target) : AddressSet::bottom();
+        if (mayBeInitialized(sourceAddress))
+            pointers.joinWith(sourceState.addresses_.addressSet(source));
+
+        writeBoxCoordinate(*numerical_, addresses_, numericalInitialization_,
+                           addressInitialization_, target, number, std::move(pointers),
+                           joinInitialization(targetNumeric, sourceNumeric),
+                           joinInitialization(targetAddress, sourceAddress));
+        return;
+    }
+
     Interval number = interval(target);
     AddressSet pointers = addressSet(target);
     InitializationState numericGuard = InitializationState::Bottom;
@@ -356,16 +384,6 @@ void BoxAddressDomain::joinValueFrom(Variable target,
     else
         number.joinWith(sourceState.interval(source));
     pointers.joinWith(sourceState.addressSet(source));
-    if (trackInitialization_ &&
-            numerical_->kind() == DomainKind::Box &&
-            sourceState.numerical_->kind() == DomainKind::Box &&
-            !isBottomDomain() && !sourceState.isBottomDomain())
-    {
-        writeBoxCoordinate(*numerical_, addresses_, numericalInitialization_,
-                           addressInitialization_,
-                           target, number, std::move(pointers), numericGuard, pointerGuard);
-        return;
-    }
     setInterval(target, number);
     setAddressSet(target, pointers);
     if (trackInitialization_)
@@ -944,6 +962,15 @@ InitializationState InitializationDomain::defaultState() const
     return default_;
 }
 
+static InitializationState readInitializationBits(
+    std::uint64_t uninitialized, std::uint64_t initialized,
+    std::uint64_t bit, InitializationState defaultState)
+{
+    const unsigned state = ((uninitialized & bit) ? 1U : 0U) |
+                           ((initialized & bit) ? 2U : 0U);
+    return state ? static_cast<InitializationState>(state) : defaultState;
+}
+
 InitializationState InitializationDomain::value(Variable variable) const
 {
     const Variable key(variable.id() / ValuesPerPage, variable.type(), variable.role());
@@ -955,9 +982,8 @@ InitializationState InitializationDomain::value(Variable variable) const
     if (it == pages_->end() || it->key != key)
         return default_;
     const auto bit = std::uint64_t{1} << (variable.id() % ValuesPerPage);
-    const unsigned state = ((it->page->uninitialized & bit) ? 1U : 0U) |
-                           ((it->page->initialized & bit) ? 2U : 0U);
-    return state ? static_cast<InitializationState>(state) : default_;
+    return readInitializationBits(it->page->uninitialized, it->page->initialized,
+                                  bit, default_);
 }
 
 void InitializationDomain::assign(Variable variable, InitializationState state)
@@ -967,26 +993,36 @@ void InitializationDomain::assign(Variable variable, InitializationState state)
         assert(false && "invalid initialization state");
         std::abort();
     }
-    if (isBottomDomain() || value(variable) == state)
+    if (isBottomDomain())
+        return;
+    const Variable key(variable.id() / ValuesPerPage, variable.type(), variable.role());
+    const auto found = std::lower_bound(pages_->begin(), pages_->end(), key,
+                                         [](const PageEntry& entry, Variable target)
+    {
+        return entry.key < target;
+    });
+    const bool present = found != pages_->end() && found->key == key;
+    const auto bit = std::uint64_t{1} << (variable.id() % ValuesPerPage);
+    const InitializationState current = present
+        ? readInitializationBits(found->page->uninitialized, found->page->initialized, bit, default_)
+        : default_;
+    if (current == state)
         return;
     if (state == InitializationState::Bottom)
     {
         *this = bottom();
         return;
     }
+
+    // A directory copy preserves the index located by the read above.
+    const auto index = found - pages_->begin();
     if (pages_.use_count() != 1)
         pages_ = std::make_shared<Directory>(*pages_);
-    const Variable key(variable.id() / ValuesPerPage, variable.type(), variable.role());
-    auto it = std::lower_bound(pages_->begin(), pages_->end(), key,
-                               [](const PageEntry& entry, Variable target)
-    {
-        return entry.key < target;
-    });
-    if (it == pages_->end() || it->key != key)
+    auto it = pages_->begin() + index;
+    if (!present)
         it = pages_->insert(it, {key, std::make_shared<Page>()});
     else if (it->page.use_count() != 1)
         it->page = std::make_shared<Page>(*it->page);
-    const auto bit = std::uint64_t{1} << (variable.id() % ValuesPerPage);
     const unsigned stored = state == default_ ? 0 : static_cast<unsigned>(state);
     auto& page = *it->page;
     page.uninitialized = (page.uninitialized & ~bit) | ((stored & 1U) ? bit : 0);
