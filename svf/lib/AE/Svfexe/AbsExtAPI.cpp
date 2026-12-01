@@ -34,6 +34,9 @@
 #include "Util/Options.h"
 
 #include <algorithm>
+#include <optional>
+#include <unordered_map>
+#include <vector>
 
 using namespace SVF;
 
@@ -683,11 +686,127 @@ void AbsExtAPI::handleMemcpy(const ValVar* dst, const ValVar* src,
     const u32_t size = len.isBottom() || !len.lower().isFinite() ? 0 :
                        static_cast<u32_t>(std::clamp<s64_t>(lowerInteger(len), 0, Options::MaxFieldLimit()));
     const u32_t range = size / elemSize;
+
+    const auto foldOrderedCopy = [&](const AddressSet& sources, const AddressSet& destinations)
+    {
+        if (sources.size() < 2 || destinations.empty())
+            return false;
+        auto& state = ae->ensureState(node);
+        if (state.isBottom() || state.numerical().kind() != DomainKind::Box ||
+                static_cast<const BoxDomain&>(state.numerical()).config().diagnostics)
+            return false;
+
+        struct SourceCell
+        {
+            Variable key;
+            std::size_t order;
+            Interval number = Interval::bottom();
+            AddressSet addresses = AddressSet::bottom();
+            bool present = false;
+        };
+        struct DestinationCell
+        {
+            Location location;
+            std::optional<std::size_t> source;
+        };
+        std::vector<SourceCell> cells;
+        std::unordered_map<NodeID, std::size_t> byID;
+        cells.reserve(sources.size());
+        byID.reserve(sources.size());
+        std::size_t order = 0;
+        // Use the last position of each effective cell in the original source order.
+        for (Location source : sources)
+        {
+            const ObjVar* object = ae->objectAt(source);
+            if (!object)
+                continue;
+            const Variable key = ae->memoryVariable(*object, state);
+            const auto [position, inserted] = byID.emplace(key.id(), cells.size());
+            if (inserted)
+                cells.push_back({key, order++});
+            else
+                cells[position->second].order = order++;
+        }
+
+        std::vector<DestinationCell> targets;
+        targets.reserve(destinations.size());
+        std::optional<NumericType> destinationType;
+        for (Location destination : destinations)
+        {
+            const ObjVar* object = ae->objectAt(destination);
+            if (!object)
+                continue;
+            const Variable key = ae->memoryVariable(*object, state);
+            if (destinationType && *destinationType != key.type())
+                return false;
+            destinationType = key.type();
+            auto found = byID.find(key.id());
+            if (found == byID.end())
+                targets.push_back({destination, std::nullopt});
+            else
+                targets.push_back({destination, found->second});
+        }
+        if (targets.empty())
+            return true;
+
+        std::optional<std::size_t> last, previous;
+        const auto registerPresent = [&](std::size_t index)
+        {
+            if (!last || cells[index].order > cells[*last].order)
+            {
+                previous = last;
+                last = index;
+            }
+            else if (!previous || cells[index].order > cells[*previous].order)
+                previous = index;
+        };
+        for (std::size_t index = 0; index < cells.size(); ++index)
+        {
+            auto& cell = cells[index];
+            cell.number = state.interval(cell.key);
+            // Avoid a typed assignment that can narrow the payload or make
+            // the numeric state bottom before later sources are read.
+            if (!cell.number.isBottom() && cell.key.type() != *destinationType)
+                return false;
+            cell.addresses = state.addressSet(cell.key);
+            cell.present = !cell.number.isBottom() || !cell.addresses.isBottom();
+            if (cell.present)
+                registerPresent(index);
+        }
+
+        if (!last)
+            return true;
+
+        for (const auto& target : targets)
+        {
+            // A self-copy after a non-self write reads the value just written.
+            // Otherwise the last present source provides the final value.
+            const auto selected = target.source == last && previous ? *previous : *last;
+            const auto& value = cells[selected];
+            ae->updateMemoryValue(target.location, value.number, value.addresses, node);
+            if (target.source && *target.source != selected)
+            {
+                // Later destinations can read this write through the alias.
+                auto& alias = cells[*target.source];
+                alias.number = value.number;
+                alias.addresses = value.addresses;
+                if (!alias.present)
+                {
+                    alias.present = true;
+                    registerPresent(*target.source);
+                }
+            }
+        }
+        return true;
+    };
+
     for (u32_t index = 0; index < range; ++index)
     {
         const SVF::AddressSet sources = ae->getGepObjAddrs(src, integerInterval(index), node);
         const SVF::AddressSet destinations = ae->getGepObjAddrs(dst, integerInterval(index + start_idx), node);
         if (!sources.isFinite() || !destinations.isFinite()) continue;
+        if (foldOrderedCopy(sources, destinations))
+            continue;
         for (SVF::Location destination : destinations)
             for (SVF::Location source : sources)
             {
