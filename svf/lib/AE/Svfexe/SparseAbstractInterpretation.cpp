@@ -349,8 +349,15 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 const Variable content = adapter_.contentVariable(*object);
                 if (!input->hasValue(content) && !support.count(content))
                     continue;
-                const Variable from = memoryVariable(*object, *values);
-                const Variable to = memoryVariable(*object, merged);
+                // Live objects use the same typed coordinate as the presence test.
+                const auto location = adapter_.location(*object);
+                const auto routedContent = [&](const State& state)
+                {
+                    return state.lifetimes().mayBeFreed(location)
+                           ? memoryVariable(*object, state) : content;
+                };
+                const Variable from = routedContent(*values);
+                const Variable to = routedContent(merged);
                 if (pulled.test(id))
                     merged.joinValueFrom(to, *values, from);
                 else
