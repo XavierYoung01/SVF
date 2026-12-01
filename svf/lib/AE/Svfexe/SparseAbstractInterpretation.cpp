@@ -147,13 +147,15 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
         if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
         if (SVFUtil::isa<RetCFGEdge>(edge) && Options::HandleRecur() != TOP &&
                 !hasAbsState(SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode())) continue;
-        State incoming = state(predecessor);
         if (branch && branch->getCondition())
         {
             if (!isBranchEdgeFeasibleAt(branch, predecessor)) continue;
+            State incoming = state(predecessor);
             collectBranchRefinement(branch, incoming);
+            merged.joinWith(propagatedState(incoming));
         }
-        merged.joinWith(propagatedState(incoming));
+        else
+            merged.joinWith(propagatedState(state(predecessor)));
         hasFeasiblePredecessor = true;
     }
     if (hasFeasiblePredecessor)
@@ -380,7 +382,8 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                         continue;
                     if (pulled.test_and_set(id))
                         importFresh(content, guards, batch);
-                    else if (!pendingBounds.test(id))
+                    else if (!pendingBounds.test(id) &&
+                             !merged.retainsCanonicalBoxCoordinate(content, *input, guards))
                         merged.joinBoxCoordinateFrom(content, *input, content, guards);
                     continue;
                 }
@@ -407,7 +410,13 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                         merged.assignValueFrom(to, *values, from);
                 }
                 else if (!pendingBounds.test(id))
-                    merged.joinValueFrom(to, *values, from);
+                {
+                    const bool retained = canImportFresh && id != blackHole &&
+                        from == content && to == content && merged.retainsCanonicalBoxCoordinate(
+                            content, *values, values->coordinateInitialization(content));
+                    if (!retained)
+                        merged.joinValueFrom(to, *values, from);
+                }
 
                 // A redirected interval can become empty on assignment to
                 // a different type. Later transfers must observe Bottom.

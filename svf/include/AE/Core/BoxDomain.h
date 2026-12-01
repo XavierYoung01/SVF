@@ -237,6 +237,7 @@ private:
 
     const BoxDomain& requireBox(const AbstractDomain& other) const;
     const Interval& boundAt(Variable variable) const;
+    const Interval* storedBound(Variable variable) const;
     void storeBound(Variable variable, Interval interval);
     void eraseBound(Variable variable);
     BoundStore& storeFor(Variable variable);

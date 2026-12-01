@@ -1233,15 +1233,21 @@ void BoxDomain::storeBound(Variable variable, Interval interval)
 const Interval& BoxDomain::boundAt(Variable variable) const
 {
     static const Interval top = Interval::top();
+    const auto* bound = storedBound(variable);
+    return bound ? *bound : top;
+}
+
+const Interval* BoxDomain::storedBound(Variable variable) const
+{
     const auto* slot = storeFor(variable).find(variable.id());
     if (!slot)
-        return top;
+        return nullptr;
     if (slot->variable != variable)
     {
         assert(false && "Variable ID was reused with a different numeric type");
         std::abort();
     }
-    return slot->interval;
+    return &slot->interval;
 }
 
 void BoxDomain::eraseBound(Variable variable)

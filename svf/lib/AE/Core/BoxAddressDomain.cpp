@@ -357,6 +357,30 @@ void BoxAddressDomain::importFreshObjectBounds(const BoxAddressDomain& source,
     box.objectContents_.importFresh(incoming.objectContents_, ids);
 }
 
+bool BoxAddressDomain::retainsCanonicalBoxCoordinate(Variable coordinate,
+        const BoxAddressDomain& incoming, CoordinateInitialization source) const
+{
+    const auto current = coordinateInitialization(coordinate);
+    if (joinInitialization(current.numeric, source.numeric) != current.numeric ||
+            joinInitialization(current.address, source.address) != current.address)
+        return false;
+
+    if (mayBeInitialized(source.numeric))
+    {
+        const auto* lhs = static_cast<const BoxDomain&>(*numerical_).storedBound(coordinate);
+        // An absent destination bound denotes Top and already contains the source.
+        if (lhs)
+        {
+            const auto* rhs = static_cast<const BoxDomain&>(*incoming.numerical_).storedBound(coordinate);
+            if (!rhs || (lhs != rhs && (Bound::compareLower(rhs->lower(), lhs->lower()) < 0 ||
+                                         lhs->upper() < rhs->upper())))
+                return false;
+        }
+    }
+    return !mayBeInitialized(source.address) ||
+           incoming.addresses_.addressSet(coordinate).isSubsetOf(addresses_.addressSet(coordinate));
+}
+
 void BoxAddressDomain::joinBoxCoordinateFrom(Variable target,
         const BoxAddressDomain& sourceState, Variable source,
         CoordinateInitialization guards)
