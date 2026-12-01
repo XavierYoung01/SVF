@@ -255,6 +255,29 @@ void BoxAddressDomain::setAddressSet(Variable variable, const AddressSet& value)
                                       : InitializationState::Initialized);
 }
 
+static void writeBoxCoordinate(
+    NumericalDomain& numerical, AddressDomain& addresses,
+    InitializationDomain& numericInitialization,
+    InitializationDomain& addressInitialization, Variable target,
+    const Interval& number, AddressSet pointers,
+    InitializationState numericGuard, InitializationState pointerGuard)
+{
+    if (number.isBottom())
+        numerical.forget(target);
+    else
+        numerical.assignBound(target, number);
+    // A real interval can become empty when assigned to an integer coordinate.
+    if (!numerical.isBottom())
+    {
+        if (pointers.isBottom())
+            addresses.forget(target);
+        else
+            addresses.assign(target, std::move(pointers));
+    }
+    numericInitialization.assign(target, numericGuard);
+    addressInitialization.assign(target, pointerGuard);
+}
+
 void BoxAddressDomain::assignValueFrom(Variable target,
                                        const BoxAddressDomain& sourceState,
                                        Variable source)
@@ -263,6 +286,26 @@ void BoxAddressDomain::assignValueFrom(Variable target,
     {
         assert(false && "incompatible initialization tracking");
         std::abort();
+    }
+
+    if (trackInitialization_ &&
+            numerical_->kind() == DomainKind::Box &&
+            sourceState.numerical_->kind() == DomainKind::Box &&
+            !isBottomDomain() && !sourceState.isBottomDomain())
+    {
+        const auto numericGuard = sourceState.numericalInitialization_.value(source);
+        const auto pointerGuard = sourceState.addressInitialization_.value(source);
+        // Snapshot the address payload before a same-state assignment mutates it.
+        auto pointers = mayBeInitialized(pointerGuard)
+                        ? sourceState.addresses_.addressSet(source) : AddressSet::bottom();
+        static const Interval bottom = Interval::bottom();
+        const Interval& number = mayBeInitialized(numericGuard)
+                                 ? static_cast<const BoxDomain&>(*sourceState.numerical_).boundAt(source)
+                                 : bottom;
+        writeBoxCoordinate(*numerical_, addresses_, numericalInitialization_,
+                           addressInitialization_,
+                           target, number, std::move(pointers), numericGuard, pointerGuard);
+        return;
     }
 
     const AddressSet pointers = sourceState.addressSet(source);
@@ -313,6 +356,16 @@ void BoxAddressDomain::joinValueFrom(Variable target,
     else
         number.joinWith(sourceState.interval(source));
     pointers.joinWith(sourceState.addressSet(source));
+    if (trackInitialization_ &&
+            numerical_->kind() == DomainKind::Box &&
+            sourceState.numerical_->kind() == DomainKind::Box &&
+            !isBottomDomain() && !sourceState.isBottomDomain())
+    {
+        writeBoxCoordinate(*numerical_, addresses_, numericalInitialization_,
+                           addressInitialization_,
+                           target, number, std::move(pointers), numericGuard, pointerGuard);
+        return;
+    }
     setInterval(target, number);
     setAddressSet(target, pointers);
     if (trackInitialization_)
