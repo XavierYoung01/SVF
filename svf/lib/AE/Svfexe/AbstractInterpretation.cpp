@@ -766,8 +766,9 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     {
         const ICFGWTOComp* comp = worklist.pop();
 
-        if (!isInputCoveredByPreIteration(comp))
-            handleWTOComponent(comp, caller);
+        bool inputInstalled = false;
+        if (!isInputCoveredByPreIteration(comp, inputInstalled))
+            handleWTOComponent(comp, caller, inputInstalled);
     }
 }
 
@@ -790,7 +791,7 @@ AbstractInterpretation::probeComponentInput(const ICFGNode* node)
         const auto current = definedValues_.find(node);
         input = ComponentInput{state(node),
                                current == definedValues_.end() ? NodeBS{} :
-                               current->second, {}};
+                               current->second, {}, current != definedValues_.end()};
     }
 
     if (previousDefinitions)
@@ -805,7 +806,17 @@ AbstractInterpretation::probeComponentInput(const ICFGNode* node)
     return input;
 }
 
-bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* comp)
+void AbstractInterpretation::installComponentInput(const ICFGNode* node, ComponentInput input)
+{
+    abstractTrace_.insert_or_assign(node, std::move(input.state));
+    if (input.hasDefinedValues)
+        definedValues_.insert_or_assign(node, std::move(input.definedValues));
+    else
+        definedValues_.erase(node);
+}
+
+bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* comp,
+                                                         bool& inputInstalled)
 {
     const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
     const ICFGNode* head = singleton ? singleton->getICFGNode()
@@ -814,6 +825,10 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     if (!input)
         return false;
 
+    // Keep the merged flow state separate from the enriched memoization key.
+    std::optional<State> mergedState;
+    if (Options::AESparsity() == AESparsity::Sparse)
+        mergedState = input->state;
     collectComponentScalarInputs(head, input->state);
     if (!singleton)
     {
@@ -844,22 +859,28 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             input->memorySupport == previous->second.memorySupport &&
             input->state.isSubsetOf(previous->second.state) == CheckResult::True)
         return true;
+    if (mergedState)
+    {
+        installComponentInput(head, ComponentInput{std::move(*mergedState), input->definedValues,
+                                                  input->memorySupport, input->hasDefinedValues});
+        inputInstalled = true;
+    }
     preIterationInputs_.insert_or_assign(head, std::move(*input));
     return false;
 }
 
 void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
-        const CallICFGNode* caller)
+        const CallICFGNode* caller, bool inputInstalled)
 {
     if (const ICFGSingletonWTO* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
     {
         const ICFGNode* node = singleton->getICFGNode();
-        if (mergeStatesFromPredecessors(node))
+        if (inputInstalled || mergeStatesFromPredecessors(node))
             handleICFGNode(node);
     }
     else if (const ICFGCycleWTO* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
     {
-        if (mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
+        if (inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
             handleLoopOrRecursion(cycle, caller);
     }
 }

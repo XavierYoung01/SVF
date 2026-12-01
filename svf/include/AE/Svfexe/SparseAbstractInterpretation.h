@@ -82,6 +82,7 @@ public:
 protected:
     bool mergeStatesFromPredecessors(const ICFGNode* node) override;
     std::optional<ComponentInput> probeComponentInput(const ICFGNode*) override;
+    void installComponentInput(const ICFGNode*, ComponentInput) override;
     State propagatedState(const State& source) const override;
     void storeValue(const ValVar* pointer, const Interval& interval,
                     const AddressSet& addresses, const ICFGNode* node) override;

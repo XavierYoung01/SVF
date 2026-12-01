@@ -298,6 +298,16 @@ FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node)
     return input;
 }
 
+void FullSparseAbstractInterpretation::installComponentInput(const ICFGNode* node,
+                                                            ComponentInput input)
+{
+    if (input.memorySupport.empty())
+        memoryDefinitionSupport_.erase(node);
+    else
+        memoryDefinitionSupport_.insert_or_assign(node, std::move(input.memorySupport));
+    Base::installComponentInput(node, std::move(input));
+}
+
 bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {

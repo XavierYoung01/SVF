@@ -358,15 +358,18 @@ protected:
     virtual void handleLoopOrRecursion(const ICFGCycleWTO* cycle,
                                        const CallICFGNode* caller);
 
-    void handleWTOComponent(const ICFGWTOComp* comp, const CallICFGNode* caller);
-    bool isInputCoveredByPreIteration(const ICFGWTOComp* comp);
+    void handleWTOComponent(const ICFGWTOComp* comp, const CallICFGNode* caller,
+                            bool inputInstalled = false);
+    bool isInputCoveredByPreIteration(const ICFGWTOComp* comp, bool& inputInstalled);
     struct ComponentInput
     {
         State state;
         NodeBS definedValues;
         NodeBS memorySupport;
+        bool hasDefinedValues;
     };
     virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node);
+    virtual void installComponentInput(const ICFGNode* node, ComponentInput input);
     virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}
 
     /// Handle a function body via worklist-driven WTO traversal starting from
