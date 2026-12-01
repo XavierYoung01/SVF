@@ -46,6 +46,17 @@ bool upperAtLeast(const Interval& interval, u32_t size)
     return interval.upper().isPlusInfinity() ||
            (interval.upper().isFinite() && interval.upper().value() >= Rational(size));
 }
+
+Interval accessOffsetForObject(const BufOverflowDetector& detector, const SVFVar* object,
+                               const Interval& offset)
+{
+    if (SVFUtil::isa<BaseObjVar>(object))
+        return offset;
+    if (const auto* field = SVFUtil::dyn_cast<GepObjVar>(object))
+        return add(detector.getGepObjOffsetFromBase(field), offset);
+    assert(SVFUtil::isa<DummyObjVar>(object) && "Unknown object type");
+    return Interval::top();
+}
 }
 
 /**
@@ -73,7 +84,8 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                 // Update the GEP object offset from its base
                 const AddressSet lhsVal = ae.getAddressSet(gep->getLHSVar(), node);
                 const AddressSet objAddrs = ae.getAddressSet(gep->getRHSVar(), node);
-                updateGepObjOffsetFromBase(node, lhsVal, objAddrs, ae.getGepByteOffset(gep));
+                const Interval gepOffset = ae.getGepByteOffset(gep);
+                updateGepObjOffsetFromBase(node, lhsVal, objAddrs, gepOffset);
                 bool hasUnknownSizeTarget = objAddrs.hasUnknownObject();
                 for (const auto& addr : objAddrs)
                 {
@@ -122,7 +134,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         continue;
                     }
                     // Calculate access offset and check for potential overflow
-                    Interval accessOffset = getAccessOffset(objId, gep);
+                    Interval accessOffset = accessOffsetForObject(*this, object, gepOffset);
                     if (upperAtLeast(accessOffset, size))
                     {
                         addBugToReporter(stmt->getICFGNode(),
@@ -133,7 +145,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     addBugToReporter(node,
                 {
                     Interval(Bound::finite(Rational(0)), Bound::plusInfinity()),
-                    ae.getGepByteOffset(gep)
+                    gepOffset
                 }, stmt);
             }
         }
@@ -344,23 +356,12 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
  */
 Interval BufOverflowDetector::getAccessOffset(SVF::NodeID objId, const SVF::GepStmt* gep)
 {
-    PAG* svfir = PAG::getPAG();
-    auto& ae = AbstractInterpretation::getAEInstance();
-    auto obj = svfir->getSVFVar(objId);
-
-    if (SVFUtil::isa<BaseObjVar>(obj))
-    {
-        return ae.getGepByteOffset(gep);
-    }
-    else if (SVFUtil::isa<GepObjVar>(obj))
-    {
-        return add(getGepObjOffsetFromBase(SVFUtil::cast<GepObjVar>(obj)), ae.getGepByteOffset(gep));
-    }
-    else
-    {
-        assert(SVFUtil::isa<DummyObjVar>(obj) && "Unknown object type");
-        return Interval::top();
-    }
+    const auto* object = PAG::getPAG()->getSVFVar(objId);
+    if (SVFUtil::isa<BaseObjVar>(object) || SVFUtil::isa<GepObjVar>(object))
+        return accessOffsetForObject(*this, object,
+                                     AbstractInterpretation::getAEInstance().getGepByteOffset(gep));
+    assert(SVFUtil::isa<DummyObjVar>(object) && "Unknown object type");
+    return Interval::top();
 }
 
 /**
@@ -378,7 +379,6 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         SVF::AddressSet objAddrs,
         SVF::Interval offset)
 {
-    PAG* svfir = PAG::getPAG();
     auto& ae = AbstractInterpretation::getAEInstance();
     (void)node;
 
@@ -390,8 +390,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         const ObjVar* mappedObject = ae.objectAt(objLocation);
         if (!mappedObject)
             continue;
-        NodeID objId = mappedObject->getId();
-        auto obj = svfir->getSVFVar(objId);
+        const auto* obj = mappedObject;
 
         if (SVFUtil::isa<BaseObjVar>(obj))
         {
@@ -403,9 +402,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
                 const ObjVar* mappedGep = ae.objectAt(gepLocation);
                 if (!mappedGep)
                     continue;
-                NodeID gepObj = mappedGep->getId();
-                if (const GepObjVar* gepObjVar =
-                            SVFUtil::dyn_cast<GepObjVar>(svfir->getSVFVar(gepObj)))
+                if (const auto* gepObjVar = SVFUtil::dyn_cast<GepObjVar>(mappedGep))
                 {
                     addToGepObjOffsetFromBase(gepObjVar, offset);
                 }
@@ -422,9 +419,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
                 const ObjVar* mappedGep = ae.objectAt(gepLocation);
                 if (!mappedGep)
                     continue;
-                NodeID gepObj = mappedGep->getId();
-                if (const GepObjVar* gepObjVar =
-                            SVFUtil::dyn_cast<GepObjVar>(svfir->getSVFVar(gepObj)))
+                if (const auto* gepObjVar = SVFUtil::dyn_cast<GepObjVar>(mappedGep))
                 {
                     if (hasGepObjOffsetFromBase(objVar))
                     {

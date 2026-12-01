@@ -546,27 +546,33 @@ Interval AbsExtAPI::getStrlen(const ValVar* var, const ICFGNode* node)
         }
         u32_t lower = 0;
         bool nonzeroPrefix = true;
-        Interval length = unknown;
+        std::optional<u32_t> terminator;
         for (u32_t index = 0; index < Options::MaxFieldLimit(); ++index)
         {
             const Location field = getStringField(*object, index);
             if (field.isNull())
                 break;
             const Interval value = ae->getMemoryInterval(field, node);
-            const AddressSet addresses = ae->getMemoryAddressSet(field, node);
-            const bool numeric = addresses.isBottom() || addresses.empty();
-            if (numeric && value.isZero())
+            const bool zero = value.isZero();
+            const bool excludesZero = nonzeroPrefix && !value.isBottom() &&
+                                      !value.contains(Rational(0));
+            nonzeroPrefix = false;
+            if (zero || excludesZero)
             {
-                length = Interval::closed(Rational(lower), Rational(index));
-                break;
+                const AddressSet addresses = ae->getMemoryAddressSet(field, node);
+                const bool numeric = addresses.isBottom() || addresses.empty();
+                if (numeric && zero)
+                {
+                    terminator = index;
+                    break;
+                }
+                nonzeroPrefix = numeric && excludesZero;
+                if (nonzeroPrefix)
+                    ++lower;
             }
-            if (!numeric || value.isBottom() || value.contains(Rational(0)))
-                nonzeroPrefix = false;
-            if (nonzeroPrefix)
-                ++lower;
-            length = Interval(Bound::finite(Rational(lower)), Bound::plusInfinity());
         }
-        result.joinWith(length);
+        result.joinWith(terminator ? Interval::closed(Rational(lower), Rational(*terminator))
+                                  : Interval(Bound::finite(Rational(lower)), Bound::plusInfinity()));
     }
     return result;
 }
@@ -607,6 +613,14 @@ void AbsExtAPI::handleStringCopy(const CallICFGNode* call,
     const auto fieldLimit = static_cast<s64_t>(Options::MaxFieldLimit());
     const bool weak = !targets.isFinite() || targets.size() != 1;
     const auto minimumStart = lowerInteger(start);
+    std::vector<const ObjVar*> liveTargets;
+    for (Location target : targets)
+    {
+        const ObjVar* object = ae->objectAt(target);
+        if (object && !svfir->isNullOrBlkObj(object->getId()) &&
+                !ae->isFreedMemory(target, call))
+            liveTargets.push_back(object);
+    }
     for (u32_t index = 0; index < fieldLimit; ++index)
     {
         Interval value = Interval::top();
@@ -638,12 +652,8 @@ void AbsExtAPI::handleStringCopy(const CallICFGNode* call,
         else if (index < minimumStart)
             continue;
 
-        for (Location target : targets)
+        for (const ObjVar* object : liveTargets)
         {
-            const ObjVar* object = ae->objectAt(target);
-            if (!object || svfir->isNullOrBlkObj(object->getId()) ||
-                    ae->isFreedMemory(target, call))
-                continue;
             const Location field = getStringField(*object, destination);
             if (field.isNull())
                 continue;
@@ -680,10 +690,12 @@ void AbsExtAPI::handleMemcpy(const ValVar* dst, const ValVar* src,
         if (!sources.isFinite() || !destinations.isFinite()) continue;
         for (SVF::Location destination : destinations)
             for (SVF::Location source : sources)
-                if (!ae->getMemoryInterval(source, node).isBottom() ||
-                        !ae->getMemoryAddressSet(source, node).isBottom())
-                    ae->updateMemoryValue(destination, ae->getMemoryInterval(source, node),
-                                          ae->getMemoryAddressSet(source, node), node);
+            {
+                const auto number = ae->getMemoryInterval(source, node);
+                const auto addresses = ae->getMemoryAddressSet(source, node);
+                if (!number.isBottom() || !addresses.isBottom())
+                    ae->updateMemoryValue(destination, number, addresses, node);
+            }
     }
 }
 
