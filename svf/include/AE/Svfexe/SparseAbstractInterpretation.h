@@ -88,7 +88,7 @@ protected:
 
 private:
     std::unique_ptr<SparseObjGraph> objRoutes_;
-    Map<const ICFGNode*, std::set<Variable>> memoryDefinitionSupport_;
+    Map<const ICFGNode*, NodeBS> memoryDefinitionSupport_;
 };
 
 } // namespace SVF

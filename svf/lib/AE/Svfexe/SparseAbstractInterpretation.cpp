@@ -267,8 +267,7 @@ void FullSparseAbstractInterpretation::storeValue(const ValVar* pointer,
         const ObjVar* object = objectAt(location);
         if (object && memoryVariable(*object, state(node)) ==
                 adapter_.contentVariable(*object))
-            memoryDefinitionSupport_[node].insert(
-                adapter_.contentVariable(*object));
+            memoryDefinitionSupport_[node].set(object->getId());
     };
     if (targets.hasUnknownObject())
         for (const auto& [location, variable] : adapter_.memoryLayout().cells())
@@ -285,7 +284,7 @@ std::optional<FullSparseAbstractInterpretation::ComponentInput>
 FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node)
 {
     const auto oldSupport = memoryDefinitionSupport_.find(node);
-    std::optional<std::set<Variable>> support;
+    std::optional<NodeBS> support;
     if (oldSupport != memoryDefinitionSupport_.end())
         support = oldSupport->second;
     auto input = Base::probeComponentInput(node);
@@ -303,7 +302,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
     std::optional<State> previous;
-    std::set<Variable> previousSupport;
+    NodeBS previousSupport;
     const auto& edges = objRoutes_->getInputs(node);
     for (const auto* edge : edges)
         if (edge->getSrcNode()->getICFGNode() == node && hasAbsState(node))
@@ -347,7 +346,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 if (!object)
                     continue;
                 const Variable content = adapter_.contentVariable(*object);
-                if (!input->hasValue(content) && !support.count(content))
+                if (!input->hasValue(content) && !support.test(id))
                     continue;
                 // Live objects use the same typed coordinate as the presence test.
                 const auto location = adapter_.location(*object);
@@ -358,14 +357,14 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 };
                 const Variable from = routedContent(*values);
                 const Variable to = routedContent(merged);
-                if (pulled.test(id))
-                    merged.joinValueFrom(to, *values, from);
-                else
+                if (pulled.test_and_set(id))
                     merged.assignValueFrom(to, *values, from);
-                pulled.set(id);
-                memoryDefinitionSupport_[node].insert(content);
+                else
+                    merged.joinValueFrom(to, *values, from);
             }
     }
+    if (!pulled.empty())
+        memoryDefinitionSupport_.insert_or_assign(node, std::move(pulled));
     return true;
 }
 

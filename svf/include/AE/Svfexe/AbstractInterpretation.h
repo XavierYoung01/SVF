@@ -364,7 +364,7 @@ protected:
     {
         State state;
         NodeBS definedValues;
-        std::set<Variable> memorySupport;
+        NodeBS memorySupport;
     };
     virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node);
     virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}
