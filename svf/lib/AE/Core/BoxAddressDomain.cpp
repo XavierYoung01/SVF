@@ -323,12 +323,13 @@ void BoxAddressDomain::assignBoxCoordinateFrom(Variable target,
                        target, number, std::move(pointers), guards.numeric, guards.address);
 }
 
-void BoxAddressDomain::importFreshBoxCoordinate(Variable coordinate,
-        const BoxAddressDomain& source, CoordinateInitialization guards)
+bool BoxAddressDomain::importFreshBoxCoordinate(Variable coordinate,
+        const BoxAddressDomain& source, CoordinateInitialization guards, bool deferBound)
 {
     // The destination has the defaults from the empty flow state. Source and
     // destination share the coordinate type and integer tightening policy.
-    if (mayBeInitialized(guards.numeric))
+    const bool numeric = mayBeInitialized(guards.numeric);
+    if (numeric && !deferBound)
     {
         const auto& sourceBox = static_cast<const BoxDomain&>(*source.numerical_);
         const auto& number = sourceBox.boundAt(coordinate);
@@ -345,6 +346,15 @@ void BoxAddressDomain::importFreshBoxCoordinate(Variable coordinate,
         numericalInitialization_.assign(coordinate, guards.numeric);
     if (guards.address != addressInitialization_.defaultState())
         addressInitialization_.assign(coordinate, guards.address);
+    return numeric;
+}
+
+void BoxAddressDomain::importFreshObjectBounds(const BoxAddressDomain& source,
+        const std::vector<std::uint32_t>& ids)
+{
+    auto& box = static_cast<BoxDomain&>(*numerical_);
+    const auto& incoming = static_cast<const BoxDomain&>(*source.numerical_);
+    box.objectContents_.importFresh(incoming.objectContents_, ids);
 }
 
 void BoxAddressDomain::joinBoxCoordinateFrom(Variable target,

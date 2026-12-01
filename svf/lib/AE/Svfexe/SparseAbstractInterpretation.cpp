@@ -326,6 +326,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         return false;
     State& merged = ensureState(node);
     NodeBS pulled;
+    std::vector<std::uint32_t> boundIds;
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
     for (const auto* edge : edges)
@@ -354,8 +355,18 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         bool canImportFresh = merged.canImportFreshBoxFrom(*values);
         const bool reuseGuards = canImportFresh && values == input &&
                                  sourceAllLive && targetAllLive;
+        NodeBS pendingBounds;
+        const auto importFresh = [&](Variable content,
+                                     State::CoordinateInitialization guards, bool batch)
+        {
+            if (merged.importFreshBoxCoordinate(content, *values, guards, batch) && batch)
+                pendingBounds.set(content.id());
+        };
         for (NodeID base : edge->getBases())
-            for (NodeID id : svfir->getAllFieldsObjVars(svfir->getBaseObject(base)))
+        {
+            const auto& fields = svfir->getAllFieldsObjVars(svfir->getBaseObject(base));
+            const bool batch = canImportFresh && fields.count() >= 16;
+            for (NodeID id : fields)
             {
                 const auto* object =
                     SVFUtil::dyn_cast<ObjVar>(svfir->getSVFVar(id));
@@ -368,8 +379,8 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     if (!guards.hasInitializedFacet() && !support.test(id))
                         continue;
                     if (pulled.test_and_set(id))
-                        merged.importFreshBoxCoordinate(content, *input, guards);
-                    else
+                        importFresh(content, guards, batch);
+                    else if (!pendingBounds.test(id))
                         merged.joinBoxCoordinateFrom(content, *input, content, guards);
                     continue;
                 }
@@ -391,12 +402,11 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     // first write to a canonical object still has default facets.
                     // Released objects may share BlackHole even across routes.
                     if (canImportFresh && id != blackHole && from == content && to == content)
-                        merged.importFreshBoxCoordinate(content, *values,
-                                                       values->coordinateInitialization(content));
+                        importFresh(content, values->coordinateInitialization(content), batch);
                     else
                         merged.assignValueFrom(to, *values, from);
                 }
-                else
+                else if (!pendingBounds.test(id))
                     merged.joinValueFrom(to, *values, from);
 
                 // A redirected interval can become empty on assignment to
@@ -404,6 +414,17 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 if (canImportFresh && from.type() != to.type() && merged.isBottom())
                     canImportFresh = false;
             }
+        }
+        // A repeated ID on this edge joins the same object value with itself.
+        // Materialize first-copy bounds before moving to the next source edge.
+        if (!pendingBounds.empty() && !merged.isBottom())
+        {
+            boundIds.clear();
+            boundIds.reserve(pendingBounds.count());
+            for (NodeID id : pendingBounds)
+                boundIds.push_back(id);
+            merged.importFreshObjectBounds(*values, boundIds);
+        }
     }
     if (!pulled.empty())
         memoryDefinitionSupport_.insert_or_assign(node, std::move(pulled));

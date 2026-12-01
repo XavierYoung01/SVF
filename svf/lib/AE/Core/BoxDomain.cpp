@@ -963,6 +963,70 @@ void BoxDomain::BoundStore::assign(BoundSlot slot)
     page->page.get()[id % width_] = std::move(slot);
 }
 
+void BoxDomain::BoundStore::importFresh(
+    const BoundStore& source, const std::vector<std::uint32_t>& ids)
+{
+    if (!width_ || width_ != source.width_)
+    {
+        for (const auto id : ids)
+            if (const auto* slot = source.find(id))
+                assign(*slot);
+        return;
+    }
+
+    auto& destination = std::get<Directory>(storage_);
+    const auto& incoming = std::get<Directory>(source.storage_);
+    auto sourcePage = incoming.begin();
+    for (auto id = ids.begin(); id != ids.end();)
+    {
+        const std::size_t index = *id / width_;
+        std::uint32_t wanted = 0;
+        do
+        {
+            wanted |= std::uint32_t{1} << (*id % width_);
+            ++id;
+        }
+        while (id != ids.end() && *id / width_ == index);
+
+        sourcePage = std::lower_bound(sourcePage, incoming.end(), index,
+                                      [](const PageEntry& entry, std::size_t key)
+        {
+            return entry.index < key;
+        });
+        if (sourcePage == incoming.end())
+            break;
+        if (sourcePage->index != index)
+            continue;
+        const Slot* input = sourcePage->page.get();
+        std::uint32_t available = 0;
+        for (std::size_t i = 0; i < width_; ++i)
+            if (input[i])
+                available |= std::uint32_t{1} << i;
+        const auto copied = available & wanted;
+        if (!copied)
+            continue;
+
+        auto target = findPage(destination, index);
+        if (target == destination.end() || target->index != index)
+        {
+            if (copied == available)
+            {
+                destination.insert(target, *sourcePage);
+                continue;
+            }
+            target = destination.insert(target, {index, newPage()});
+        }
+        else
+            detach(target->page);
+        for (std::size_t i = 0; i < width_; ++i)
+            if (copied & (std::uint32_t{1} << i))
+            {
+                assert(!target->page.get()[i] && "a fresh coordinate already has a bound");
+                target->page.get()[i] = input[i];
+            }
+    }
+}
+
 void BoxDomain::BoundStore::erase(Variable variable)
 {
     const auto id = variable.id();

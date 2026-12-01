@@ -188,6 +188,7 @@ private:
         explicit BoundStore(BoxStorage storage);
         const BoundSlot* find(std::uint32_t id) const;
         void assign(BoundSlot slot);
+        void importFresh(const BoundStore& source, const std::vector<std::uint32_t>& ids);
         void erase(Variable variable);
         void join(const BoundStore& other);
         bool equalPages(const BoundStore& other) const;

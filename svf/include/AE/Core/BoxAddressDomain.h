@@ -499,8 +499,10 @@ private:
                                  Variable source, CoordinateInitialization guards);
     void joinBoxCoordinateFrom(Variable target, const BoxAddressDomain& sourceState,
                                Variable source, CoordinateInitialization guards);
-    void importFreshBoxCoordinate(Variable coordinate, const BoxAddressDomain& source,
-                                  CoordinateInitialization guards);
+    bool importFreshBoxCoordinate(Variable coordinate, const BoxAddressDomain& source,
+                                  CoordinateInitialization guards, bool deferBound);
+    void importFreshObjectBounds(const BoxAddressDomain& source,
+                                 const std::vector<std::uint32_t>& ids);
 
     const Interval& boxInterval(Variable variable) const;
     const void* dynamicTypeToken() const noexcept override
