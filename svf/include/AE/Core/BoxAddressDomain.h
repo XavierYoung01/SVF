@@ -484,6 +484,24 @@ public:
     }
 
 private:
+    friend class FullSparseAbstractInterpretation;
+
+    struct CoordinateInitialization
+    {
+        InitializationState numeric;
+        InitializationState address;
+        bool hasInitializedFacet() const;
+    };
+    CoordinateInitialization coordinateInitialization(Variable coordinate) const;
+    bool canTransferTrackedBoxFrom(const BoxAddressDomain& source) const;
+    bool canImportFreshBoxFrom(const BoxAddressDomain& source) const;
+    void assignBoxCoordinateFrom(Variable target, const BoxAddressDomain& sourceState,
+                                 Variable source, CoordinateInitialization guards);
+    void joinBoxCoordinateFrom(Variable target, const BoxAddressDomain& sourceState,
+                               Variable source, CoordinateInitialization guards);
+    void importFreshBoxCoordinate(Variable coordinate, const BoxAddressDomain& source,
+                                  CoordinateInitialization guards);
+
     const Interval& boxInterval(Variable variable) const;
     const void* dynamicTypeToken() const noexcept override
     {

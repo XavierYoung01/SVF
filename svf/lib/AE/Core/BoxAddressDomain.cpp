@@ -278,6 +278,97 @@ static void writeBoxCoordinate(
     addressInitialization.assign(target, pointerGuard);
 }
 
+bool BoxAddressDomain::CoordinateInitialization::hasInitializedFacet() const
+{
+    return mayBeInitialized(numeric) || mayBeInitialized(address);
+}
+
+BoxAddressDomain::CoordinateInitialization
+BoxAddressDomain::coordinateInitialization(Variable coordinate) const
+{
+    return {numericalInitialization_.value(coordinate),
+            addressInitialization_.value(coordinate)};
+}
+
+bool BoxAddressDomain::canTransferTrackedBoxFrom(const BoxAddressDomain& source) const
+{
+    return trackInitialization_ && source.trackInitialization_ &&
+           numerical_->kind() == DomainKind::Box &&
+           source.numerical_->kind() == DomainKind::Box &&
+           !isBottomDomain() && !source.isBottomDomain();
+}
+
+bool BoxAddressDomain::canImportFreshBoxFrom(const BoxAddressDomain& source) const
+{
+    if (!canTransferTrackedBoxFrom(source))
+        return false;
+    const auto& config = static_cast<const BoxDomain&>(*numerical_).config();
+    const auto& sourceConfig = static_cast<const BoxDomain&>(*source.numerical_).config();
+    return !config.diagnostics && config.operationCompatible(sourceConfig);
+}
+
+void BoxAddressDomain::assignBoxCoordinateFrom(Variable target,
+        const BoxAddressDomain& sourceState, Variable source,
+        CoordinateInitialization guards)
+{
+    // Snapshot the address payload before a same-state assignment mutates it.
+    auto pointers = mayBeInitialized(guards.address)
+                    ? sourceState.addresses_.addressSet(source) : AddressSet::bottom();
+    static const Interval bottom = Interval::bottom();
+    const Interval& number = mayBeInitialized(guards.numeric)
+                             ? static_cast<const BoxDomain&>(*sourceState.numerical_).boundAt(source)
+                             : bottom;
+    writeBoxCoordinate(*numerical_, addresses_, numericalInitialization_,
+                       addressInitialization_,
+                       target, number, std::move(pointers), guards.numeric, guards.address);
+}
+
+void BoxAddressDomain::importFreshBoxCoordinate(Variable coordinate,
+        const BoxAddressDomain& source, CoordinateInitialization guards)
+{
+    // The destination has the defaults from the empty flow state. Source and
+    // destination share the coordinate type and integer tightening policy.
+    if (mayBeInitialized(guards.numeric))
+    {
+        const auto& sourceBox = static_cast<const BoxDomain&>(*source.numerical_);
+        const auto& number = sourceBox.boundAt(coordinate);
+        if (!number.isTop())
+            static_cast<BoxDomain&>(*numerical_).storeBound(coordinate, number);
+    }
+    if (mayBeInitialized(guards.address))
+    {
+        auto pointers = source.addresses_.addressSet(coordinate);
+        if (!pointers.isTop() && !pointers.isBottom())
+            addresses_.assign(coordinate, std::move(pointers));
+    }
+    if (guards.numeric != numericalInitialization_.defaultState())
+        numericalInitialization_.assign(coordinate, guards.numeric);
+    if (guards.address != addressInitialization_.defaultState())
+        addressInitialization_.assign(coordinate, guards.address);
+}
+
+void BoxAddressDomain::joinBoxCoordinateFrom(Variable target,
+        const BoxAddressDomain& sourceState, Variable source,
+        CoordinateInitialization guards)
+{
+    const auto targetGuards = coordinateInitialization(target);
+    const auto& lhs = static_cast<const BoxDomain&>(*numerical_);
+    const auto& rhs = static_cast<const BoxDomain&>(*sourceState.numerical_);
+    Interval number = mayBeInitialized(targetGuards.numeric)
+                      ? lhs.boundAt(target) : Interval::bottom();
+    if (mayBeInitialized(guards.numeric))
+        number.joinWith(rhs.boundAt(source));
+    AddressSet pointers = mayBeInitialized(targetGuards.address)
+                          ? addresses_.addressSet(target) : AddressSet::bottom();
+    if (mayBeInitialized(guards.address))
+        pointers.joinWith(sourceState.addresses_.addressSet(source));
+
+    writeBoxCoordinate(*numerical_, addresses_, numericalInitialization_,
+                       addressInitialization_, target, number, std::move(pointers),
+                       joinInitialization(targetGuards.numeric, guards.numeric),
+                       joinInitialization(targetGuards.address, guards.address));
+}
+
 void BoxAddressDomain::assignValueFrom(Variable target,
                                        const BoxAddressDomain& sourceState,
                                        Variable source)
@@ -288,23 +379,10 @@ void BoxAddressDomain::assignValueFrom(Variable target,
         std::abort();
     }
 
-    if (trackInitialization_ &&
-            numerical_->kind() == DomainKind::Box &&
-            sourceState.numerical_->kind() == DomainKind::Box &&
-            !isBottomDomain() && !sourceState.isBottomDomain())
+    if (canTransferTrackedBoxFrom(sourceState))
     {
-        const auto numericGuard = sourceState.numericalInitialization_.value(source);
-        const auto pointerGuard = sourceState.addressInitialization_.value(source);
-        // Snapshot the address payload before a same-state assignment mutates it.
-        auto pointers = mayBeInitialized(pointerGuard)
-                        ? sourceState.addresses_.addressSet(source) : AddressSet::bottom();
-        static const Interval bottom = Interval::bottom();
-        const Interval& number = mayBeInitialized(numericGuard)
-                                 ? static_cast<const BoxDomain&>(*sourceState.numerical_).boundAt(source)
-                                 : bottom;
-        writeBoxCoordinate(*numerical_, addresses_, numericalInitialization_,
-                           addressInitialization_,
-                           target, number, std::move(pointers), numericGuard, pointerGuard);
+        assignBoxCoordinateFrom(target, sourceState, source,
+                                sourceState.coordinateInitialization(source));
         return;
     }
 
@@ -338,31 +416,10 @@ void BoxAddressDomain::joinValueFrom(Variable target,
         std::abort();
     }
 
-    if (trackInitialization_ &&
-            numerical_->kind() == DomainKind::Box &&
-            sourceState.numerical_->kind() == DomainKind::Box &&
-            !isBottomDomain() && !sourceState.isBottomDomain())
+    if (canTransferTrackedBoxFrom(sourceState))
     {
-        const auto targetNumeric = numericalInitialization_.value(target);
-        const auto sourceNumeric = sourceState.numericalInitialization_.value(source);
-        const auto targetAddress = addressInitialization_.value(target);
-        const auto sourceAddress = sourceState.addressInitialization_.value(source);
-
-        const auto& lhs = static_cast<const BoxDomain&>(*numerical_);
-        const auto& rhs = static_cast<const BoxDomain&>(*sourceState.numerical_);
-        Interval number = mayBeInitialized(targetNumeric)
-                          ? lhs.boundAt(target) : Interval::bottom();
-        if (mayBeInitialized(sourceNumeric))
-            number.joinWith(rhs.boundAt(source));
-        AddressSet pointers = mayBeInitialized(targetAddress)
-                              ? addresses_.addressSet(target) : AddressSet::bottom();
-        if (mayBeInitialized(sourceAddress))
-            pointers.joinWith(sourceState.addresses_.addressSet(source));
-
-        writeBoxCoordinate(*numerical_, addresses_, numericalInitialization_,
-                           addressInitialization_, target, number, std::move(pointers),
-                           joinInitialization(targetNumeric, sourceNumeric),
-                           joinInitialization(targetAddress, sourceAddress));
+        joinBoxCoordinateFrom(target, sourceState, source,
+                                sourceState.coordinateInitialization(source));
         return;
     }
 

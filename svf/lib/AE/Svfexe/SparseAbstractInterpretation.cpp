@@ -326,6 +326,8 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         return false;
     State& merged = ensureState(node);
     NodeBS pulled;
+    const bool targetAllLive = merged.lifetimes().isBottom();
+    const NodeID blackHole = svfir->getBlackHoleNode();
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
@@ -348,6 +350,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         }
         const auto& support =
             source == node ? previousSupport : memoryDefinitionSupport_[source];
+        const bool sourceAllLive = values->lifetimes().isBottom();
+        bool canImportFresh = merged.canImportFreshBoxFrom(*values);
+        const bool reuseGuards = canImportFresh && values == input &&
+                                 sourceAllLive && targetAllLive;
         for (NodeID base : edge->getBases())
             for (NodeID id : svfir->getAllFieldsObjVars(svfir->getBaseObject(base)))
             {
@@ -356,6 +362,18 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 if (!object)
                     continue;
                 const Variable content = adapter_.contentVariable(*object);
+                if (reuseGuards)
+                {
+                    const auto guards = input->coordinateInitialization(content);
+                    if (!guards.hasInitializedFacet() && !support.test(id))
+                        continue;
+                    if (pulled.test_and_set(id))
+                        merged.importFreshBoxCoordinate(content, *input, guards);
+                    else
+                        merged.joinBoxCoordinateFrom(content, *input, content, guards);
+                    continue;
+                }
+
                 if (!input->hasValue(content) && !support.test(id))
                     continue;
                 // Live objects use the same typed coordinate as the presence test.
@@ -365,12 +383,26 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     return state.lifetimes().mayBeFreed(location)
                            ? memoryVariable(*object, state) : content;
                 };
-                const Variable from = routedContent(*values);
-                const Variable to = routedContent(merged);
+                const Variable from = sourceAllLive ? content : routedContent(*values);
+                const Variable to = targetAllLive ? content : routedContent(merged);
                 if (pulled.test_and_set(id))
-                    merged.assignValueFrom(to, *values, from);
+                {
+                    // CFG propagation starts with scalars and lifetimes. A
+                    // first write to a canonical object still has default facets.
+                    // Released objects may share BlackHole even across routes.
+                    if (canImportFresh && id != blackHole && from == content && to == content)
+                        merged.importFreshBoxCoordinate(content, *values,
+                                                       values->coordinateInitialization(content));
+                    else
+                        merged.assignValueFrom(to, *values, from);
+                }
                 else
                     merged.joinValueFrom(to, *values, from);
+
+                // A redirected interval can become empty on assignment to
+                // a different type. Later transfers must observe Bottom.
+                if (canImportFresh && from.type() != to.type() && merged.isBottom())
+                    canImportFresh = false;
             }
     }
     if (!pulled.empty())
