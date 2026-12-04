@@ -19,7 +19,7 @@
 
 using namespace SVF;
 
-RelationalAbstractInterpretation::RelationalAbstractInterpretation() = default;
+RelationalAbstractInterpretation::RelationalAbstractInterpretation() : rules_(adapter_) {}
 
 AbstractInterpretation* SVF::makeRelationalInterpretation()
 {
@@ -34,13 +34,11 @@ AbstractInterpretation* SVF::makeRelationalInterpretation()
 void RelationalAbstractInterpretation::computePacks()
 {
     DuetPacking duet(*svfir, adapter_, *preAnalysis->getPointerAnalysis());
-    packs_ = duet.pack(RelationalOptions::DuetPackWidth());
-    owner_.clear();
+    rules_.setPacks(duet.pack(RelationalOptions::DuetPackWidth()));
+    const auto& packs_ = rules_.packs();
     std::size_t coordinates = 0, largest = 0;
     for (std::size_t p = 0; p < packs_.size(); ++p)
     {
-        for (Variable v : packs_[p])
-            owner_.emplace(v, p);
         coordinates += packs_[p].size();
         largest = std::max(largest, packs_[p].size());
     }
@@ -69,7 +67,7 @@ void RelationalAbstractInterpretation::runOnModule()
 
 RelationalAbstractInterpretation::PackState RelationalAbstractInterpretation::topPacks() const
 {
-    return PackState(packs_.size(), OctagonDomain::top());
+    return PackState(rules_.packs().size(), OctagonDomain::top());
 }
 
 RelationalAbstractInterpretation::PackState& RelationalAbstractInterpretation::packsAt(const ICFGNode* node)
@@ -80,80 +78,9 @@ RelationalAbstractInterpretation::PackState& RelationalAbstractInterpretation::p
     return it->second;
 }
 
-std::optional<std::size_t> RelationalAbstractInterpretation::packOf(Variable variable) const
-{
-    const auto it = owner_.find(variable);
-    if (it == owner_.end())
-        return std::nullopt;
-    return it->second;
-}
-
-std::optional<std::size_t> RelationalAbstractInterpretation::packOf(const SVFVar* value) const
-{
-    const auto* v = value ? SVFUtil::dyn_cast<ValVar>(value) : nullptr;
-    if (!v || v->isPointer() || !adapter_.contains(*v))
-        return std::nullopt;
-    return packOf(adapter_.variable(*v));
-}
-
-std::optional<LinearExpression> RelationalAbstractInterpretation::operand(const SVFVar* value,
-        std::size_t pack) const
-{
-    if (const auto* constant = value ? SVFUtil::dyn_cast<ConstIntValVar>(value) : nullptr)
-        return LinearExpression(SVFIRAdapter::integerConstant(*constant));
-    const auto p = packOf(value);
-    if (!p || *p != pack)
-        return std::nullopt;
-    return LinearExpression(adapter_.variable(*SVFUtil::cast<ValVar>(value)));
-}
-
-std::optional<LinearExpression> RelationalAbstractInterpretation::expression(const SVFStmt* stmt,
-        std::size_t pack) const
-{
-    if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(stmt))
-    {
-        // Only value-preserving integer copies keep a relation.
-        if (copy->getCopyKind() != CopyStmt::COPYVAL && copy->getCopyKind() != CopyStmt::SEXT)
-            return std::nullopt;
-        return operand(copy->getRHSVar(), pack);
-    }
-    if (const auto* binary = SVFUtil::dyn_cast<BinaryOPStmt>(stmt))
-    {
-        const auto lhs = operand(binary->getOpVar(0), pack);
-        const auto rhs = operand(binary->getOpVar(1), pack);
-        if (!lhs || !rhs)
-            return std::nullopt;
-        switch (binary->getOpcode())
-        {
-        case BinaryOPStmt::Add:
-            return *lhs + *rhs;
-        case BinaryOPStmt::Sub:
-            return *lhs - *rhs;
-        case BinaryOPStmt::Mul:
-            if (lhs->terms().empty())
-                return *rhs * lhs->constant();
-            if (rhs->terms().empty())
-                return *lhs * rhs->constant();
-            return std::nullopt;
-        default:
-            return std::nullopt;
-        }
-    }
-    if (const auto* call = SVFUtil::dyn_cast<CallPE>(stmt))
-    {
-        // A formal shared by several call sites joins different contexts.
-        if (call->getOpVarNum() != 1)
-            return std::nullopt;
-        return operand(call->getOpVar(0), pack);
-    }
-    if (const auto* ret = SVFUtil::dyn_cast<RetPE>(stmt))
-        return operand(ret->getRHSVar(), pack);
-    return std::nullopt;
-}
-
 void RelationalAbstractInterpretation::seedFromBox(PackState& packs, Variable variable, const State& box)
 {
-    const auto p = packOf(variable);
+    const auto p = rules_.packOf(variable);
     if (!p)
         return;
     const Interval value = box.numericalMayBeUninitialized(variable) ? Interval::top() : box.interval(variable);
@@ -167,7 +94,7 @@ void RelationalAbstractInterpretation::seedFromBox(PackState& packs, Variable va
 SVF::Interval RelationalAbstractInterpretation::reduced(Variable variable, SVF::Interval native,
         const ICFGNode* node) const
 {
-    const auto p = packOf(variable);
+    const auto p = rules_.packOf(variable);
     if (!p || native.isBottom())
         return native;
     const auto it = packTrace_.find(node);
@@ -216,7 +143,7 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
         if (targets.hasUnknownObject() || !targets.isFinite())
         {
             // An unknown target may be any packed memory cell.
-            for (const auto& [variable, pack] : owner_)
+            for (const auto& [variable, pack] : rules_.owners())
                 if (!adapter_.value(variable))
                 {
                     seedFromBox(packs, variable, box);
@@ -232,12 +159,12 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
             if (!object)
                 continue;
             const Variable content = adapter_.contentVariable(*object);
-            const auto p = packOf(content);
+            const auto p = rules_.packOf(content);
             if (!p)
                 continue;
             const bool strong = count == 1 && canStrongStore(targets, *object, box);
             OctagonDomain written = packs[*p];
-            if (const auto value = operand(store->getRHSVar(), *p))
+            if (const auto value = rules_.operand(store->getRHSVar(), *p))
             {
                 written.assign(content, *value);
                 ++relationalAssignments_;
@@ -259,7 +186,7 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
     if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(stmt))
     {
         // The merge already assigned the phi on each incoming edge.
-        if (const auto p = packOf(phi->getRes()))
+        if (const auto p = rules_.packOf(phi->getRes()))
         return;
     }
 
@@ -270,12 +197,12 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
         target = multi->getRes();
     else if (const auto* unary = SVFUtil::dyn_cast<UnaryOPStmt>(stmt))
         target = unary->getRes();
-    const auto p = packOf(target);
+    const auto p = rules_.packOf(target);
     if (!p)
         return;
     const Variable variable = adapter_.variable(*SVFUtil::cast<ValVar>(target));
 
-    std::optional<LinearExpression> value = expression(stmt, *p);
+    std::optional<LinearExpression> value = rules_.expression(stmt, *p);
     if (!value)
         if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
         {
@@ -294,7 +221,7 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
                 if (count == 1 && only)
                 {
                     const Variable content = adapter_.contentVariable(*only);
-                    if (packOf(content) == p && !box.numericalMayBeUninitialized(content))
+                    if (rules_.packOf(content) == p && !box.numericalMayBeUninitialized(content))
                         value = LinearExpression(content);
                 }
             }
@@ -321,52 +248,10 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
 
 void RelationalAbstractInterpretation::assumeEdge(const IntraCFGEdge* edge, PackState& packs)
 {
-    const SVFVar* condition = edge->getCondition();
-    if (!condition)
-        return;
-    const bool taken = edge->getSuccessorCondValue() != 0;
-    for (const SVFStmt* definition : condition->getInEdges())
+    if (const auto assumption = rules_.branch(edge))
     {
-        const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(definition);
-        if (!cmp)
-            continue;
-        const SVFVar* a = cmp->getOpVar(0);
-        const SVFVar* b = cmp->getOpVar(1);
-        auto p = packOf(a);
-        if (!p)
-            p = packOf(b);
-        if (!p)
-            return;
-        const auto ea = operand(a, *p), eb = operand(b, *p);
-        if (!ea || !eb)
-            return;
-        std::optional<LinearConstraint> constraint;
-        switch (cmp->getPredicate())
-        {
-        case CmpStmt::ICMP_EQ:
-            constraint = taken ? equal(*ea, *eb) : notEqual(*ea, *eb);
-            break;
-        case CmpStmt::ICMP_NE:
-            constraint = taken ? notEqual(*ea, *eb) : equal(*ea, *eb);
-            break;
-        case CmpStmt::ICMP_SLT:
-            constraint = taken ? lessThan(*ea, *eb) : greaterEqual(*ea, *eb);
-            break;
-        case CmpStmt::ICMP_SLE:
-            constraint = taken ? lessEqual(*ea, *eb) : greaterThan(*ea, *eb);
-            break;
-        case CmpStmt::ICMP_SGT:
-            constraint = taken ? greaterThan(*ea, *eb) : lessEqual(*ea, *eb);
-            break;
-        case CmpStmt::ICMP_SGE:
-            constraint = taken ? greaterEqual(*ea, *eb) : lessThan(*ea, *eb);
-            break;
-        default:
-            return; // unsigned and floating comparisons keep the pack unchanged
-        }
-        packs[*p].assume(*constraint);
+        packs[assumption->first].assume(assumption->second);
         ++assumptions_;
-        return;
     }
 }
 
@@ -374,38 +259,19 @@ void RelationalAbstractInterpretation::applyEdgePhis(const ICFGEdge* edge, const
         PackState& packs)
 {
     const ICFGNode* predecessor = edge->getSrcNode();
-    std::map<std::size_t, LinearAssignmentList> relational;
-    std::vector<std::pair<Variable, Interval>> unary;
-    for (const SVFStmt* stmt : target->getSVFStmts())
-    {
-        const auto* phi = SVFUtil::dyn_cast<PhiStmt>(stmt);
-        if (!phi)
-            continue;
-        const auto p = packOf(phi->getRes());
-        if (!p)
-            continue;
-        const Variable variable = adapter_.variable(*SVFUtil::cast<ValVar>(phi->getRes()));
-        for (u32_t i = 0; i < phi->getOpVarNum(); ++i)
-        {
-            if (phi->getOpICFGNode(i) != predecessor)
-                continue;
-            if (const auto value = operand(phi->getOpVar(i), *p))
-                relational[*p].push_back({variable, *value});
-            else if (const auto* op = SVFUtil::dyn_cast<ValVar>(phi->getOpVar(i)))
-                unary.emplace_back(variable, abstractTrace_.count(predecessor) && !op->isPointer()
-                                   ? getInterval(op, predecessor) : Interval::top());
-            break;
-        }
-    }
+    const auto phis = rules_.edgePhis(edge, target);
     // Every phi of the block reads the pre-edge values (parallel assignment).
-    for (auto& [p, assignments] : relational)
+    for (const auto& [p, assignments] : phis.relational)
     {
         packs[p].assignParallel(assignments);
         relationalAssignments_ += assignments.size();
     }
-    for (const auto& [variable, value] : unary)
+    for (const auto& [variable, operandValue] : phis.unary)
     {
-        auto& pack = packs[*packOf(variable)];
+        const auto* op = SVFUtil::dyn_cast<ValVar>(operandValue);
+        const Interval value = op && !op->isPointer() && abstractTrace_.count(predecessor)
+                               ? Base::getInterval(op, predecessor) : Interval::top();
+        auto& pack = packs[*rules_.packOf(variable)];
         if (value.isBottom() || value.isTop())
             pack.forget(variable);
         else
@@ -450,7 +316,7 @@ bool RelationalAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
         if (!merged)
             merged = std::move(source);
         else
-            for (std::size_t p = 0; p < packs_.size(); ++p)
+            for (std::size_t p = 0; p < rules_.packs().size(); ++p)
                 (*merged)[p] = (*merged)[p].join(source[p]);
     }
     packTrace_.insert_or_assign(node, merged ? std::move(*merged) : topPacks());
@@ -482,8 +348,8 @@ bool RelationalAbstractInterpretation::widenCycleState(const SVF::AbstractDomain
     const ICFGNode* head = cycle->head()->getICFGNode();
     const PackState before = cycleSnapshots_.count(&previous) ? cycleSnapshots_.at(&previous) : packsAt(head);
     const PackState after = cycleSnapshots_.count(&current) ? cycleSnapshots_.at(&current) : packsAt(head);
-    PackState widened(packs_.size(), OctagonDomain::top());
-    for (std::size_t p = 0; p < packs_.size(); ++p)
+    PackState widened(rules_.packs().size(), OctagonDomain::top());
+    for (std::size_t p = 0; p < rules_.packs().size(); ++p)
         widened[p] = before[p].widen(after[p]);
     const bool packFixpoint = equalPacks(widened, before);
     packTrace_.insert_or_assign(head, widened);
@@ -499,8 +365,8 @@ bool RelationalAbstractInterpretation::narrowCycleState(const SVF::AbstractDomai
     const ICFGNode* head = cycle->head()->getICFGNode();
     const PackState before = cycleSnapshots_.count(&previous) ? cycleSnapshots_.at(&previous) : packsAt(head);
     const PackState after = cycleSnapshots_.count(&current) ? cycleSnapshots_.at(&current) : packsAt(head);
-    PackState narrowed(packs_.size(), OctagonDomain::top());
-    for (std::size_t p = 0; p < packs_.size(); ++p)
+    PackState narrowed(rules_.packs().size(), OctagonDomain::top());
+    for (std::size_t p = 0; p < rules_.packs().size(); ++p)
         narrowed[p] = before[p].narrow(after[p]);
     const bool packFixpoint = equalPacks(narrowed, before);
     packTrace_.insert_or_assign(head, narrowed);
@@ -517,11 +383,11 @@ void RelationalAbstractInterpretation::handleExtCall(const CallICFGNode* call)
     // An external model may write any packed memory cell or the result.
     State& box = ensureState(call);
     PackState& packs = packsAt(call);
-    for (const auto& [variable, pack] : owner_)
+    for (const auto& [variable, pack] : rules_.owners())
         if (!adapter_.value(variable))
             seedFromBox(packs, variable, box);
     if (const auto* result = call->getRetICFGNode() ? call->getRetICFGNode()->getActualRet() : nullptr)
-        if (const auto p = packOf(result))
+        if (const auto p = rules_.packOf(result))
             seedFromBox(packs, adapter_.variable(*SVFUtil::cast<ValVar>(result)), box);
 }
 
@@ -536,7 +402,7 @@ void RelationalAbstractInterpretation::skipRecursionWithTop(const CallICFGNode* 
             PackState& packs = packsAt(node);
             packs = topPacks();
             const State& box = abstractTrace_.at(node);
-            for (const auto& [variable, pack] : owner_)
+            for (const auto& [variable, pack] : rules_.owners())
             {
                 (void)pack;
                 seedFromBox(packs, variable, box);

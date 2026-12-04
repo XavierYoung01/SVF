@@ -13,6 +13,7 @@
 
 #include "AE/Core/OctagonDomain.h"
 #include "AE/Core/RelationPacking.h"
+#include "AE/Svfexe/PackRules.h"
 #include "AE/Svfexe/AbstractInterpretation.h"
 
 #include <map>
@@ -52,8 +53,7 @@ protected:
 private:
     using PackState = std::vector<OctagonDomain>;
 
-    RelationPacking packs_;
-    std::map<Variable, std::size_t> owner_;
+    PackRules rules_;
     std::map<const ICFGNode*, PackState> packTrace_;
     std::map<const SVF::AbstractDomain*, PackState> cycleSnapshots_;
     std::size_t relationalAssignments_ = 0, intervalAssignments_ = 0, assumptions_ = 0;
@@ -61,11 +61,6 @@ private:
     void computePacks();
     PackState topPacks() const;
     PackState& packsAt(const ICFGNode* node);
-    std::optional<std::size_t> packOf(Variable variable) const;
-    std::optional<std::size_t> packOf(const SVFVar* value) const;
-    /// Linear form of an integer operand over one pack; nullopt otherwise.
-    std::optional<LinearExpression> operand(const SVFVar* value, std::size_t pack) const;
-    std::optional<LinearExpression> expression(const SVFStmt* stmt, std::size_t pack) const;
     /// Give a pack member the Box value computed natively at the node.
     void seedFromBox(PackState& packs, Variable variable, const State& box);
     SVF::Interval reduced(Variable variable, SVF::Interval native, const ICFGNode* node) const;
