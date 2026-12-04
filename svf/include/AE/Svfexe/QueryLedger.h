@@ -26,6 +26,9 @@ class QueryLedger
 public:
     static const Option<std::string> Path;
     static bool enabled();
+    /// Keep queries in memory even without -ae-query-ledger (the integrated
+    /// on-demand mode selects its packs from them).
+    static void enableInMemory() { inMemory_ = true; }
     static QueryLedger& instance();
     void visit(const ICFGNode* node, const SVFStmt* stmt, const char* kind);
     void alarm(const ICFGNode* node, const SVFStmt* stmt, const char* kind);
@@ -52,6 +55,7 @@ private:
     unsigned pass_ = 0;
     std::set<Key> resettable_;
     std::map<Key, std::string> sites_;
+    static inline bool inMemory_ = false;
 };
 }
 #endif

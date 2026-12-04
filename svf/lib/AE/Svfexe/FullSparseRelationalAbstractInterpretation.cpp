@@ -466,6 +466,7 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
     const auto start = std::chrono::steady_clock::now();
     if (RelationalOptions::Integrated())
     {
+        QueryLedger::enableInMemory();
         // Integrated on-demand analysis in one process: pass 1 is the Box
         // analysis (no packs); its May queries select the packs; pass 2 runs on
         // top of the pass-1 fixpoint and re-executes only components whose Box
@@ -757,8 +758,9 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
                 break;
             }
         }
-    if (covered && integratedPass2_ && forcedFunctions_.count(node->getFun()))
-        covered = false;
+    // Forced functions restart from bottom in pass 2 (their pass-1 states and
+    // memoization inputs are forgotten), so ordinary memoization applies to
+    // them as in the eager run.
     if (covered)
         return input;
     componentPackInputs_[node] = std::move(packs);

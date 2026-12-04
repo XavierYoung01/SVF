@@ -47,7 +47,7 @@ const Option<std::string> QueryLedger::Path(
 
 bool QueryLedger::enabled()
 {
-    return !Path().empty();
+    return inMemory_ || !Path().empty();
 }
 
 QueryLedger& QueryLedger::instance()
@@ -102,7 +102,7 @@ std::vector<QueryLedger::Key> QueryLedger::alarmed() const
 
 void QueryLedger::write() const
 {
-    if (!enabled())
+    if (Path().empty())
         return;
     std::ofstream out(Path());
     out << "node\tstatement\tkind\toutcome\tstable\tsite\n";
