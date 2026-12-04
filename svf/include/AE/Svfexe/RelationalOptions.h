@@ -19,5 +19,8 @@ struct RelationalOptions
     /// Print the computed packs.
     static const Option<bool> DumpPacks;
 };
+class AbstractInterpretation;
+/// The relational interpreter for the selected sparsity (defined with the overlay).
+AbstractInterpretation* makeRelationalInterpretation();
 }
 #endif

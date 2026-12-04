@@ -27,6 +27,7 @@
 //
 
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AE/Svfexe/RelationalOptions.h"
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
 #include "Graphs/CallGraph.h"
@@ -158,6 +159,9 @@ AbstractInterpretation& AbstractInterpretation::getAEInstance()
 {
     static AbstractInterpretation* instance = []() -> AbstractInterpretation*
     {
+        // Packed Octagon overlay (D-043); Box mode never reaches it.
+        if (RelationalOptions::Enabled())
+            return makeRelationalInterpretation();
         switch (Options::AESparsity())
         {
         case AESparsity::SemiSparse:
