@@ -34,6 +34,7 @@
 #include "WPA/Andersen.h"
 
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AE/Svfexe/QueryLedger.h"
 
 #include <cassert>
 
@@ -76,6 +77,7 @@ int main(int argc, char** argv)
     if (Options::NullDerefCheck())
         ae.addDetector(std::make_unique<NullptrDerefDetector>());
     ae.runOnModule();
+    QueryLedger::instance().write();
 
     AndersenWaveDiff::releaseAndersenWaveDiff();
     LLVMModuleSet::releaseLLVMModuleSet();

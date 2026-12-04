@@ -79,6 +79,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
         {
             if (const GepStmt* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
             {
+                QueryLedger::instance().visit(node, gep, "buffer-overflow");
                 PAG* svfir = PAG::getPAG();
 
                 // Update the GEP object offset from its base
@@ -156,6 +157,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
         const CallICFGNode* callNode = SVFUtil::cast<CallICFGNode>(node);
         if (SVFUtil::isExtCall(callNode->getCalledFunction()))
         {
+            QueryLedger::instance().visit(node, nullptr, "buffer-overflow");
             detectExtAPI(callNode);
         }
     }
@@ -574,6 +576,7 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
         const CallICFGNode* callNode = SVFUtil::cast<CallICFGNode>(node);
         if (SVFUtil::isExtCall(callNode->getCalledFunction()))
         {
+            QueryLedger::instance().visit(node, nullptr, "null-dereference");
             detectExtAPI(callNode);
         }
     }
@@ -583,6 +586,7 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
         {
             if (const GepStmt* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
             {
+                QueryLedger::instance().visit(node, gep, "null-dereference");
                 // like llvm bitcode `p = gep p, idx`
                 // we check rhs p's all address are valid mem
                 const ValVar* rhs = gep->getRHSVar();
@@ -593,6 +597,7 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
             }
             else if (const LoadStmt* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
             {
+                QueryLedger::instance().visit(node, load, "null-dereference");
                 // like llvm bitcode `p = load q`
                 // we check lhs p's all address are valid mem
                 const ValVar* lhs = load->getLHSVar();

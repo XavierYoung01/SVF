@@ -26,6 +26,7 @@
 //      Author: Xiao Cheng, Jiawei Wang, Mingxiu Wang
 //
 #pragma once
+#include "AE/Svfexe/QueryLedger.h"
 #include <Graphs/PAG.h>
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/NumericalDomain.h"
@@ -227,6 +228,7 @@ public:
     void addBugToReporter(const ICFGNode* node, const BufferOverflowInfo& info,
                           const SVFStmt* stmt = nullptr)
     {
+        QueryLedger::instance().alarm(node, stmt, "buffer-overflow");
 
         GenericBug::EventStack eventStack;
         SVFBugEvent sourceInstEvent(SVFBugEvent::EventType::SourceInst, node);
@@ -350,6 +352,7 @@ public:
     */
     void addBugToReporter(const ICFGNode* node, const SVFStmt* stmt = nullptr)
     {
+        QueryLedger::instance().alarm(node, stmt, "null-dereference");
         GenericBug::EventStack eventStack;
         SVFBugEvent sourceInstEvent(SVFBugEvent::EventType::SourceInst, node);
         eventStack.push_back(sourceInstEvent); // Add the source instruction event to the event stack
