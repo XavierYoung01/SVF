@@ -25,6 +25,9 @@ struct RelationalOptions
     /// the same input); only packs holding an operand of a Box-May numeric query
     /// are kept, every other coordinate stays in Box. Empty: eager DUET.
     static const Option<std::string> Demand;
+    /// Integrated on-demand packing in one process: a Box pass, then a
+    /// relational pass on the demanded packs over the Box fixpoint.
+    static const Option<bool> Integrated;
 };
 class AbstractInterpretation;
 /// The relational interpreter for the selected sparsity (defined with the overlay).

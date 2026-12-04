@@ -61,7 +61,12 @@ void QueryLedger::visit(const ICFGNode* node, const SVFStmt* stmt, const char* k
     if (!enabled() || !node)
         return;
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
-    queries_.emplace(key, false);
+    auto& pass = passOf_[key];
+    if (pass != pass_ && resettable_.count({std::get<0>(key), std::get<1>(key)}))
+        queries_[key] = false;
+    else
+        queries_.emplace(key, false);
+    pass = pass_;
     if (!sites_.count(key))
         sites_[key] = stableIdentity(node, stmt) + "\t" + node->getSourceLoc();
 }
@@ -71,9 +76,19 @@ void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* k
     if (!enabled() || !node)
         return;
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
+    passOf_[key] = pass_;
     queries_[key] = true;
     if (!sites_.count(key))
         sites_[key] = stableIdentity(node, stmt) + "\t" + node->getSourceLoc();
+}
+
+std::vector<QueryLedger::Key> QueryLedger::alarmed() const
+{
+    std::vector<Key> keys;
+    for (const auto& [key, alarm] : queries_)
+        if (alarm)
+            keys.push_back(key);
+    return keys;
 }
 
 void QueryLedger::write() const

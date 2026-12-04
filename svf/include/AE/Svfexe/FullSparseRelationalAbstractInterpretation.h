@@ -87,6 +87,16 @@ private:
     /// it; memoization must compare them as well as the head's own inputs.
     std::map<const ICFGNode*, std::vector<PackSSA::VersionID>> componentReads_;
     const std::vector<PackSSA::VersionID>& componentReads(const ICFGNode* head);
+    /// Whether a component (by head) defines any pack version (an absent head: true).
+    std::map<const ICFGNode*, bool> componentDefines_;
+    bool componentDefines(const ICFGNode* head);
+    /// Integrated on-demand mode: true during the relational pass.
+    bool integratedPass2_ = false;
+    /// Integrated mode: the demanded Box-May queries, and the functions that
+    /// hold them or call them (transitively), which never skip in pass 2.
+    std::set<std::pair<NodeID, NodeID>> demandedQueries_;
+    std::set<const FunObjVar*> forcedFunctions_;
+    void resetPackState();
     void buildPackSSA();
     const OctagonDomain* value(PackSSA::VersionID version) const;
     /// The pack version a read at node sees.

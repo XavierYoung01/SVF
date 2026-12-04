@@ -11,6 +11,7 @@
 #include "AE/Svfexe/FullSparseRelationalAbstractInterpretation.h"
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/DuetPacking.h"
+#include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/ICFG.h"
 #include "Graphs/PAG.h"
@@ -48,7 +49,7 @@ void FullSparseRelationalAbstractInterpretation::computePacks()
 {
     DuetPacking duet(*svfir, adapter_, *preAnalysis->getPointerAnalysis());
     auto packs = duet.pack(RelationalOptions::DuetPackWidth());
-    if (!RelationalOptions::Demand().empty())
+    if (!RelationalOptions::Demand().empty() && !RelationalOptions::Integrated())
         packs = demandedPacks(std::move(packs));
     rules_.setPacks(std::move(packs));
     std::size_t coordinates = 0, largest = 0;
@@ -66,18 +67,31 @@ void FullSparseRelationalAbstractInterpretation::computePacks()
 
 RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(RelationPacking packs)
 {
-    // Box-May numeric queries of the Box run: (node, statement) pairs.
-    std::ifstream in(RelationalOptions::Demand());
-    if (!in)
-    {
-        SVFUtil::errs() << "AE_RELATIONAL_DEMAND cannot read " << RelationalOptions::Demand() << '\n';
-        std::exit(2);
-    }
-    std::string line;
-    std::getline(in, line);
+    // Box-May numeric queries of the Box run: (node, statement) pairs, from the
+    // in-process Box pass (integrated) or from a Box ledger file.
     std::set<std::pair<NodeID, NodeID>> queries;
     std::size_t rows = 0;
-    while (std::getline(in, line))
+    if (RelationalOptions::Integrated())
+        for (const auto& [node, statement, kind] : QueryLedger::instance().alarmed())
+        {
+            ++rows;
+            if (kind != "null-dereference")
+                queries.emplace(node, statement);
+        }
+    std::ifstream in;
+    if (!RelationalOptions::Integrated())
+    {
+        in.open(RelationalOptions::Demand());
+        if (!in)
+        {
+            SVFUtil::errs() << "AE_RELATIONAL_DEMAND cannot read " << RelationalOptions::Demand() << '\n';
+            std::exit(2);
+        }
+    }
+    std::string line;
+    if (in.is_open())
+        std::getline(in, line);
+    while (in.is_open() && std::getline(in, line))
     {
         std::istringstream fields(line);
         std::string node, statement, kind, outcome;
@@ -103,6 +117,7 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
         else
             values.insert(value);
     };
+    demandedQueries_ = queries;
     std::size_t unmatched = 0;
     for (const auto& [nodeId, statementId] : queries)
     {
@@ -178,6 +193,23 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
                     << " unmatched=" << unmatched << " values=" << values.size() << " demand=" << demand.size()
                     << " packs_before=" << packs.size() << " packs_kept=" << kept.size() << '\n';
     return kept;
+}
+
+void FullSparseRelationalAbstractInterpretation::resetPackState()
+{
+    values_.clear();
+    contentObjects_.clear();
+    interface_.clear();
+    modifiedAtReturn_.clear();
+    recursiveReturns_.clear();
+    externalWrites_.clear();
+    componentPackInputs_.clear();
+    componentReads_.clear();
+    componentDefines_.clear();
+    snapshots_.clear();
+    current_ = nullptr;
+    definedNodes_ = 0;
+    ssa_.reset();
 }
 
 void FullSparseRelationalAbstractInterpretation::buildPackSSA()
@@ -397,13 +429,65 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
 
 void FullSparseRelationalAbstractInterpretation::runOnModule()
 {
-    {
-        Timer t(tSetup_);
-        computePacks();
-        buildPackSSA();
-    }
     const auto start = std::chrono::steady_clock::now();
-    Base::runOnModule();
+    if (RelationalOptions::Integrated())
+    {
+        // Integrated on-demand analysis in one process: pass 1 is the Box
+        // analysis (no packs); its May queries select the packs; pass 2 runs on
+        // top of the pass-1 fixpoint and re-executes only components whose Box
+        // input changed or that read or define a selected pack.
+        RelationPacking full;
+        {
+            Timer t(tSetup_);
+            computePacks();
+            full = rules_.packs();
+            rules_.setPacks({});
+            buildPackSSA();
+        }
+        Base::runOnModule();
+        const double pass1 = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        {
+            Timer t(tSetup_);
+            rules_.setPacks(demandedPacks(std::move(full)));
+            resetPackState();
+            buildPackSSA();
+        }
+        // Functions holding a demanded query, and their transitive callers,
+        // re-run in every context in pass 2, so each demanded query is seen
+        // again in all its contexts before its pass-1 outcome may be replaced.
+        std::vector<const FunObjVar*> pending;
+        for (const auto& [nodeId, statementId] : demandedQueries_)
+            if (const FunObjVar* fun = icfg->getICFGNode(nodeId)->getFun())
+                pending.push_back(fun);
+        while (!pending.empty())
+        {
+            const FunObjVar* fun = pending.back();
+            pending.pop_back();
+            if (!forcedFunctions_.insert(fun).second)
+                continue;
+            if (const ICFGNode* entry = icfg->getFunEntryICFGNode(fun))
+                for (const ICFGEdge* edge : entry->getInEdges())
+                    if (const FunObjVar* caller = edge->getSrcNode()->getFun())
+                        pending.push_back(caller);
+        }
+        std::set<std::pair<unsigned, unsigned>> resettable;
+        for (const auto& [nodeId, statementId] : demandedQueries_)
+            resettable.emplace(nodeId, statementId);
+        QueryLedger::instance().beginPass(std::move(resettable));
+        SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED forced_functions=" << forcedFunctions_.size() << '\n';
+        integratedPass2_ = true;
+        Base::runOnModule();
+        SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED pass1_s=" << pass1 << '\n';
+    }
+    else
+    {
+        {
+            Timer t(tSetup_);
+            computePacks();
+            buildPackSSA();
+        }
+        Base::runOnModule();
+    }
     const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (RelationalOptions::PostCheck())
         postCheck();
@@ -594,6 +678,12 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
     // (missingness unchanged); otherwise run the component.
     const auto previous = componentPackInputs_.find(node);
     bool covered = previous != componentPackInputs_.end();
+    // Integrated pass 2: a component that reads and defines no pack keeps the
+    // native (Box) decision against its pass-1 input.
+    // The same holds whenever there are no packs at all (the integrated Box pass).
+    if (!covered && (integratedPass2_ || rules_.packs().empty()) && keys.empty() && !componentDefines(node) &&
+            !(integratedPass2_ && forcedFunctions_.count(node->getFun())))
+        return input;
     if (covered)
         for (const auto version : keys)
         {
@@ -616,10 +706,19 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
                 break;
             }
         }
+    if (covered && integratedPass2_ && forcedFunctions_.count(node->getFun()))
+        covered = false;
     if (covered)
         return input;
     componentPackInputs_[node] = std::move(packs);
     return std::nullopt;
+}
+
+bool FullSparseRelationalAbstractInterpretation::componentDefines(const ICFGNode* head)
+{
+    componentReads(head);
+    const auto it = componentDefines_.find(head);
+    return it == componentDefines_.end() || it->second;
 }
 
 const std::vector<PackSSA::VersionID>& FullSparseRelationalAbstractInterpretation::componentReads(const ICFGNode* head)
@@ -708,6 +807,15 @@ const std::vector<PackSSA::VersionID>& FullSparseRelationalAbstractInterpretatio
             const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
             const ICFGNode* h = single ? single->getICFGNode() : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
             componentReads_[h] = readsOf(nodes);
+            bool defines = false;
+            for (const ICFGNode* n : nodes)
+            {
+                defines |= !ssa_->outputDefinitions(n).empty() || !ssa_->inputDefinitions(n).empty();
+                for (const ICFGEdge* incoming : n->getInEdges())
+                    if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming))
+                        defines |= !ssa_->edgeDefinitions(edge).empty();
+            }
+            componentDefines_[h] = defines;
             if (!single)
                 for (const auto* child : SVFUtil::cast<ICFGCycleWTO>(comp)->getWTOComponents())
                     visit(child);

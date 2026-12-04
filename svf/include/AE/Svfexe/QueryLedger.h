@@ -10,8 +10,11 @@
 
 #include "Util/CommandLine.h"
 #include <map>
+#include <set>
+#include <utility>
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace SVF
 {
@@ -28,10 +31,24 @@ public:
     void alarm(const ICFGNode* node, const SVFStmt* stmt, const char* kind);
     /// Write one row per query: node, statement, kind, outcome.
     void write() const;
+    /// Start a new analysis pass: a query visited again takes the new pass's
+    /// outcome; a query not visited again keeps its earlier outcome.
+    /// Only queries in resettable (node, statement) may change outcome; all
+    /// others keep the union of their outcomes over the passes.
+    void beginPass(std::set<std::pair<unsigned, unsigned>> resettable)
+    {
+        ++pass_;
+        resettable_ = std::move(resettable);
+    }
+    using Key = std::tuple<unsigned, unsigned, std::string>;
+    /// Queries alarmed so far (node, statement, kind).
+    std::vector<Key> alarmed() const;
 
 private:
-    using Key = std::tuple<unsigned, unsigned, std::string>;
     std::map<Key, bool> queries_; // value: alarmed
+    std::map<Key, unsigned> passOf_;
+    unsigned pass_ = 0;
+    std::set<std::pair<unsigned, unsigned>> resettable_;
     std::map<Key, std::string> sites_;
 };
 }
