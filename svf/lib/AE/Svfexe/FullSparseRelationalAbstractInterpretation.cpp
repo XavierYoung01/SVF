@@ -19,6 +19,22 @@
 #include "WPA/Andersen.h"
 
 #include <algorithm>
+#include <chrono>
+
+namespace
+{
+/// Adds the lifetime of the object to a seconds counter.
+struct Timer
+{
+    double& total;
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    explicit Timer(double& t) : total(t) {}
+    ~Timer()
+    {
+        total += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+};
+}
 
 using namespace SVF;
 
@@ -47,6 +63,8 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
     for (std::size_t p = 0; p < rules_.packs().size(); ++p)
         all.insert(p);
     auto* pointsTo = preAnalysis->getPointerAnalysis();
+    for (const auto& [location, variable] : adapter_.memoryLayout().cells())
+        contentObjects_[variable] = &adapter_.object(location);
     PackSSA::NodeDefinitions writes;
     PackSSA::EdgeDefinitions edgeWrites;
     // A call may get the Top recursion summary (handleLoopOrRecursion) when a
@@ -64,6 +82,7 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
         return false;
     };
     std::set<const ICFGNode*>& recursiveReturns = recursiveReturns_;
+    std::map<const FunObjVar*, PackSSA::PackSet> loaded;
     for (auto it = icfg->begin(); it != icfg->end(); ++it)
         if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
             if (mayReachRecursion(call))
@@ -72,20 +91,29 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
     {
         const ICFGNode* node = it->second;
         PackSSA::PackSet defs;
-        if (recursiveReturns.count(node))
-            defs = all;
         if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
         {
-            // Recursive call sites may be skipped with a Top summary that can
-            // change any pack (skipRecursionWithTop writes at call and return).
-            if (mayReachRecursion(call))
-                defs = all;
-            else if (isExtCall(call))
+            // Calls that may reach recursion get their Top-summary writes
+            // below, once the packs their callees modify are known.
+            if (isExtCall(call))
             {
-                // handleExtCall: any packed memory cell and the result.
+                // handleExtCall: the external model (AbsExtAPI) writes only
+                // through pointer arguments, so the packed cells of objects an
+                // argument may point to, and the result.
+                std::set<NodeID> bases;
+                for (const ValVar* argument : call->getActualParms())
+                    for (NodeID id : pointsTo->getPts(argument->getId()))
+                        bases.insert(svfir->getBaseObjVarID(id));
                 for (const auto& [variable, pack] : rules_.owners())
                     if (!adapter_.value(variable))
-                        defs.insert(pack);
+                    {
+                        const auto object = contentObjects_.find(variable);
+                        if (object == contentObjects_.end() || bases.count(svfir->getBaseObjVarID(object->second->getId())))
+                        {
+                            defs.insert(pack);
+                            externalWrites_[call].push_back(variable);
+                        }
+                    }
                 if (const auto* ret = call->getRetICFGNode())
                     if (const auto p = rules_.packOf(ret->getActualRet()))
                         defs.insert(*p);
@@ -95,6 +123,11 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
         {
             if (SVFUtil::isa<BranchStmt>(stmt) || SVFUtil::isa<PhiStmt>(stmt))
                 continue;
+            if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
+                for (NodeID id : pointsTo->getPts(load->getRHSVar()->getId()))
+                    if (const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(id)))
+                        if (const auto p = rules_.packOf(adapter_.contentVariable(*object)))
+                            loaded[node->getFun()].insert(*p);
             if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
             {
                 const auto& targets = pointsTo->getPts(store->getLHSVar()->getId());
@@ -138,9 +171,6 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
                 edgeWrites[edge] = std::move(edgeDefs);
             }
     }
-    ssa_ = std::make_unique<PackSSA>(*icfg, all, writes, edgeWrites);
-    for (const auto& connection : ssa_->connections())
-        interface_[connection.target].emplace_back(connection.source, connection.edge->getSrcNode());
     // Packs each function may modify, including through its callees.
     std::map<const FunObjVar*, PackSSA::PackSet> modified;
     std::map<const FunObjVar*, std::vector<const CallICFGNode*>> calls;
@@ -187,18 +217,73 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
                 if (found != modified.end())
                     mod.insert(found->second.begin(), found->second.end());
             }
+            if (recursiveReturns.count(call->getRetICFGNode()))
+            {
+                // Top summary (skipRecursionWithTop): the callees' writes and the result.
+                PackSSA::PackSet top = mod;
+                if (const auto p = rules_.packOf(call->getRetICFGNode()->getActualRet()))
+                    top.insert(*p);
+                writes[call].insert(top.begin(), top.end());
+                writes[call->getRetICFGNode()].insert(top.begin(), top.end());
+            }
         }
-    for (const auto& [location, variable] : adapter_.memoryLayout().cells())
-        contentObjects_[variable] = &adapter_.object(location);
+    // Scope of a function: packs it writes or loads, packs of its own values,
+    // and the scopes of its callees.
+    PackSSA::Scopes scopes;
+    for (const auto& [node, defs] : writes)
+        if (node->getFun())
+            scopes[node->getFun()].insert(defs.begin(), defs.end());
+    for (const auto& [edge, defs] : edgeWrites)
+        if (edge->getSrcNode()->getFun())
+            scopes[edge->getSrcNode()->getFun()].insert(defs.begin(), defs.end());
+    for (const auto& [fun, packs] : loaded)
+        if (fun)
+            scopes[fun].insert(packs.begin(), packs.end());
+    for (const auto& [variable, pack] : rules_.owners())
+        if (const ValVar* v = adapter_.value(variable))
+            if (const FunObjVar* fun = v->getFunction())
+                scopes[fun].insert(pack);
+    for (bool changed = true; changed;)
+    {
+        changed = false;
+        for (auto& [fun, callList] : calls)
+            for (const CallICFGNode* call : callList)
+                for (const FunObjVar* callee : callees(call))
+                {
+                    const auto it = scopes.find(callee);
+                    if (it == scopes.end() || callee == fun)
+                        continue;
+                    auto& mine = scopes[fun];
+                    const std::size_t before = mine.size();
+                    mine.insert(it->second.begin(), it->second.end());
+                    changed |= mine.size() != before;
+                }
+    }
+    PackSSA::NodeDefinitions returnInputs(modifiedAtReturn_.begin(), modifiedAtReturn_.end());
+    ssa_ = std::make_unique<PackSSA>(*icfg, all, writes, edgeWrites, scopes, returnInputs);
+    for (const auto& connection : ssa_->connections())
+        interface_[connection.target].emplace_back(connection.source, connection.edge->getSrcNode());
+    std::size_t scoped = 0;
+    for (const auto& [fun, packs] : scopes)
+        scoped += packs.size();
+    SVFUtil::outs() << "AE_RELATIONAL_SCOPE functions=" << scopes.size() << " scoped_packs=" << scoped
+                    << " packs=" << all.size() << '\n';
     SVFUtil::outs() << "AE_RELATIONAL_PACKSSA versions=" << ssa_->versions().size()
                     << " defining_nodes=" << definedNodes_ << '\n';
 }
 
 void FullSparseRelationalAbstractInterpretation::runOnModule()
 {
-    computePacks();
-    buildPackSSA();
+    {
+        Timer t(tSetup_);
+        computePacks();
+        buildPackSSA();
+    }
+    const auto start = std::chrono::steady_clock::now();
     Base::runOnModule();
+    const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    SVFUtil::outs() << "AE_RELATIONAL_TIME setup_s=" << tSetup_ << " run_s=" << total << " merge_s=" << tMerge_
+                    << " statement_s=" << tStatement_ << " read_s=" << tRead_ << " cycle_s=" << tCycle_ << '\n';
     std::size_t coordinates = 0;
     for (const auto& [version, pack] : values_)
     {
@@ -297,6 +382,7 @@ SVF::Interval FullSparseRelationalAbstractInterpretation::reduced(Variable varia
 SVF::Interval FullSparseRelationalAbstractInterpretation::getInterval(const ValVar* var, const ICFGNode* node)
 {
     const SVF::Interval native = Base::getInterval(var, node);
+    Timer timer(tRead_);
     if (!var || var->isPointer() || !adapter_.contains(*var))
         return native;
     return reduced(adapter_.variable(*var), native, node);
@@ -314,6 +400,7 @@ bool FullSparseRelationalAbstractInterpretation::mergeStatesFromPredecessors(con
 {
     if (!Base::mergeStatesFromPredecessors(node))
         return false;
+    Timer timer(tMerge_);
     // Edge versions: branch assumption, then the block's phi assignments.
     for (const ICFGEdge* incoming : node->getInEdges())
     {
@@ -430,6 +517,7 @@ std::optional<OctagonDomain> FullSparseRelationalAbstractInterpretation::interfa
 void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
 {
     Base::handleSVFStatement(stmt);
+    Timer timer(tStatement_);
     const ICFGNode* node = stmt->getICFGNode();
     if (!node || !hasAbsState(node))
         return;
@@ -570,6 +658,7 @@ bool FullSparseRelationalAbstractInterpretation::widenCycleState(const SVF::Abst
         const SVF::AbstractDomain& current, const ICFGCycleWTO* cycle)
 {
     const bool boxFixpoint = Base::widenCycleState(previous, current, cycle);
+    Timer timer(tCycle_);
     const ICFGNode* head = cycle->head()->getICFGNode();
     const Values before = snapshots_.count(&previous) ? snapshots_.at(&previous) : snapshotHead(head);
     const Values after = snapshots_.count(&current) ? snapshots_.at(&current) : snapshotHead(head);
@@ -591,6 +680,7 @@ bool FullSparseRelationalAbstractInterpretation::narrowCycleState(const SVF::Abs
         const SVF::AbstractDomain& current, const ICFGCycleWTO* cycle)
 {
     const bool boxFixpoint = Base::narrowCycleState(previous, current, cycle);
+    Timer timer(tCycle_);
     const ICFGNode* head = cycle->head()->getICFGNode();
     const Values before = snapshots_.count(&previous) ? snapshots_.at(&previous) : snapshotHead(head);
     const Values after = snapshots_.count(&current) ? snapshots_.at(&current) : snapshotHead(head);
@@ -613,10 +703,11 @@ void FullSparseRelationalAbstractInterpretation::handleExtCall(const CallICFGNod
     Base::handleExtCall(call);
     if (!hasAbsState(call))
         return;
-    // An external model may write any packed memory cell or the result.
-    for (const auto& [variable, pack] : rules_.owners())
-        if (!adapter_.value(variable))
-            if (OctagonDomain* written = writePack(call, pack))
+    // The external model writes the cells its arguments may point to and the result.
+    const auto cells = externalWrites_.find(call);
+    if (cells != externalWrites_.end())
+        for (const Variable variable : cells->second)
+            if (OctagonDomain* written = writePack(call, *rules_.packOf(variable)))
                 seed(*written, variable, call);
     if (const auto* result = call->getRetICFGNode() ? call->getRetICFGNode()->getActualRet() : nullptr)
         if (const auto p = rules_.packOf(result))

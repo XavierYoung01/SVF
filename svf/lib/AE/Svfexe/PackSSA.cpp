@@ -54,6 +54,8 @@ struct PackSSA::Impl
 
     const ICFG& graph;
     PackSet packs;
+    const Scopes* scopes = nullptr;
+    const NodeDefinitions* returnInputs = nullptr;
     NodeDefinitions nodeWrites;
     EdgeDefinitions edgeWrites;
     std::vector<Block> blocks;
@@ -69,14 +71,24 @@ struct PackSSA::Impl
     std::vector<Connection> connections;
 
     Impl(const ICFG& cfg, const PackSet& ps, const NodeDefinitions& nw,
-         const EdgeDefinitions& ew) : graph(cfg), packs(ps), nodeWrites(nw),
-        edgeWrites(ew)
+         const EdgeDefinitions& ew, const Scopes* sc = nullptr, const NodeDefinitions* ri = nullptr)
+        : graph(cfg), packs(ps), scopes(sc), returnInputs(ri), nodeWrites(nw), edgeWrites(ew)
     {
         buildGraph();
         buildDominance();
         placeDefinitions();
         rename();
         connect();
+    }
+
+    /// Packs tracked in a block: its function's scope, or all packs.
+    const PackSet& packsOf(const Block& block) const
+    {
+        static const PackSet none;
+        if (!scopes || !block.function)
+            return packs;
+        const auto found = scopes->find(block.function);
+        return found == scopes->end() ? none : found->second;
     }
 
     static std::size_t group(const FunObjVar* function)
@@ -284,8 +296,8 @@ struct PackSSA::Impl
 
     VersionID define(std::size_t block, PackID pack, Kind kind)
     {
-        if (!packs.count(pack)) throw std::logic_error("PackSSA: unknown pack in write set");
         const auto& b = blocks[block];
+        if (!packsOf(b).count(pack)) throw std::logic_error("PackSSA: unknown pack in write set");
         const auto id = versions.size();
         const ICFGNode* node = b.node ? b.node : b.edge ? b.edge->getSrcNode() : nullptr;
         versions.push_back({id, pack, kind, node, b.edge, {}, block});
@@ -303,7 +315,16 @@ struct PackSSA::Impl
             {
                 const auto kind = block.role == "formal-in" ? Kind::FormalIn :
                                   block.role == "actual-out" ? Kind::ActualOut : Kind::Root;
-                for (auto pack : packs) block.input.emplace(pack, define(block.id, pack, kind));
+                if (returnInputs && block.role == "actual-out")
+                {
+                    const auto found = returnInputs->find(block.node);
+                    if (found != returnInputs->end())
+                        for (auto pack : found->second)
+                            if (packsOf(block).count(pack))
+                                block.input.emplace(pack, define(block.id, pack, kind));
+                }
+                else
+                    for (auto pack : packsOf(block)) block.input.emplace(pack, define(block.id, pack, kind));
             }
             if (block.node)
             {
@@ -320,23 +341,24 @@ struct PackSSA::Impl
                         block.output.emplace(pack, define(block.id, pack, Kind::Edge));
             }
         }
-        for (auto pack : packs)
+        std::map<PackID, std::vector<std::size_t>> defining;
+        for (const auto& block : blocks)
         {
-            std::deque<std::size_t> work;
-            std::set<std::size_t> queued;
-            for (const auto& block : blocks)
-                if (block.input.count(pack) || block.output.count(pack))
-                {
-                    queued.insert(block.id);
-                    work.push_back(block.id);
-                }
+            for (const auto& def : block.input) defining[def.first].push_back(block.id);
+            for (const auto& def : block.output)
+                if (!block.input.count(def.first)) defining[def.first].push_back(block.id);
+        }
+        for (const auto& [pack, sites] : defining)
+        {
+            std::deque<std::size_t> work(sites.begin(), sites.end());
+            std::set<std::size_t> queued(sites.begin(), sites.end());
             while (!work.empty())
             {
                 const auto block = work.front();
                 work.pop_front();
                 for (auto join : frontiers[block])
                 {
-                    if (blocks[join].input.count(pack)) continue;
+                    if (blocks[join].input.count(pack) || !packsOf(blocks[join]).count(pack)) continue;
                     blocks[join].input.emplace(pack, define(join, pack, Kind::Phi));
                     if (queued.insert(join).second) work.push_back(join);
                 }
@@ -363,14 +385,14 @@ struct PackSSA::Impl
                 }
                 for (const auto& def : block.input) stacks[def.first].push_back(def.second);
                 if (block.role != "super")
-                    for (auto pack : packs)
+                    for (auto pack : packsOf(block))
                     {
                         if (stacks[pack].empty()) throw std::logic_error("PackSSA: missing incoming definition");
                         block.before.emplace(pack, stacks[pack].back());
                     }
                 for (const auto& def : block.output) stacks[def.first].push_back(def.second);
                 if (block.role != "super")
-                    for (auto pack : packs) block.after.emplace(pack, stacks[pack].back());
+                    for (auto pack : packsOf(block)) block.after.emplace(pack, stacks[pack].back());
                 for (auto arcID : block.outgoing)
                 {
                     const auto& arc = arcs[arcID];
@@ -407,8 +429,12 @@ struct PackSSA::Impl
                     edgeRoutes.emplace(intra, middle == edgeBlocks.end() ? source.after : blocks[middle->second].after);
                 }
                 else if (SVFUtil::isa<CallCFGEdge>(edge) || SVFUtil::isa<RetCFGEdge>(edge))
-                    for (auto pack : packs)
-                        connections.push_back({edge, pack, source.after.at(pack), target.input.at(pack)});
+                    for (const auto& [pack, input] : target.input)
+                    {
+                        const auto from = source.after.find(pack);
+                        if (from != source.after.end())
+                            connections.push_back({edge, pack, from->second, input});
+                    }
             }
     }
 
@@ -450,9 +476,10 @@ void PackSSA::Impl::verify() const
     for (const auto& block : blocks)
     {
         if (block.role == "super") continue;
-        require(block.before.size() == packs.size() && block.after.size() == packs.size(),
+        const auto& tracked = packsOf(block);
+        require(block.before.size() == tracked.size() && block.after.size() == tracked.size(),
                 "PackSSA: incomplete pack routes");
-        for (auto pack : packs)
+        for (auto pack : tracked)
         {
             const auto before = block.before.at(pack);
             const auto after = block.after.at(pack);
@@ -613,6 +640,13 @@ void PackSSA::Impl::dump(std::ostream& out) const
 PackSSA::PackSSA(const ICFG& graph, const PackSet& packs,
                  const NodeDefinitions& nodes, const EdgeDefinitions& edges)
     : impl_(std::make_unique<Impl>(graph, packs, nodes, edges))
+{
+    verify();
+}
+
+PackSSA::PackSSA(const ICFG& graph, const PackSet& packs, const NodeDefinitions& nodes,
+                 const EdgeDefinitions& edges, const Scopes& scopes, const NodeDefinitions& returnInputs)
+    : impl_(std::make_unique<Impl>(graph, packs, nodes, edges, &scopes, &returnInputs))
 {
     verify();
 }

@@ -44,6 +44,8 @@ public:
     using Routes = std::map<PackID, VersionID>;
     using NodeDefinitions = std::map<const ICFGNode*, PackSet>;
     using EdgeDefinitions = std::map<const IntraCFGEdge*, PackSet>;
+    /// Packs tracked inside each function; the global node tracks all packs.
+    using Scopes = std::map<const FunObjVar*, PackSet>;
     static constexpr VersionID InvalidVersion =
         std::numeric_limits<VersionID>::max();
 
@@ -82,6 +84,13 @@ public:
 
     PackSSA(const ICFG& graph, const PackSet& packs,
             const NodeDefinitions& nodes, const EdgeDefinitions& edges);
+    /// Scoped form: blocks of a function carry versions only for the packs in
+    /// its scope; interface inputs and connections exist only for those packs.
+    /// returnInputs: per return node, the packs taking an actual-out input
+    /// (the callee may modify them); other packs reach the return from the
+    /// call node through the summary arc.
+    PackSSA(const ICFG& graph, const PackSet& packs, const NodeDefinitions& nodes,
+            const EdgeDefinitions& edges, const Scopes& scopes, const NodeDefinitions& returnInputs);
     ~PackSSA();
     PackSSA(const PackSSA&) = delete;
     PackSSA& operator=(const PackSSA&) = delete;
