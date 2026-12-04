@@ -1,0 +1,6 @@
+program	stable	expected	note
+probe	main|b3|n0|node	May	i <= 20 after while(i<n) with nondet n
+probe	main|b5|n0|node	May	k <= 20; Safe here was the T-111 false Safe
+probe2	main|b5|n0|node	May	k > 20 inside the second loop is not implied
+probe2	main|b8|n0|node	May	i <= 20 after the first loop
+probe3	main|b5|n0|node	May	k > 1000 inside an unbounded loop
