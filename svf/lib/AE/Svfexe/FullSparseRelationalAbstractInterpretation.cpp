@@ -1,11 +1,13 @@
 //===- FullSparseRelationalAbstractInterpretation.cpp -- Sparse packed Octagon
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// T-107 N5, version 1. Pack-SSA definitions: every non-intra node (calls,
-// entries, exits, returns) defines all packs, as the earlier executor did;
-// intra nodes define the packs of their statement targets and of their store
-// targets (Andersen points-to); intra edges define the packs of their branch
-// condition and of the phis of their target block.
+// T-107 N5. Pack-SSA definitions: a node defines the packs of its statement
+// targets and of its store targets (Andersen points-to); an external call
+// defines the packed memory cells and its result; a call that may reach a
+// recursive function, and its return, define all packs (Top recursion
+// summary). Intra edges define the packs of their branch condition and of the
+// phis of their target block. Function entries and returns also carry every
+// pack as an interface input (PackSSA formal-in/actual-out).
 #include "AE/Svfexe/FullSparseRelationalAbstractInterpretation.h"
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/DuetPacking.h"
@@ -47,44 +49,79 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
     auto* pointsTo = preAnalysis->getPointerAnalysis();
     PackSSA::NodeDefinitions writes;
     PackSSA::EdgeDefinitions edgeWrites;
+    // A call may get the Top recursion summary (handleLoopOrRecursion) when a
+    // possible callee is recursive; calls inside recursive functions likewise.
+    auto mayReachRecursion = [&](const CallICFGNode* call)
+    {
+        if (isRecursiveFun(call->getCaller()))
+            return true;
+        if (const FunObjVar* callee = call->getCalledFunction())
+            return isRecursiveFun(callee);
+        if (callGraph->hasIndCSCallees(call))
+            for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
+                if (isRecursiveFun(callee))
+                    return true;
+        return false;
+    };
+    std::set<const ICFGNode*> recursiveReturns;
+    for (auto it = icfg->begin(); it != icfg->end(); ++it)
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
+            if (mayReachRecursion(call))
+                recursiveReturns.insert(call->getRetICFGNode());
     for (auto it = icfg->begin(); it != icfg->end(); ++it)
     {
         const ICFGNode* node = it->second;
         PackSSA::PackSet defs;
-        if (!SVFUtil::isa<IntraICFGNode>(node))
+        if (recursiveReturns.count(node))
             defs = all;
-        else
-            for (const SVFStmt* stmt : node->getSVFStmts())
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+        {
+            // Recursive call sites may be skipped with a Top summary that can
+            // change any pack (skipRecursionWithTop writes at call and return).
+            if (mayReachRecursion(call))
+                defs = all;
+            else if (isExtCall(call))
             {
-                if (SVFUtil::isa<BranchStmt>(stmt) || SVFUtil::isa<PhiStmt>(stmt))
-                    continue;
-                if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
+                // handleExtCall: any packed memory cell and the result.
+                for (const auto& [variable, pack] : rules_.owners())
+                    if (!adapter_.value(variable))
+                        defs.insert(pack);
+                if (const auto* ret = call->getRetICFGNode())
+                    if (const auto p = rules_.packOf(ret->getActualRet()))
+                        defs.insert(*p);
+            }
+        }
+        for (const SVFStmt* stmt : node->getSVFStmts())
+        {
+            if (SVFUtil::isa<BranchStmt>(stmt) || SVFUtil::isa<PhiStmt>(stmt))
+                continue;
+            if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
+            {
+                const auto& targets = pointsTo->getPts(store->getLHSVar()->getId());
+                if (targets.empty() || targets.test(PAG::BlackHole))
                 {
-                    const auto& targets = pointsTo->getPts(store->getLHSVar()->getId());
-                    if (targets.empty() || targets.test(PAG::BlackHole))
-                    {
-                        // An unknown target may be any packed memory cell.
-                        for (const auto& [variable, pack] : rules_.owners())
-                            if (!adapter_.value(variable))
-                                defs.insert(pack);
-                        continue;
-                    }
-                    for (NodeID id : targets)
-                        if (const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(id)))
-                            if (const auto p = rules_.packOf(adapter_.contentVariable(*object)))
-                                defs.insert(*p);
+                    // An unknown target may be any packed memory cell.
+                    for (const auto& [variable, pack] : rules_.owners())
+                        if (!adapter_.value(variable))
+                            defs.insert(pack);
                     continue;
                 }
-                const SVFVar* target = nullptr;
-                if (const auto* assign = SVFUtil::dyn_cast<AssignStmt>(stmt))
-                    target = assign->getLHSVar();
-                else if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(stmt))
-                    target = multi->getRes();
-                else if (const auto* unary = SVFUtil::dyn_cast<UnaryOPStmt>(stmt))
-                    target = unary->getRes();
-                if (const auto p = rules_.packOf(target))
-                    defs.insert(*p);
+                for (NodeID id : targets)
+                    if (const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(id)))
+                        if (const auto p = rules_.packOf(adapter_.contentVariable(*object)))
+                            defs.insert(*p);
+                continue;
             }
+            const SVFVar* target = nullptr;
+            if (const auto* assign = SVFUtil::dyn_cast<AssignStmt>(stmt))
+                target = assign->getLHSVar();
+            else if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(stmt))
+                target = multi->getRes();
+            else if (const auto* unary = SVFUtil::dyn_cast<UnaryOPStmt>(stmt))
+                target = unary->getRes();
+            if (const auto p = rules_.packOf(target))
+                defs.insert(*p);
+        }
         definedNodes_ += !defs.empty();
         writes[node] = std::move(defs);
         for (const ICFGEdge* incoming : node->getInEdges())
