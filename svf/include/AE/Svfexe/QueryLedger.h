@@ -33,14 +33,14 @@ public:
     void write() const;
     /// Start a new analysis pass: a query visited again takes the new pass's
     /// outcome; a query not visited again keeps its earlier outcome.
-    /// Only queries in resettable (node, statement) may change outcome; all
-    /// others keep the union of their outcomes over the passes.
-    void beginPass(std::set<std::pair<unsigned, unsigned>> resettable)
+    using Key = std::tuple<unsigned, unsigned, std::string>;
+    /// Only queries in resettable (node, statement, kind) may change outcome;
+    /// all others keep their outcome from the earlier passes.
+    void beginPass(std::set<Key> resettable)
     {
         ++pass_;
         resettable_ = std::move(resettable);
     }
-    using Key = std::tuple<unsigned, unsigned, std::string>;
     /// Queries alarmed so far (node, statement, kind).
     std::vector<Key> alarmed() const;
 
@@ -50,7 +50,7 @@ private:
     /// Pass in which a query was first visited.
     std::map<Key, unsigned> firstPass_;
     unsigned pass_ = 0;
-    std::set<std::pair<unsigned, unsigned>> resettable_;
+    std::set<Key> resettable_;
     std::map<Key, std::string> sites_;
 };
 }

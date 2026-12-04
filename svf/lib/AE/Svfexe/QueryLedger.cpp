@@ -63,7 +63,7 @@ void QueryLedger::visit(const ICFGNode* node, const SVFStmt* stmt, const char* k
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
     firstPass_.emplace(key, pass_);
     auto& pass = passOf_[key];
-    if (pass != pass_ && resettable_.count({std::get<0>(key), std::get<1>(key)}))
+    if (pass != pass_ && resettable_.count(key))
         queries_[key] = false;
     else
         queries_.emplace(key, false);
@@ -82,7 +82,7 @@ void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* k
     // earlier pass, so transient states of the refining pass cannot add alarms.
     const auto first = firstPass_.find(key);
     if (first != firstPass_.end() && first->second < pass_ &&
-            !resettable_.count({std::get<0>(key), std::get<1>(key)}))
+            !resettable_.count(key))
         return;
     firstPass_.emplace(key, pass_);
     passOf_[key] = pass_;

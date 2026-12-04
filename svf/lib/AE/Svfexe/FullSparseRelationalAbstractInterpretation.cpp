@@ -76,7 +76,10 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
         {
             ++rows;
             if (kind != "null-dereference")
+            {
                 queries.emplace(node, statement);
+                demandedKeys_.emplace(node, statement, kind);
+            }
         }
     std::ifstream in;
     if (!RelationalOptions::Integrated())
@@ -101,7 +104,10 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
         ++rows;
         // Null dereferences are pointer facts; Octagon packs cannot decide them.
         if (outcome == "May" && kind != "null-dereference")
+        {
             queries.emplace(std::stoul(node), std::stoul(statement));
+            demandedKeys_.emplace(std::stoul(node), std::stoul(statement), kind);
+        }
     }
     // Numeric values a query reads: its operands, and the GEP offsets (through
     // copies, phis and GEP chains) of the pointers it reads.
@@ -175,6 +181,34 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
             else if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(definition))
                 for (const auto* source : phi->getOpndVars())
                     operand(source);
+        }
+    }
+    // A numeric operand that is a comparison result or a cast (svf_assert(x == y)
+    // reads the comparison) demands the values compared or cast.
+    std::vector<const SVFVar*> numeric(values.begin(), values.end());
+    std::set<const SVFVar*> walked;
+    while (!numeric.empty())
+    {
+        const SVFVar* v = numeric.back();
+        numeric.pop_back();
+        if (!walked.insert(v).second)
+            continue;
+        for (const auto* definition : v->getInEdges())
+        {
+            std::vector<const SVFVar*> sources;
+            if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(definition))
+                for (const auto* source : cmp->getOpndVars())
+                    sources.push_back(source);
+            else if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(definition))
+                sources.push_back(copy->getRHSVar());
+            for (const SVFVar* source : sources)
+            {
+                const auto* value = source ? SVFUtil::dyn_cast<ValVar>(source) : nullptr;
+                if (!value || value->isPointer())
+                    continue;
+                values.insert(value);
+                numeric.push_back(value);
+            }
         }
     }
     std::set<Variable> demand;
@@ -470,11 +504,28 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
                     if (const FunObjVar* caller = edge->getSrcNode()->getFun())
                         pending.push_back(caller);
         }
-        std::set<std::pair<unsigned, unsigned>> resettable;
-        for (const auto& [nodeId, statementId] : demandedQueries_)
-            resettable.emplace(nodeId, statementId);
-        QueryLedger::instance().beginPass(std::move(resettable));
-        SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED forced_functions=" << forcedFunctions_.size() << '\n';
+        QueryLedger::instance().beginPass(demandedKeys_);
+        // Forced functions restart from bottom, as in the eager run: a cycle
+        // whose head already holds the pass-1 fixpoint would otherwise count
+        // as converged before the packs (and the Box values they reduce) grow.
+        std::size_t forgotten = 0;
+        for (const auto& [id, node] : *icfg)
+        {
+            if (!node->getFun() || !forcedFunctions_.count(node->getFun()))
+                continue;
+            const auto trace = abstractTrace_.find(node);
+            if (trace != abstractTrace_.end())
+            {
+                // Clears the memory-definition support and defined values too.
+                Base::installComponentInput(node, ComponentInput{trace->second, {}, {}, false});
+                abstractTrace_.erase(node);
+                ++forgotten;
+            }
+            definedValues_.erase(node);
+            preIterationInputs_.erase(node);
+        }
+        SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED forced_functions=" << forcedFunctions_.size()
+                        << " forgotten_nodes=" << forgotten << '\n';
         integratedPass2_ = true;
         Base::runOnModule();
         SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED pass1_s=" << pass1 << '\n';

@@ -21,6 +21,8 @@
 #include <optional>
 #include <memory>
 #include <set>
+#include <string>
+#include <tuple>
 #include <vector>
 
 namespace SVF
@@ -95,6 +97,8 @@ private:
     /// Integrated mode: the demanded Box-May queries, and the functions that
     /// hold them or call them (transitively), which never skip in pass 2.
     std::set<std::pair<NodeID, NodeID>> demandedQueries_;
+    /// The demanded queries with their kind (the ledger may reset only these).
+    std::set<std::tuple<unsigned, unsigned, std::string>> demandedKeys_;
     std::set<const FunObjVar*> forcedFunctions_;
     void resetPackState();
     void buildPackSSA();

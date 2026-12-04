@@ -27,6 +27,7 @@
 //
 //
 #include "AE/Svfexe/AbsExtAPI.h"
+#include "AE/Svfexe/QueryLedger.h"
 
 #include <cmath>
 #include "AE/Svfexe/AbstractInterpretation.h"
@@ -98,6 +99,7 @@ void AbsExtAPI::initExtFunMap()
     auto sse_svf_assert = [this](const CallICFGNode* callNode)
     {
         checkpoints.erase(callNode);
+        QueryLedger::instance().visit(callNode, nullptr, "assert");
         if (ae->getInterval(callNode->getArgument(0), callNode) == SVF::Interval::singleton(SVF::Rational(1)))
         {
             SVFUtil::errs() << SVFUtil::sucMsg(
@@ -105,6 +107,7 @@ void AbsExtAPI::initExtFunMap()
         }
         else
         {
+            QueryLedger::instance().alarm(callNode, nullptr, "assert");
             SVFUtil::errs()
                     << SVFUtil::errMsg("Assertion failure, this svf_assert cannot "
                                "be verified!!\n")
