@@ -20,6 +20,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <functional>
 
 namespace
 {
@@ -439,14 +441,27 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
     }
     const ICFGNode* current = current_;
     auto input = Base::probeComponentInput(node);
+    // The memoization key: the head's merged edge and input versions, and
+    // every version the component reads from outside it.
+    std::vector<PackSSA::VersionID> keys;
     Values packs;
     if (input)
+    {
+        for (const ICFGEdge* incoming : node->getInEdges())
+            if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming))
+                for (const auto& [pack, version] : ssa_->edgeDefinitions(edge))
+                    keys.push_back(version);
         for (const auto& [pack, version] : ssa_->inputDefinitions(node))
+            keys.push_back(version);
+        const auto& reads = componentReads(node);
+        keys.insert(keys.end(), reads.begin(), reads.end());
+        for (const auto version : keys)
         {
             const auto it = values_.find(version);
             if (it != values_.end())
                 packs.emplace(version, it->second);
         }
+    }
     for (const auto version : absent)
         values_.erase(version);
     for (auto& [version, value] : saved)
@@ -459,7 +474,7 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
     const auto previous = componentPackInputs_.find(node);
     bool covered = previous != componentPackInputs_.end();
     if (covered)
-        for (const auto& [pack, version] : ssa_->inputDefinitions(node))
+        for (const auto version : keys)
         {
             const auto now = packs.find(version);
             const auto old = previous->second.find(version);
@@ -475,6 +490,102 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
         return input;
     componentPackInputs_[node] = std::move(packs);
     return std::nullopt;
+}
+
+const std::vector<PackSSA::VersionID>& FullSparseRelationalAbstractInterpretation::componentReads(const ICFGNode* head)
+{
+    const auto found = componentReads_.find(head);
+    if (found != componentReads_.end())
+        return found->second;
+    const auto& versions = ssa_->versions();
+    auto readsOf = [&](const std::set<const ICFGNode*>& nodes)
+    {
+        auto inside = [&](PackSSA::VersionID v)
+        {
+            const auto& d = versions.at(v);
+            const ICFGNode* at = d.edge ? d.edge->getDstNode() : d.node;
+            return at && nodes.count(at);
+        };
+        std::set<PackSSA::VersionID> reads;
+        auto add = [&](PackSSA::VersionID v)
+        {
+            if (v != PackSSA::InvalidVersion && !inside(v))
+                reads.insert(v);
+        };
+        for (const ICFGNode* n : nodes)
+        {
+            for (const auto& [pack, v] : ssa_->before(n))
+                add(v);
+            for (const ICFGEdge* incoming : n->getInEdges())
+                if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming))
+                {
+                    const auto& after = ssa_->after(edge->getSrcNode());
+                    for (const auto& [pack, v] : ssa_->edgeDefinitions(edge))
+                    {
+                        (void)v;
+                        const auto it = after.find(pack);
+                        if (it != after.end())
+                            add(it->second);
+                    }
+                }
+            for (const auto& [pack, v] : ssa_->inputDefinitions(n))
+            {
+                for (const auto& operand : versions.at(v).operands)
+                    add(operand.version);
+                const auto sources = interface_.find(v);
+                if (sources != interface_.end())
+                    for (const auto& [source, from] : sources->second)
+                        add(source);
+                if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(n))
+                {
+                    const auto& after = ssa_->after(ret->getCallICFGNode());
+                    const auto it = after.find(pack);
+                    if (it != after.end())
+                        add(it->second);
+                }
+                if (SVFUtil::isa<FunEntryICFGNode>(n))
+                {
+                    const auto& global = ssa_->after(icfg->getGlobalICFGNode());
+                    const auto it = global.find(pack);
+                    if (it != global.end())
+                        add(it->second);
+                }
+            }
+        }
+        return std::vector<PackSSA::VersionID>(reads.begin(), reads.end());
+    };
+    const auto wto = preAnalysis->getFuncToWTO().find(head->getFun());
+    if (wto != preAnalysis->getFuncToWTO().end())
+    {
+        std::function<void(const ICFGWTOComp*)> visit = [&](const ICFGWTOComp* comp)
+        {
+            std::set<const ICFGNode*> nodes;
+            std::vector<const ICFGWTOComp*> pending{comp};
+            while (!pending.empty())
+            {
+                const ICFGWTOComp* next = pending.back();
+                pending.pop_back();
+                if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(next))
+                    nodes.insert(single->getICFGNode());
+                else
+                {
+                    const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(next);
+                    nodes.insert(cycle->head()->getICFGNode());
+                    for (const auto* child : cycle->getWTOComponents())
+                        pending.push_back(child);
+                }
+            }
+            const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+            const ICFGNode* h = single ? single->getICFGNode() : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+            componentReads_[h] = readsOf(nodes);
+            if (!single)
+                for (const auto* child : SVFUtil::cast<ICFGCycleWTO>(comp)->getWTOComponents())
+                    visit(child);
+        };
+        for (const auto* comp : wto->second->getWTOComponents())
+            visit(comp);
+    }
+    return componentReads_[head];
 }
 
 void FullSparseRelationalAbstractInterpretation::installComponentInput(const ICFGNode* node, ComponentInput input)
@@ -630,6 +741,36 @@ void FullSparseRelationalAbstractInterpretation::postCheck()
                                 << " version=" << version << " vkind=" << static_cast<int>(v.kind)
                                 << " pack=" << v.pack << " stored=" << (old == stored.end() ? "top" : old->second.toString())
                                 << " now=" << (now == values_.end() ? "top" : now->second.toString()) << '\n';
+                if (std::getenv("AE_RELATIONAL_POST_DEBUG"))
+                {
+                    SVFUtil::errs() << "  DEBUG node " << node->toString() << '\n';
+                    const auto& before = ssa_->before(node);
+                    const auto b = before.find(v.pack);
+                    if (b != before.end())
+                    {
+                        const auto sv = stored.find(b->second);
+                        SVFUtil::errs() << "  DEBUG before=" << b->second << " kind="
+                                        << static_cast<int>(ssa_->versions().at(b->second).kind) << " value="
+                                        << (sv == stored.end() ? "top" : sv->second.toString()) << '\n';
+                    }
+                    for (const auto& operand : v.operands)
+                    {
+                        const auto sv = stored.find(operand.version);
+                        SVFUtil::errs() << "  DEBUG operand=" << operand.version << " pred="
+                                        << (operand.predecessor ? std::to_string(operand.predecessor->getId()) : "-")
+                                        << " has=" << (operand.predecessor ? hasAbsState(operand.predecessor) : 1)
+                                        << " value=" << (sv == stored.end() ? "top" : sv->second.toString()) << '\n';
+                    }
+                    const auto src = interface_.find(version);
+                    if (src != interface_.end())
+                        for (const auto& [source, from] : src->second)
+                        {
+                            const auto sv = stored.find(source);
+                            SVFUtil::errs() << "  DEBUG source=" << source << " from=" << from->getId()
+                                            << " has=" << hasAbsState(from)
+                                            << " value=" << (sv == stored.end() ? "top" : sv->second.toString()) << '\n';
+                        }
+                }
                 if (failed == 1)
                 {
                     SVFUtil::errs() << "AE_RELATIONAL_POST_NODE " << node->toString() << '\n';

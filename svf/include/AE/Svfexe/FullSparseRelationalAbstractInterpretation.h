@@ -81,6 +81,10 @@ private:
     std::vector<PackSSA::VersionID> mergeVersions(const ICFGNode* node) const;
     /// Pack inputs of a component head at its last executed visit.
     std::map<const ICFGNode*, Values> componentPackInputs_;
+    /// Pack versions a WTO component (by head) reads that are defined outside
+    /// it; memoization must compare them as well as the head's own inputs.
+    std::map<const ICFGNode*, std::vector<PackSSA::VersionID>> componentReads_;
+    const std::vector<PackSSA::VersionID>& componentReads(const ICFGNode* head);
     void buildPackSSA();
     const OctagonDomain* value(PackSSA::VersionID version) const;
     /// The pack version a read at node sees.
