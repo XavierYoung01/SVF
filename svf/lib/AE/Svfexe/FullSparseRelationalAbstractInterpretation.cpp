@@ -282,8 +282,11 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
     const auto start = std::chrono::steady_clock::now();
     Base::runOnModule();
     const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (RelationalOptions::PostCheck())
+        postCheck();
     SVFUtil::outs() << "AE_RELATIONAL_TIME setup_s=" << tSetup_ << " run_s=" << total << " merge_s=" << tMerge_
-                    << " statement_s=" << tStatement_ << " read_s=" << tRead_ << " cycle_s=" << tCycle_ << '\n';
+                    << " statement_s=" << tStatement_ << " read_s=" << tRead_ << " cycle_s=" << tCycle_
+                    << " nondecreasing_narrow=" << nonDecreasingNarrow_ << '\n';
     std::size_t coordinates = 0;
     for (const auto& [version, pack] : values_)
     {
@@ -400,6 +403,88 @@ bool FullSparseRelationalAbstractInterpretation::mergeStatesFromPredecessors(con
 {
     if (!Base::mergeStatesFromPredecessors(node))
         return false;
+    mergePacks(node);
+    return true;
+}
+
+std::vector<PackSSA::VersionID> FullSparseRelationalAbstractInterpretation::mergeVersions(const ICFGNode* node) const
+{
+    std::vector<PackSSA::VersionID> versions;
+    for (const ICFGEdge* incoming : node->getInEdges())
+        if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming))
+            for (const auto& [pack, version] : ssa_->edgeDefinitions(edge))
+                versions.push_back(version);
+    for (const auto& [pack, version] : ssa_->inputDefinitions(node))
+        versions.push_back(version);
+    for (const auto& [pack, version] : ssa_->outputDefinitions(node))
+        versions.push_back(version);
+    return versions;
+}
+
+std::optional<AbstractInterpretation::ComponentInput>
+FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* node)
+{
+    // The native probe merges (through mergeStatesFromPredecessors) and then
+    // restores its own state; restore the pack versions the merge wrote too.
+    Values saved;
+    std::vector<PackSSA::VersionID> absent;
+    const auto touched = mergeVersions(node);
+    for (const auto version : touched)
+    {
+        const auto it = values_.find(version);
+        if (it == values_.end())
+            absent.push_back(version);
+        else
+            saved.emplace(version, it->second);
+    }
+    const ICFGNode* current = current_;
+    auto input = Base::probeComponentInput(node);
+    Values packs;
+    if (input)
+        for (const auto& [pack, version] : ssa_->inputDefinitions(node))
+        {
+            const auto it = values_.find(version);
+            if (it != values_.end())
+                packs.emplace(version, it->second);
+        }
+    for (const auto version : absent)
+        values_.erase(version);
+    for (auto& [version, value] : saved)
+        values_.insert_or_assign(version, std::move(value));
+    current_ = current;
+    if (!input)
+        return input;
+    // Covered only if every pack input is below the last executed visit's
+    // (a missing value is Top); otherwise run the component.
+    const auto previous = componentPackInputs_.find(node);
+    bool covered = previous != componentPackInputs_.end();
+    if (covered)
+        for (const auto& [pack, version] : ssa_->inputDefinitions(node))
+        {
+            const auto now = packs.find(version);
+            const auto old = previous->second.find(version);
+            if (old == previous->second.end())
+                continue;
+            if (now == packs.end() || now->second.isSubsetOf(old->second) != CheckResult::True)
+            {
+                covered = false;
+                break;
+            }
+        }
+    if (covered)
+        return input;
+    componentPackInputs_[node] = std::move(packs);
+    return std::nullopt;
+}
+
+void FullSparseRelationalAbstractInterpretation::installComponentInput(const ICFGNode* node, ComponentInput input)
+{
+    Base::installComponentInput(node, std::move(input));
+    mergePacks(node);
+}
+
+void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node)
+{
     Timer timer(tMerge_);
     // Edge versions: branch assumption, then the block's phi assignments.
     for (const ICFGEdge* incoming : node->getInEdges())
@@ -469,7 +554,101 @@ bool FullSparseRelationalAbstractInterpretation::mergeStatesFromPredecessors(con
             values_.erase(version);
     }
     beginVisit(node);
-    return true;
+}
+
+void FullSparseRelationalAbstractInterpretation::postCheck()
+{
+    // Re-execute each analysed node once from the stored versions, with the
+    // detectors detached, and require every recomputed version (edge, input
+    // and output definitions of the node) to be below the stored one. Stored
+    // values are restored after each node, so every check reads fixpoint inputs.
+    auto detached = std::move(detectors);
+    detectors.clear();
+    const Values stored = values_;
+    // The native engine analyses a callee once per call site and keeps the
+    // last visit's values, so only functions with one context (at most one
+    // call site, not recursive) have stored values that a joined re-execution
+    // can be compared with; the others are counted as multi-context.
+    std::size_t nodes = 0, checked = 0, failed = 0, multiContext = 0;
+    for (auto it = icfg->begin(); it != icfg->end(); ++it)
+    {
+        const ICFGNode* node = it->second;
+        if (!hasAbsState(node))
+            continue;
+        auto multi = [&](const FunObjVar* fun)
+        {
+            const ICFGNode* entry = fun ? icfg->getFunEntryICFGNode(fun) : nullptr;
+            return fun && (isRecursiveFun(fun) || (entry && entry->getInEdges().size() > 1));
+        };
+        bool skip = multi(node->getFun());
+        // A return reads its callees' exits, which hold their last visit.
+        if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+            for (const ICFGEdge* edge : ret->getInEdges())
+                if (SVFUtil::isa<RetCFGEdge>(edge))
+                    skip |= multi(edge->getSrcNode()->getFun());
+        if (skip)
+        {
+            ++multiContext;
+            continue;
+        }
+        current_ = nullptr;
+        if (!mergeStatesFromPredecessors(node))
+            continue;
+        ++nodes;
+        for (const SVFStmt* stmt : node->getSVFStmts())
+            handleSVFStatement(stmt);
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+            if (isExtCall(call))
+                handleExtCall(call);
+        std::vector<PackSSA::VersionID> touched;
+        for (const auto& [pack, version] : ssa_->outputDefinitions(node))
+            touched.push_back(version);
+        for (const auto& [pack, version] : ssa_->inputDefinitions(node))
+            touched.push_back(version);
+        for (const ICFGEdge* incoming : node->getInEdges())
+            if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming))
+                for (const auto& [pack, version] : ssa_->edgeDefinitions(edge))
+                    touched.push_back(version);
+        for (const PackSSA::VersionID version : touched)
+        {
+            ++checked;
+            const auto now = values_.find(version);
+            const auto old = stored.find(version);
+            // A missing value is Top.
+            const bool below = old == stored.end() ? true
+                               : now == values_.end() ? old->second.isTop()
+                               : now->second.isSubsetOf(old->second) == CheckResult::True;
+            if (!below && failed++ < 20)
+            {
+                const auto& v = ssa_->versions().at(version);
+                std::size_t callers = 0;
+                if (const FunObjVar* fun = node->getFun())
+                    if (const ICFGNode* entry = icfg->getFunEntryICFGNode(fun))
+                        callers = entry->getInEdges().size();
+                SVFUtil::errs() << "AE_RELATIONAL_POST_FAIL node=" << node->getId() << " kind=" << node->getNodeKind()
+                                << " fun=" << (node->getFun() ? node->getFun()->getName() : "-") << " callers=" << callers
+                                << " version=" << version << " vkind=" << static_cast<int>(v.kind)
+                                << " pack=" << v.pack << " stored=" << (old == stored.end() ? "top" : old->second.toString())
+                                << " now=" << (now == values_.end() ? "top" : now->second.toString()) << '\n';
+                if (failed == 1)
+                {
+                    SVFUtil::errs() << "AE_RELATIONAL_POST_NODE " << node->toString() << '\n';
+                    if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+                        SVFUtil::errs() << "AE_RELATIONAL_POST_CALL ext=" << isExtCall(call) << " recursion_ret="
+                                        << recursiveReturns_.count(call->getRetICFGNode()) << " external_cells="
+                                        << (externalWrites_.count(call) ? externalWrites_.at(call).size() : 0) << '\n';
+                }
+            }
+            if (old == stored.end())
+                values_.erase(version);
+            else
+                values_.insert_or_assign(version, old->second);
+        }
+    }
+    current_ = nullptr;
+    detectors = std::move(detached);
+    SVFUtil::outs() << "AE_RELATIONAL_POST nodes=" << nodes << " checked=" << checked << " failed=" << failed
+                    << " multi_context_nodes=" << multiContext << '\n';
 }
 
 std::optional<OctagonDomain> FullSparseRelationalAbstractInterpretation::interfaceValue(
@@ -685,12 +864,24 @@ bool FullSparseRelationalAbstractInterpretation::narrowCycleState(const SVF::Abs
     const Values before = snapshots_.count(&previous) ? snapshots_.at(&previous) : snapshotHead(head);
     const Values after = snapshots_.count(&current) ? snapshots_.at(&current) : snapshotHead(head);
     Values narrowed;
+    bool decreasing = true;
     for (const auto& [version, pack] : after)
     {
         const auto it = before.find(version);
-        narrowed.emplace(version, it == before.end() ? pack : it->second.narrow(pack));
+        if (it == before.end())
+            narrowed.emplace(version, pack);
+        else if (pack.isSubsetOf(it->second) == CheckResult::True)
+            narrowed.emplace(version, it->second.narrow(pack));
+        else
+        {
+            // Narrowing is sound only on a decreasing sequence; otherwise keep
+            // the join and continue iterating.
+            narrowed.emplace(version, it->second.join(pack));
+            decreasing = false;
+            ++nonDecreasingNarrow_;
+        }
     }
-    const bool packFixpoint = equalValues(narrowed, before);
+    const bool packFixpoint = decreasing && equalValues(narrowed, before);
     for (auto& [version, pack] : narrowed)
         values_.insert_or_assign(version, pack);
     snapshots_.erase(&previous);

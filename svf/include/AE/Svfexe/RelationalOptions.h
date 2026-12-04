@@ -18,6 +18,9 @@ struct RelationalOptions
     static const Option<u32_t> DuetPackWidth;
     /// Print the computed packs.
     static const Option<bool> DumpPacks;
+    /// After the fixpoint, re-execute every node once and check that each pack
+    /// version is a post-fixpoint (recomputed value below the stored one).
+    static const Option<bool> PostCheck;
 };
 class AbstractInterpretation;
 /// The relational interpreter for the selected sparsity (defined with the overlay).

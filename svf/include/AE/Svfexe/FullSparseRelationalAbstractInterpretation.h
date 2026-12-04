@@ -44,6 +44,10 @@ protected:
     bool narrowCycleState(const SVF::AbstractDomain& previous, const SVF::AbstractDomain& current,
                           const ICFGCycleWTO* cycle) override;
     void handleExtCall(const CallICFGNode* call) override;
+    /// Component memoization (native) must also see the pack inputs, and its
+    /// probe must not leave pack versions changed.
+    std::optional<ComponentInput> probeComponentInput(const ICFGNode* node) override;
+    void installComponentInput(const ICFGNode* node, ComponentInput input) override;
     void skipRecursionWithTop(const CallICFGNode* call) override;
 
 private:
@@ -66,9 +70,17 @@ private:
     std::optional<OctagonDomain> interfaceValue(const ICFGNode* node, std::size_t pack, PackSSA::VersionID version);
     std::size_t relational_ = 0, interval_ = 0, assumptions_ = 0, definedNodes_ = 0;
     /// Seconds spent in the relational parts (T-107 cost attribution).
+    std::size_t nonDecreasingNarrow_ = 0;
     double tMerge_ = 0, tStatement_ = 0, tRead_ = 0, tCycle_ = 0, tSetup_ = 0;
 
     void computePacks();
+    void postCheck();
+    /// Pack part of the merge: edge versions, input versions, output versions.
+    void mergePacks(const ICFGNode* node);
+    /// Versions a merge at node writes (incoming edge, input and output definitions).
+    std::vector<PackSSA::VersionID> mergeVersions(const ICFGNode* node) const;
+    /// Pack inputs of a component head at its last executed visit.
+    std::map<const ICFGNode*, Values> componentPackInputs_;
     void buildPackSSA();
     const OctagonDomain* value(PackSSA::VersionID version) const;
     /// The pack version a read at node sees.

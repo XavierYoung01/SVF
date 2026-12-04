@@ -10,4 +10,6 @@ const Option<u32_t> RelationalOptions::DuetPackWidth(
     "ae-duet-pack-width", "Maximum number of coordinates in one DUET pack", 32);
 const Option<bool> RelationalOptions::DumpPacks(
     "ae-dump-packs", "Print the relational packs", false);
+const Option<bool> RelationalOptions::PostCheck(
+    "ae-relational-post", "Check that every relational pack version is a post-fixpoint", false);
 }
