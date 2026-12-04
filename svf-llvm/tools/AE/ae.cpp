@@ -35,6 +35,9 @@
 
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/QueryLedger.h"
+#include "AE/Svfexe/RelationalOptions.h"
+#include "Graphs/ICFG.h"
+#include "AE/Core/AbstractDomain.h"
 
 #include <cassert>
 
@@ -77,6 +80,22 @@ int main(int argc, char** argv)
     if (Options::NullDerefCheck())
         ae.addDetector(std::make_unique<NullptrDerefDetector>());
     ae.runOnModule();
+    if (RelationalOptions::ReachErrorQueries())
+    {
+        // SV-COMP style assertions: a call to an error function is an "assert"
+        // query, Safe when the analysis gives the call no reachable state.
+        for (auto it = pag->getICFG()->begin(); it != pag->getICFG()->end(); ++it)
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
+                if (const auto* callee = call->getCalledFunction())
+                {
+                    const std::string& name = callee->getName();
+                    if (name != "reach_error" && name != "__VERIFIER_error" && name != "__assert_fail")
+                        continue;
+                    QueryLedger::instance().visit(call, nullptr, "assert");
+                    if (ae.hasAbsState(call) && !ae.getAbstractState(call).isBottom())
+                        QueryLedger::instance().alarm(call, nullptr, "assert");
+                }
+    }
     QueryLedger::instance().write();
 
     AndersenWaveDiff::releaseAndersenWaveDiff();

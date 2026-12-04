@@ -24,7 +24,9 @@ public:
     DuetPacking(const PAG& ir, const SVFIRAdapter& adapter, PointerAnalysis& pointsTo)
         : ir_(ir), adapter_(adapter), pointsTo_(pointsTo) {}
     /// Packs with at least two coordinates; every other coordinate stays in Box.
-    RelationPacking pack(std::size_t width) const;
+    /// closure: Closure packing (D-036) instead of DUET: connected components
+    /// of every octagonal-form dependency, with no width cap and no scope rule.
+    RelationPacking pack(std::size_t width, bool closure = false) const;
     struct Statistics
     {
         std::size_t events = 0, eligible = 0, merges = 0, refusedByWidth = 0;

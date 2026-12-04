@@ -133,7 +133,30 @@ PackRules::EdgePhis PackRules::edgePhis(const ICFGEdge* edge, const ICFGNode* ta
 {
     EdgePhis result;
     const ICFGNode* predecessor = edge->getSrcNode();
-    for (const SVFStmt* stmt : target->getSVFStmts())
+    // The ICFG has one node per instruction, so the phis of one block sit on
+    // a chain of nodes; only the first receives the CFG edge. All of them
+    // read the pre-edge values, so they form one parallel assignment here.
+    std::vector<const SVFStmt*> stmts;
+    for (const ICFGNode* node = target; node;)
+    {
+        bool anyPhi = false;
+        for (const SVFStmt* stmt : node->getSVFStmts())
+        {
+            stmts.push_back(stmt);
+            anyPhi |= SVFUtil::isa<PhiStmt>(stmt);
+        }
+        if (!anyPhi || node->getOutEdges().size() != 1)
+            break;
+        const ICFGNode* next = (*node->getOutEdges().begin())->getDstNode();
+        const auto* intra = SVFUtil::dyn_cast<IntraCFGEdge>(*node->getOutEdges().begin());
+        if (!intra || intra->getCondition() || next->getFun() != node->getFun() || next->getInEdges().size() != 1)
+            break;
+        bool nextPhi = false;
+        for (const SVFStmt* stmt : next->getSVFStmts())
+            nextPhi |= SVFUtil::isa<PhiStmt>(stmt);
+        node = nextPhi ? next : nullptr;
+    }
+    for (const SVFStmt* stmt : stmts)
     {
         const auto* phi = SVFUtil::dyn_cast<PhiStmt>(stmt);
         if (!phi)

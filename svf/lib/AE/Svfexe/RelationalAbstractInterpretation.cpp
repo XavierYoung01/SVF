@@ -39,7 +39,7 @@ AbstractInterpretation* SVF::makeRelationalInterpretation()
 void RelationalAbstractInterpretation::computePacks()
 {
     DuetPacking duet(*svfir, adapter_, *preAnalysis->getPointerAnalysis());
-    rules_.setPacks(duet.pack(RelationalOptions::DuetPackWidth()));
+    rules_.setPacks(duet.pack(RelationalOptions::DuetPackWidth(), RelationalOptions::ClosurePacking()));
     const auto& packs_ = rules_.packs();
     std::size_t coordinates = 0, largest = 0;
     for (std::size_t p = 0; p < packs_.size(); ++p)
@@ -49,7 +49,7 @@ void RelationalAbstractInterpretation::computePacks()
     }
     const auto& stats = duet.statistics();
     SVFUtil::outs() << "AE_RELATIONAL_PACKS packs=" << packs_.size() << " coordinates=" << coordinates
-                    << " largest=" << largest << " width=" << RelationalOptions::DuetPackWidth()
+                    << " largest=" << largest << " width=" << (RelationalOptions::ClosurePacking() ? std::string("closure") : std::to_string(RelationalOptions::DuetPackWidth()))
                     << " events=" << stats.events << " eligible=" << stats.eligible
                     << " merges=" << stats.merges << " refused_by_width=" << stats.refusedByWidth << '\n';
     if (RelationalOptions::DumpPacks())

@@ -16,6 +16,15 @@ struct RelationalOptions
     static const Option<bool> Enabled;
     /// Maximum number of coordinates in one DUET pack.
     static const Option<u32_t> DuetPackWidth;
+    /// Closure packing (D-036): uncapped components of octagonal-form dependencies.
+    static const Option<bool> ClosurePacking;
+    /// Record calls to reach_error/__VERIFIER_error/__assert_fail as assert queries.
+    static const Option<bool> ReachErrorQueries;
+    /// Integrated mode: drop from demanded packs the values Box proves constant or unreached.
+    static const Option<bool> BoxSplit;
+    /// Closure diagnostics: link every binary/unary operation (pre-D-036), and i1 values.
+    static const Option<bool> ClosureAllOps;
+    static const Option<bool> ClosureBooleans;
     /// Print the computed packs.
     static const Option<bool> DumpPacks;
     /// After the fixpoint, re-execute every node once and check that each pack

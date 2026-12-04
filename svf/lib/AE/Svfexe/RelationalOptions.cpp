@@ -8,6 +8,16 @@ const Option<bool> RelationalOptions::Enabled(
     "ae-relational", "Run the packed Octagon analysis on the native interpreter", false);
 const Option<u32_t> RelationalOptions::DuetPackWidth(
     "ae-duet-pack-width", "Maximum number of coordinates in one DUET pack", 32);
+const Option<bool> RelationalOptions::ClosurePacking(
+    "ae-closure-packing", "Closure packing (D-036): uncapped components of octagonal-form dependencies", false);
+const Option<bool> RelationalOptions::ReachErrorQueries(
+    "ae-reach-error-queries", "Record calls to reach_error, __VERIFIER_error and __assert_fail as assert queries", false);
+const Option<bool> RelationalOptions::BoxSplit(
+    "ae-closure-box-split", "Integrated mode: drop from demanded packs the values Box proves constant or unreached", false);
+const Option<bool> RelationalOptions::ClosureAllOps(
+    "ae-closure-all-ops", "Closure: link every binary and unary operation (pre-D-036 rule)", false);
+const Option<bool> RelationalOptions::ClosureBooleans(
+    "ae-closure-booleans", "Closure: also link i1 values", false);
 const Option<bool> RelationalOptions::DumpPacks(
     "ae-dump-packs", "Print the relational packs", false);
 const Option<bool> RelationalOptions::PostCheck(

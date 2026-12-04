@@ -48,7 +48,7 @@ FullSparseRelationalAbstractInterpretation::FullSparseRelationalAbstractInterpre
 void FullSparseRelationalAbstractInterpretation::computePacks()
 {
     DuetPacking duet(*svfir, adapter_, *preAnalysis->getPointerAnalysis());
-    auto packs = duet.pack(RelationalOptions::DuetPackWidth());
+    auto packs = duet.pack(RelationalOptions::DuetPackWidth(), RelationalOptions::ClosurePacking());
     if (!RelationalOptions::Demand().empty() && !RelationalOptions::Integrated())
         packs = demandedPacks(std::move(packs));
     rules_.setPacks(std::move(packs));
@@ -60,7 +60,7 @@ void FullSparseRelationalAbstractInterpretation::computePacks()
     }
     const auto& stats = duet.statistics();
     SVFUtil::outs() << "AE_RELATIONAL_PACKS packs=" << rules_.packs().size() << " coordinates=" << coordinates
-                    << " largest=" << largest << " width=" << RelationalOptions::DuetPackWidth()
+                    << " largest=" << largest << " width=" << (RelationalOptions::ClosurePacking() ? std::string("closure") : std::to_string(RelationalOptions::DuetPackWidth()))
                     << " events=" << stats.events << " eligible=" << stats.eligible
                     << " merges=" << stats.merges << " refused_by_width=" << stats.refusedByWidth << '\n';
 }
@@ -161,6 +161,32 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
         }
         unmatched += !matched;
     }
+    // SV-COMP assertions (-ae-reach-error-queries): an error call that the Box
+    // pass reaches demands the branch conditions of its function.
+    std::size_t errorCalls = 0;
+    if (RelationalOptions::ReachErrorQueries() && RelationalOptions::Integrated())
+    {
+        std::set<const FunObjVar*> functions;
+        for (auto it = icfg->begin(); it != icfg->end(); ++it)
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
+                if (const auto* callee = call->getCalledFunction())
+                {
+                    const std::string& name = callee->getName();
+                    if ((name == "reach_error" || name == "__VERIFIER_error" || name == "__assert_fail") &&
+                            hasAbsState(call) && !getAbstractState(call).isBottom())
+                    {
+                        ++errorCalls;
+                        functions.insert(call->getFun());
+                        demandedQueries_.emplace(call->getId(), 0);
+                    }
+                }
+        for (auto it = icfg->begin(); it != icfg->end(); ++it)
+            if (functions.count(it->second->getFun()))
+                for (const SVFStmt* stmt : it->second->getSVFStmts())
+                    if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(stmt))
+                        if (branch->isConditional())
+                            operand(branch->getCondition());
+    }
     std::set<const SVFVar*> seen;
     while (!pointers.empty())
     {
@@ -223,8 +249,44 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
         return demand.count(v) > 0;
         }))
         kept.push_back(std::move(pack));
+    // Box split (C-009 singleton split, -ae-closure-box-split): a top-level value
+    // that the Box pass proves constant, or never reaches, leaves its pack; Box
+    // keeps it exactly, so no relation through it is lost.
+    std::size_t split = 0, largestBefore = 0, largestAfter = 0, keptBefore = kept.size();
+    if (RelationalOptions::BoxSplit() && RelationalOptions::Integrated())
+    {
+        RelationPacking narrowed;
+        for (auto& pack : kept)
+        {
+            largestBefore = std::max(largestBefore, pack.size());
+            std::vector<Variable> members;
+            for (Variable v : pack)
+            {
+                const ValVar* value = adapter_.value(v);
+                if (value && !value->isPointer())
+                {
+                    const SVF::Interval box = Base::getInterval(value, value->getICFGNode());
+                    if (box.isBottom() || box.isSingleton())
+                    {
+                        ++split;
+                        continue;
+                    }
+                }
+                members.push_back(v);
+            }
+            if (members.size() >= 2)
+            {
+                largestAfter = std::max(largestAfter, members.size());
+                narrowed.push_back(std::move(members));
+            }
+        }
+        kept = std::move(narrowed);
+        SVFUtil::outs() << "AE_RELATIONAL_BOX_SPLIT removed=" << split << " packs_before=" << keptBefore
+                        << " packs_after=" << kept.size() << " largest_before=" << largestBefore
+                        << " largest_after=" << largestAfter << '\n';
+    }
     SVFUtil::outs() << "AE_RELATIONAL_DEMAND rows=" << rows << " may_queries=" << queries.size()
-                    << " unmatched=" << unmatched << " values=" << values.size() << " demand=" << demand.size()
+                    << " unmatched=" << unmatched << " error_calls=" << errorCalls << " values=" << values.size() << " demand=" << demand.size()
                     << " packs_before=" << packs.size() << " packs_kept=" << kept.size() << '\n';
     return kept;
 }
@@ -928,6 +990,12 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
                         result.assignInterval(variable, v);
                     ++interval_;
                 }
+            if (std::getenv("AE_RELATIONAL_CYCLE_DEBUG"))
+                SVFUtil::errs() << "AE_EDGE " << edge->getSrcNode()->getId() << "->" << node->getId() << " pack=" << pack
+                                << " v" << version << " src_v=" << (source == after.end() ? -1 : (long)source->second)
+                                << " from=" << (from ? from->toString() : "null")
+                                << " rel=" << (relational != phis.relational.end() ? relational->second.size() : 0)
+                                << " result=" << result.toString() << '\n';
             values_.insert_or_assign(version, std::move(result));
         }
     }
@@ -950,6 +1018,15 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
                     continue;
                 joined = joined ? joined->join(*v) : *v;
             }
+        if (std::getenv("AE_RELATIONAL_CYCLE_DEBUG"))
+        {
+            SVFUtil::errs() << "AE_INPUT node=" << node->getId() << " pack=" << pack << " v" << version << " kind=" << static_cast<int>(kind) << " ops=";
+            for (const auto& operand : versions.at(version).operands)
+                SVFUtil::errs() << operand.version << "(pred=" << (operand.predecessor ? (long)operand.predecessor->getId() : -1)
+                                << ",abs=" << (operand.predecessor ? hasAbsState(operand.predecessor) : 1)
+                                << ",val=" << (value(operand.version) ? 1 : 0) << ") ";
+            SVFUtil::errs() << " joined=" << (joined ? joined->toString() : "none") << '\n';
+        }
         if (joined)
             values_.insert_or_assign(version, std::move(*joined));
         else
@@ -1215,11 +1292,25 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
             }
         }
     const Interval native = nativeValue(variable, node);
+    if (std::getenv("AE_RELATIONAL_CYCLE_DEBUG"))
+    {
+        const auto& bf = ssa_->before(node);
+        const auto b = bf.find(*p);
+        SVFUtil::errs() << "AE_STMT node=" << node->getId() << " var=" << target->getId() << " pack=" << *p
+                        << " before_v=" << (b == bf.end() ? -1 : (long)b->second)
+                        << " before=" << (b != bf.end() && value(b->second) ? value(b->second)->toString() : "null")
+                        << " native=" << native.toString() << " expr=" << (expression ? 1 : 0) << '\n';
+    }
     if (expression && !Base::numericalValueMayBeUninitialized(SVFUtil::cast<ValVar>(target), node))
     {
         pack->assign(variable, *expression);
         ++relational_;
-        if (!native.isTop() && !native.isBottom())
+        // T-111: the native iterate of a loop-carried value inside a cycle is
+        // not a post-fixpoint (it is recomputed from pack-reduced reads after
+        // the head widening), so meeting the pack with it can freeze a finite
+        // unsound bound. Readers still meet pack and native values.
+        static const bool nativeAssume = std::getenv("AE_T111_NATIVE_ASSUME") != nullptr;
+        if (nativeAssume && !native.isTop() && !native.isBottom())
         {
             if (native.lower().isFinite())
                 pack->assume(greaterEqual(LinearExpression(variable), LinearExpression(native.lower().value())));
@@ -1265,6 +1356,26 @@ std::unique_ptr<SVF::AbstractDomain> FullSparseRelationalAbstractInterpretation:
     return clone;
 }
 
+
+static void cycleDebug(const char* tag, const ICFGNode* head, bool box, bool pack,
+                       const std::map<PackSSA::VersionID, OctagonDomain>& before,
+                       const std::map<PackSSA::VersionID, OctagonDomain>& after,
+                       const std::map<PackSSA::VersionID, OctagonDomain>& result)
+{
+    if (!std::getenv("AE_RELATIONAL_CYCLE_DEBUG"))
+        return;
+    SVFUtil::errs() << "AE_CYCLE " << tag << " head=" << head->getId() << " box_fix=" << box << " pack_fix=" << pack
+                    << " before=" << before.size() << " after=" << after.size() << '\n';
+    for (const auto& [version, value] : result)
+    {
+        const auto b = before.find(version);
+        const auto a = after.find(version);
+        SVFUtil::errs() << "  v" << version << " before=" << (b == before.end() ? "-" : b->second.toString())
+                        << "\n    after=" << (a == after.end() ? "-" : a->second.toString())
+                        << "\n    result=" << value.toString() << '\n';
+    }
+}
+
 bool FullSparseRelationalAbstractInterpretation::widenCycleState(const SVF::AbstractDomain& previous,
         const SVF::AbstractDomain& current, const ICFGCycleWTO* cycle)
 {
@@ -1280,6 +1391,7 @@ bool FullSparseRelationalAbstractInterpretation::widenCycleState(const SVF::Abst
         widened.emplace(version, it == before.end() ? pack : it->second.widen(pack));
     }
     const bool packFixpoint = equalValues(widened, before);
+    cycleDebug("widen", head, boxFixpoint, packFixpoint, before, after, widened);
     for (auto& [version, pack] : widened)
         values_.insert_or_assign(version, pack);
     snapshots_.erase(&previous);
@@ -1302,18 +1414,27 @@ bool FullSparseRelationalAbstractInterpretation::narrowCycleState(const SVF::Abs
         const auto it = before.find(version);
         if (it == before.end())
             narrowed.emplace(version, pack);
-        else if (pack.isSubsetOf(it->second) == CheckResult::True)
+        else if (!widenOnly_.count(cycle) && pack.isSubsetOf(it->second) == CheckResult::True)
             narrowed.emplace(version, it->second.narrow(pack));
+        else if (widenOnly_.count(cycle))
+        {
+            narrowed.emplace(version, it->second.widen(pack));
+            decreasing &= it->second.isEquivalentTo(narrowed.at(version)) == CheckResult::True;
+        }
         else
         {
-            // Narrowing is sound only on a decreasing sequence; otherwise keep
-            // the join and continue iterating.
-            narrowed.emplace(version, it->second.join(pack));
+            // Narrowing is sound only on a decreasing sequence; otherwise widen
+            // (a join alone need not terminate, T-111) and continue iterating.
+            narrowed.emplace(version, it->second.widen(pack));
             decreasing = false;
+            widenOnly_.insert(cycle);
             ++nonDecreasingNarrow_;
         }
     }
     const bool packFixpoint = decreasing && equalValues(narrowed, before);
+    if (packFixpoint && boxFixpoint)
+        widenOnly_.erase(cycle);
+    cycleDebug("narrow", head, boxFixpoint, packFixpoint, before, after, narrowed);
     for (auto& [version, pack] : narrowed)
         values_.insert_or_assign(version, pack);
     snapshots_.erase(&previous);

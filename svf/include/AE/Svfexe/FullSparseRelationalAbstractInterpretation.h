@@ -54,6 +54,7 @@ protected:
 
 private:
     using Values = std::map<PackSSA::VersionID, OctagonDomain>;
+    std::set<const ICFGCycleWTO*> widenOnly_; ///< cycles whose narrowing stopped decreasing (T-111)
     PackRules rules_;
     std::unique_ptr<PackSSA> ssa_;
     Values values_;

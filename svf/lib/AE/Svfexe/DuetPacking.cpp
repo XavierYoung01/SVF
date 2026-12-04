@@ -9,6 +9,7 @@
 // Packs are grown greedily in statement order under the width cap.
 #include "AE/Svfexe/DuetPacking.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
+#include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/ICFG.h"
 #include "MemoryModel/PointerAnalysis.h"
 #include "Graphs/PAG.h"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <map>
+#include <limits>
 #include <numeric>
 #include <set>
 #include <vector>
@@ -136,16 +138,19 @@ private:
 };
 }
 
-RelationPacking DuetPacking::pack(std::size_t width) const
+RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
 {
     statistics_ = {};
-    CappedUnion packs(std::max<std::size_t>(width, 1));
+    CappedUnion packs(closure ? std::numeric_limits<std::size_t>::max() / 2 : std::max<std::size_t>(width, 1));
     std::map<const BaseObjVar*, Scope> objectScopes;
     const auto addValue = [&](Event& event, const SVFVar* variable)
     {
         if (variable && SVFUtil::isa<ConstDataValVar>(variable))
             return;
         const auto* value = variable ? SVFUtil::dyn_cast<ValVar>(variable) : nullptr;
+        // Closure relates numbers only; a comparison result (i1) links nothing.
+        if (closure && value && isBoolean(value) && !RelationalOptions::ClosureBooleans())
+            return;
         if (!value || value->isPointer() || !adapter_.contains(*value))
         {
             event.resolved = false;
@@ -183,7 +188,9 @@ RelationPacking DuetPacking::pack(std::size_t width) const
     {
         ++statistics_.events;
         const auto& variables = event.variables;
-        const bool eligible = event.resolved && variables.size() > 1 &&
+        // Closure: every dependency among known coordinates, whatever their scope.
+        const bool eligible = closure ? variables.size() > 1 :
+                              event.resolved && variables.size() > 1 &&
                               (assume || variables.size() == 2) &&
                               variables.begin()->second != Scope::Unknown &&
                               std::all_of(variables.begin(), variables.end(), [&](const auto& member)
@@ -237,8 +244,10 @@ RelationPacking DuetPacking::pack(std::size_t width) const
     std::vector<const SVFStmt*> statements;
     for (auto kind : {SVFStmt::BinaryOp, SVFStmt::UnaryOp, SVFStmt::Copy, SVFStmt::Phi,
                       SVFStmt::Select, SVFStmt::Call, SVFStmt::Ret, SVFStmt::Load,
-                      SVFStmt::Store, SVFStmt::Branch})
+                      SVFStmt::Store, SVFStmt::Branch, SVFStmt::Cmp})
     {
+        if (kind == SVFStmt::Cmp && !closure)
+            continue;
         const auto& group = const_cast<PAG&>(ir_).getSVFStmtSet(kind);
         statements.insert(statements.end(), group.begin(), group.end());
     }
@@ -296,6 +305,24 @@ RelationPacking DuetPacking::pack(std::size_t width) const
             else
                 addValue(event, rhs);
         }
+        else if (const auto* binary = closure ? SVFUtil::dyn_cast<BinaryOPStmt>(statement) : nullptr)
+        {
+            // D-036: only octagonal forms link, x = y +- c and x = y - z.
+            const auto isConst = [](const SVFVar* v) { return SVFUtil::isa<ConstDataValVar>(v); };
+            const auto* left = binary->getOpVar(0);
+            const auto* right = binary->getOpVar(1);
+            const auto op = binary->getOpcode();
+            const bool octagonal = RelationalOptions::ClosureAllOps() ||
+                                   (op == BinaryOPStmt::Add && (isConst(left) != isConst(right))) ||
+                                   (op == BinaryOPStmt::Sub && !isConst(left));
+            if (!octagonal)
+                continue;
+            addValue(event, binary->getRes());
+            addValue(event, left);
+            addValue(event, right);
+        }
+        else if (closure && !RelationalOptions::ClosureAllOps() && SVFUtil::isa<UnaryOPStmt>(statement))
+            continue;
         else if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(statement))
         {
             addValue(event, multi->getRes());
