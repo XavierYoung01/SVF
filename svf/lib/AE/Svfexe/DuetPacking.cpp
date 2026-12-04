@@ -1,0 +1,325 @@
+//===- DuetPacking.cpp -- DUET dependency packing on the native IR --------===//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// Event rules follow the earlier relational frontend (StatementRelationPacking
+// ::packDuet): binary events merge only when they relate exactly two
+// variables, branch conditions and explicit assumptions merge every variable
+// they read; all members must share one known scope. The native IR has no
+// memory SSA, so loads and stores always go through Andersen points-to sets.
+// Packs are grown greedily in statement order under the width cap.
+#include "AE/Svfexe/DuetPacking.h"
+#include "AE/Svfexe/SVFIRAdapter.h"
+#include "Graphs/ICFG.h"
+#include "MemoryModel/PointerAnalysis.h"
+#include "Graphs/PAG.h"
+#include "Util/SVFUtil.h"
+
+#include <algorithm>
+#include <map>
+#include <numeric>
+#include <set>
+#include <vector>
+
+using namespace SVF;
+
+namespace
+{
+enum class Scope { Local, Global, Unknown };
+
+struct Event
+{
+    std::map<Variable, Scope> variables;
+    bool resolved = true;
+};
+
+bool isBoolean(const SVFVar* value)
+{
+    const auto* type = value && value->getType() ? SVFUtil::dyn_cast<SVFIntegerType>(value->getType()) : nullptr;
+    return type && type->toString() == "i1";
+}
+
+// The address of a stack object stays inside its function.
+bool isNonescapingStack(const BaseObjVar& base)
+{
+    std::vector<const SVFVar*> pending{&base};
+    std::set<const SVFVar*> seen;
+    while (!pending.empty())
+    {
+        const SVFVar* variable = pending.back();
+        pending.pop_back();
+        if (!seen.insert(variable).second)
+            continue;
+        for (const auto* use : variable->getOutEdges())
+        {
+            if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(use))
+                if (load->getRHSVar() == variable)
+                    continue;
+            if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(use))
+                if (store->getLHSVar() == variable && store->getRHSVar() != variable)
+                    continue;
+            if (const auto* assignment = SVFUtil::dyn_cast<AssignStmt>(use))
+                if (assignment->getRHSVar() == variable && assignment->getLHSVar()->isPointer() &&
+                        assignment->getLHSVar()->getFunction() == base.getFunction() &&
+                        (SVFUtil::isa<AddrStmt>(use) || SVFUtil::isa<GepStmt>(use) ||
+                         SVFUtil::isa<CopyStmt>(use)))
+                {
+                    pending.push_back(assignment->getLHSVar());
+                    continue;
+                }
+            return false;
+        }
+    }
+    return true;
+}
+
+class CappedUnion
+{
+public:
+    explicit CappedUnion(std::size_t width) : width_(width) {}
+    Variable find(Variable v)
+    {
+        auto it = parent_.find(v);
+        if (it == parent_.end())
+        {
+            parent_.emplace(v, v);
+            size_.emplace(v, 1);
+            return v;
+        }
+        if (it->second == v)
+            return v;
+        const Variable root = find(it->second);
+        parent_[v] = root;
+        return root;
+    }
+    /// Merge unless the result would exceed the width; true if merged.
+    bool merge(Variable a, Variable b, bool& refused)
+    {
+        Variable ra = find(a), rb = find(b);
+        if (ra == rb)
+            return false;
+        if (size_[ra] + size_[rb] > width_)
+        {
+            refused = true;
+            return false;
+        }
+        if (rb < ra)
+            std::swap(ra, rb);
+        parent_[rb] = ra;
+        size_[ra] += size_[rb];
+        return true;
+    }
+    RelationPacking packs()
+    {
+        std::map<Variable, std::vector<Variable>> groups;
+        for (const auto& [v, p] : parent_)
+        {
+            (void)p;
+            groups[find(v)].push_back(v);
+        }
+        RelationPacking result;
+        for (auto& [root, members] : groups)
+        {
+            (void)root;
+            if (members.size() < 2)
+                continue;
+            std::sort(members.begin(), members.end());
+            result.push_back(std::move(members));
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+
+private:
+    std::size_t width_;
+    std::map<Variable, Variable> parent_;
+    std::map<Variable, std::size_t> size_;
+};
+}
+
+RelationPacking DuetPacking::pack(std::size_t width) const
+{
+    statistics_ = {};
+    CappedUnion packs(std::max<std::size_t>(width, 1));
+    std::map<const BaseObjVar*, Scope> objectScopes;
+    const auto addValue = [&](Event& event, const SVFVar* variable)
+    {
+        if (variable && SVFUtil::isa<ConstDataValVar>(variable))
+            return;
+        const auto* value = variable ? SVFUtil::dyn_cast<ValVar>(variable) : nullptr;
+        if (!value || value->isPointer() || !adapter_.contains(*value))
+        {
+            event.resolved = false;
+            return;
+        }
+        event.variables.emplace(adapter_.variable(*value), value->getFunction() ? Scope::Local : Scope::Unknown);
+    };
+    const auto addContents = [&](Event& event, const ValVar* address)
+    {
+        const auto& targets = pointsTo_.getPts(address->getId());
+        if (targets.empty() || targets.test(PAG::BlackHole))
+            event.resolved = false;
+        for (NodeID id : targets)
+        {
+            const auto* object = SVFUtil::dyn_cast<ObjVar>(ir_.getGNode(id));
+            const auto* base = ir_.getBaseObject(id);
+            if (!object || !base || id == PAG::BlackHole || object->isPointer() ||
+                    base->isConstDataOrConstGlobal())
+            {
+                event.resolved = false;
+                continue;
+            }
+            const auto [it, inserted] = objectScopes.try_emplace(base, Scope::Unknown);
+            if (inserted)
+            {
+                if (base->isGlobalObj())
+                    it->second = Scope::Global;
+                else if (base->isStack() && isNonescapingStack(*base))
+                    it->second = Scope::Local;
+            }
+            event.variables.emplace(adapter_.contentVariable(*object), it->second);
+        }
+    };
+    const auto submit = [&](const Event& event, bool assume)
+    {
+        ++statistics_.events;
+        const auto& variables = event.variables;
+        const bool eligible = event.resolved && variables.size() > 1 &&
+                              (assume || variables.size() == 2) &&
+                              variables.begin()->second != Scope::Unknown &&
+                              std::all_of(variables.begin(), variables.end(), [&](const auto& member)
+        {
+            return member.second == variables.begin()->second;
+        });
+        if (!eligible)
+            return;
+        ++statistics_.eligible;
+        bool refused = false;
+        for (auto it = std::next(variables.begin()); it != variables.end(); ++it)
+            statistics_.merges += packs.merge(variables.begin()->first, it->first, refused);
+        statistics_.refusedByWidth += refused;
+    };
+    const auto collectGuard = [&](const SVFVar* guard)
+    {
+        Event event;
+        std::set<const SVFVar*> seen;
+        std::vector<const SVFVar*> pending{guard};
+        while (!pending.empty())
+        {
+            const SVFVar* value = pending.back();
+            pending.pop_back();
+            if (!value || !seen.insert(value).second)
+                continue;
+            bool expanded = false;
+            for (const auto* definition : value->getInEdges())
+            {
+                if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(definition))
+                {
+                    for (const auto* operand : cmp->getOpndVars())
+                        addValue(event, operand);
+                    expanded = true;
+                }
+                if (const auto* binary = SVFUtil::dyn_cast<BinaryOPStmt>(definition))
+                    if (isBoolean(value) && (binary->getOpcode() == BinaryOPStmt::And ||
+                                             binary->getOpcode() == BinaryOPStmt::Or ||
+                                             binary->getOpcode() == BinaryOPStmt::Xor))
+                    {
+                        for (const auto* operand : binary->getOpndVars())
+                            pending.push_back(operand);
+                        expanded = true;
+                    }
+            }
+            if (!expanded)
+                addValue(event, value);
+        }
+        return event;
+    };
+
+    std::vector<const SVFStmt*> statements;
+    for (auto kind : {SVFStmt::BinaryOp, SVFStmt::UnaryOp, SVFStmt::Copy, SVFStmt::Phi,
+                      SVFStmt::Select, SVFStmt::Call, SVFStmt::Ret, SVFStmt::Load,
+                      SVFStmt::Store, SVFStmt::Branch})
+    {
+        const auto& group = const_cast<PAG&>(ir_).getSVFStmtSet(kind);
+        statements.insert(statements.end(), group.begin(), group.end());
+    }
+    std::sort(statements.begin(), statements.end(), [](const auto* a, const auto* b)
+    {
+        return a->getEdgeID() < b->getEdgeID();
+    });
+    for (const auto* statement : statements)
+    {
+        Event event;
+        if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
+        {
+            if (branch->isConditional())
+                submit(collectGuard(branch->getCondition()), true);
+            continue;
+        }
+        if (const auto* call = SVFUtil::dyn_cast<CallPE>(statement))
+        {
+            for (u32_t index = 0; index < call->getOpVarNum(); ++index)
+            {
+                Event binding;
+                addValue(binding, call->getRes());
+                addValue(binding, call->getOpVar(index));
+                submit(binding, false);
+            }
+            continue;
+        }
+        if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
+        {
+            for (u32_t index = 0; index < phi->getOpVarNum(); ++index)
+            {
+                Event copy;
+                addValue(copy, phi->getRes());
+                addValue(copy, phi->getOpVar(index));
+                submit(copy, false);
+            }
+            continue;
+        }
+        if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(statement))
+        {
+            addValue(event, load->getLHSVar());
+            addContents(event, SVFUtil::cast<ValVar>(load->getRHSVar()));
+        }
+        else if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement))
+        {
+            addContents(event, SVFUtil::cast<ValVar>(store->getLHSVar()));
+            const auto* rhs = store->getRHSVar();
+            const auto& definitions = rhs->getInEdges();
+            const auto* load = definitions.size() == 1 ? SVFUtil::dyn_cast<LoadStmt>(*definitions.begin()) : nullptr;
+            const auto* loadNode = load ? load->getICFGNode() : nullptr;
+            // An adjacent load-store pair is a content-to-content copy.
+            if (loadNode && loadNode->getOutEdges().size() == 1 &&
+                    (*loadNode->getOutEdges().begin())->getDstNode() == store->getICFGNode())
+                addContents(event, SVFUtil::cast<ValVar>(load->getRHSVar()));
+            else
+                addValue(event, rhs);
+        }
+        else if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(statement))
+        {
+            addValue(event, multi->getRes());
+            for (const auto* operand : multi->getOpndVars())
+                addValue(event, operand);
+            if (const auto* select = SVFUtil::dyn_cast<SelectStmt>(statement))
+                addValue(event, select->getCondition());
+        }
+        else if (const auto* unary = SVFUtil::dyn_cast<UnaryOPStmt>(statement))
+        {
+            addValue(event, unary->getRes());
+            addValue(event, unary->getOpVar());
+        }
+        else if (const auto* assign = SVFUtil::dyn_cast<AssignStmt>(statement))
+        {
+            addValue(event, assign->getLHSVar());
+            addValue(event, assign->getRHSVar());
+        }
+        submit(event, false);
+    }
+    for (auto it = ir_.getICFG()->begin(); it != ir_.getICFG()->end(); ++it)
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
+            if (const auto* function = call->getCalledFunction(); function && call->arg_size() == 1)
+                if (function->getName() == "llvm.assume" || function->getName() == "__VERIFIER_assume")
+                    submit(collectGuard(call->getArgument(0)), true);
+    return packs.packs();
+}

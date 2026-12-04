@@ -1,0 +1,44 @@
+//===- DuetPacking.h -- DUET dependency packing on the native IR ----------===//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// Dependency packs in the style of DUET (Farzan and Kincaid): variables that
+// interact in one assignment, comparison, call/return binding, phi copy, load
+// or store are merged, as long as they share a scope (function-local, global)
+// and the merged pack stays within the width cap. Pointers are excluded;
+// memory contents enter through Andersen points-to sets.
+#ifndef SVF_AE_DUET_PACKING_H
+#define SVF_AE_DUET_PACKING_H
+
+#include "AE/Core/RelationPacking.h"
+#include <cstddef>
+
+namespace SVF
+{
+class PAG;
+class SVFIRAdapter;
+class PointerAnalysis;
+
+class DuetPacking
+{
+public:
+    DuetPacking(const PAG& ir, const SVFIRAdapter& adapter, PointerAnalysis& pointsTo)
+        : ir_(ir), adapter_(adapter), pointsTo_(pointsTo) {}
+    /// Packs with at least two coordinates; every other coordinate stays in Box.
+    RelationPacking pack(std::size_t width) const;
+    struct Statistics
+    {
+        std::size_t events = 0, eligible = 0, merges = 0, refusedByWidth = 0;
+    };
+    const Statistics& statistics() const
+    {
+        return statistics_;
+    }
+
+private:
+    const PAG& ir_;
+    const SVFIRAdapter& adapter_;
+    PointerAnalysis& pointsTo_;
+    mutable Statistics statistics_;
+};
+}
+#endif

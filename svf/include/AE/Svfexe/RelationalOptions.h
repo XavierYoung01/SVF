@@ -1,0 +1,23 @@
+//===- RelationalOptions.h -- Options of the relational overlay ----------===//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// Command-line options of the packed relational analysis on the native
+// interpreter (D-043). Box analysis does not read them.
+#ifndef SVF_AE_RELATIONAL_OPTIONS_H
+#define SVF_AE_RELATIONAL_OPTIONS_H
+
+#include "Util/CommandLine.h"
+
+namespace SVF
+{
+struct RelationalOptions
+{
+    /// Run the packed Octagon overlay on top of the native interpreter.
+    static const Option<bool> Enabled;
+    /// Maximum number of coordinates in one DUET pack.
+    static const Option<u32_t> DuetPackWidth;
+    /// Print the computed packs.
+    static const Option<bool> DumpPacks;
+};
+}
+#endif
