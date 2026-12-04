@@ -29,6 +29,13 @@ public:
     RelationalAbstractInterpretation();
     void runOnModule() override;
 
+    /// Read-side reduction: a pack member reads its native Box value
+    /// intersected with the bound of its pack at the node. The Box state
+    /// itself stays exactly the native one.
+    SVF::Interval getInterval(const ValVar* var, const ICFGNode* node) override;
+    SVF::Interval getInterval(const ObjVar* var, const ICFGNode* node) override;
+    using Base::getInterval;
+
 protected:
     void handleSVFStatement(const SVFStmt* stmt) override;
     bool mergeStatesFromPredecessors(const ICFGNode* node) override;
@@ -61,9 +68,7 @@ private:
     std::optional<LinearExpression> expression(const SVFStmt* stmt, std::size_t pack) const;
     /// Give a pack member the Box value computed natively at the node.
     void seedFromBox(PackState& packs, Variable variable, const State& box);
-    /// Intersect Box values of the members of one pack with the pack bounds.
-    void reduce(State& box, const PackState& packs, std::size_t pack) const;
-    void reduceAll(State& box, const PackState& packs) const;
+    SVF::Interval reduced(Variable variable, SVF::Interval native, const ICFGNode* node) const;
     void assumeEdge(const IntraCFGEdge* edge, PackState& packs);
     void applyEdgePhis(const ICFGEdge* edge, const ICFGNode* target, PackState& packs);
     bool equalPacks(const PackState& left, const PackState& right) const;

@@ -164,24 +164,36 @@ void RelationalAbstractInterpretation::seedFromBox(PackState& packs, Variable va
     ++intervalAssignments_;
 }
 
-void RelationalAbstractInterpretation::reduce(State& box, const PackState& packs, std::size_t pack) const
+SVF::Interval RelationalAbstractInterpretation::reduced(Variable variable, SVF::Interval native,
+        const ICFGNode* node) const
 {
-    if (box.isBottom())
-        return;
-    for (Variable v : packs_[pack])
-    {
-        if (!box.hasValue(v) || box.numericalMayBeUninitialized(v))
-            continue;
-        const Interval bound = packs[pack].bound(v);
-        if (!bound.isTop() && !bound.isBottom())
-            constrainInterval(box, v, bound);
-    }
+    const auto p = packOf(variable);
+    if (!p || native.isBottom())
+        return native;
+    const auto it = packTrace_.find(node);
+    if (it == packTrace_.end())
+        return native;
+    const Interval bound = it->second[*p].bound(variable);
+    if (bound.isTop())
+        return native;
+    native.meetWith(bound);
+    return native;
 }
 
-void RelationalAbstractInterpretation::reduceAll(State& box, const PackState& packs) const
+SVF::Interval RelationalAbstractInterpretation::getInterval(const ValVar* var, const ICFGNode* node)
 {
-    for (std::size_t p = 0; p < packs_.size(); ++p)
-        reduce(box, packs, p);
+    const SVF::Interval native = Base::getInterval(var, node);
+    if (!var || var->isPointer() || !adapter_.contains(*var))
+        return native;
+    return reduced(adapter_.variable(*var), native, node);
+}
+
+SVF::Interval RelationalAbstractInterpretation::getInterval(const ObjVar* var, const ICFGNode* node)
+{
+    const SVF::Interval native = Base::getInterval(var, node);
+    if (!var || var->isPointer())
+        return native;
+    return reduced(adapter_.contentVariable(*var), native, node);
 }
 
 void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
@@ -208,7 +220,6 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
                 if (!adapter_.value(variable))
                 {
                     seedFromBox(packs, variable, box);
-                    reduce(box, packs, pack);
                 }
             return;
         }
@@ -241,7 +252,6 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
                 ++intervalAssignments_;
             }
             packs[*p] = strong ? std::move(written) : packs[*p].join(written);
-            reduce(box, packs, *p);
         }
         return;
     }
@@ -250,7 +260,6 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
     {
         // The merge already assigned the phi on each incoming edge.
         if (const auto p = packOf(phi->getRes()))
-            reduce(box, packs, *p);
         return;
     }
 
@@ -308,7 +317,6 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
     }
     else
         seedFromBox(packs, variable, box);
-    reduce(box, packs, *p);
 }
 
 void RelationalAbstractInterpretation::assumeEdge(const IntraCFGEdge* edge, PackState& packs)
@@ -446,7 +454,6 @@ bool RelationalAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
                 (*merged)[p] = (*merged)[p].join(source[p]);
     }
     packTrace_.insert_or_assign(node, merged ? std::move(*merged) : topPacks());
-    reduceAll(ensureState(node), packTrace_.at(node));
     return true;
 }
 
@@ -482,7 +489,6 @@ bool RelationalAbstractInterpretation::widenCycleState(const SVF::AbstractDomain
     packTrace_.insert_or_assign(head, widened);
     cycleSnapshots_.erase(&previous);
     cycleSnapshots_.erase(&current);
-    reduceAll(ensureState(head), packTrace_.at(head));
     return boxFixpoint && packFixpoint;
 }
 
@@ -500,7 +506,6 @@ bool RelationalAbstractInterpretation::narrowCycleState(const SVF::AbstractDomai
     packTrace_.insert_or_assign(head, narrowed);
     cycleSnapshots_.erase(&previous);
     cycleSnapshots_.erase(&current);
-    reduceAll(ensureState(head), packTrace_.at(head));
     return boxFixpoint && packFixpoint;
 }
 
@@ -518,7 +523,6 @@ void RelationalAbstractInterpretation::handleExtCall(const CallICFGNode* call)
     if (const auto* result = call->getRetICFGNode() ? call->getRetICFGNode()->getActualRet() : nullptr)
         if (const auto p = packOf(result))
             seedFromBox(packs, adapter_.variable(*SVFUtil::cast<ValVar>(result)), box);
-    reduceAll(box, packs);
 }
 
 void RelationalAbstractInterpretation::skipRecursionWithTop(const CallICFGNode* call)
