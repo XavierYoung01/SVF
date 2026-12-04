@@ -470,7 +470,7 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
     if (!input)
         return input;
     // Covered only if every pack input is below the last executed visit's
-    // (a missing value is Top); otherwise run the component.
+    // (missingness unchanged); otherwise run the component.
     const auto previous = componentPackInputs_.find(node);
     bool covered = previous != componentPackInputs_.end();
     if (covered)
@@ -478,8 +478,17 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
         {
             const auto now = packs.find(version);
             const auto old = previous->second.find(version);
+            // A missing value is read as Top by statements but skipped (as not
+            // yet computed) by phis, so missingness must not change.
             if (old == previous->second.end())
+            {
+                if (now != packs.end())
+                {
+                    covered = false;
+                    break;
+                }
                 continue;
+            }
             if (now == packs.end() || now->second.isSubsetOf(old->second) != CheckResult::True)
             {
                 covered = false;
