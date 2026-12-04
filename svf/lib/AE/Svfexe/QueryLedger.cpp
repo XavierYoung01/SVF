@@ -3,9 +3,44 @@
 #include "AE/Svfexe/QueryLedger.h"
 #include "Graphs/ICFG.h"
 #include "SVFValues/SVFStatements.h"
+#include "SVFValues/SVFVariables.h"
+#include "Util/SVFUtil.h"
+#include <algorithm>
 #include <fstream>
 
 using namespace SVF;
+
+namespace
+{
+/// Identity that does not depend on SVFIR node numbering: function, block
+/// index, node index in the block and statement index in the node.
+std::string stableIdentity(const ICFGNode* node, const SVFStmt* stmt)
+{
+    std::string id = node->getFun() ? node->getFun()->getName() : std::string("<global>");
+    if (const SVFBasicBlock* bb = node->getBB())
+    {
+        if (const FunObjVar* fun = bb->getFunction())
+        {
+            const auto& bbs = fun->getReachableBBs();
+            id += "|b" + std::to_string(std::find(bbs.begin(), bbs.end(), bb) - bbs.begin());
+        }
+        const auto& nodes = bb->getICFGNodeList();
+        id += "|n" + std::to_string(std::find(nodes.begin(), nodes.end(), node) - nodes.begin());
+    }
+    else
+        id += "|" + std::string(SVFUtil::isa<GlobalICFGNode>(node) ? "global" : "nobb");
+    std::size_t index = 0;
+    if (stmt)
+        for (const SVFStmt* s : node->getSVFStmts())
+        {
+            if (s == stmt)
+                break;
+            ++index;
+        }
+    id += stmt ? "|s" + std::to_string(index) : std::string("|node");
+    return id;
+}
+}
 
 const Option<std::string> QueryLedger::Path(
     "ae-query-ledger", "Write every detector query and its outcome (Safe, May) as TSV", "");
@@ -28,7 +63,7 @@ void QueryLedger::visit(const ICFGNode* node, const SVFStmt* stmt, const char* k
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
     queries_.emplace(key, false);
     if (!sites_.count(key))
-        sites_[key] = node->getSourceLoc();
+        sites_[key] = stableIdentity(node, stmt) + "\t" + node->getSourceLoc();
 }
 
 void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* kind)
@@ -38,7 +73,7 @@ void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* k
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
     queries_[key] = true;
     if (!sites_.count(key))
-        sites_[key] = node->getSourceLoc();
+        sites_[key] = stableIdentity(node, stmt) + "\t" + node->getSourceLoc();
 }
 
 void QueryLedger::write() const
@@ -46,7 +81,7 @@ void QueryLedger::write() const
     if (!enabled())
         return;
     std::ofstream out(Path());
-    out << "node\tstatement\tkind\toutcome\tsite\n";
+    out << "node\tstatement\tkind\toutcome\tstable\tsite\n";
     for (const auto& [key, alarmed] : queries_)
         out << std::get<0>(key) << '\t' << std::get<1>(key) << '\t' << std::get<2>(key) << '\t'
             << (alarmed ? "May" : "Safe") << '\t' << sites_.at(key) << '\n';
