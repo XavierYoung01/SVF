@@ -49,6 +49,9 @@ protected:
     void skipRecursionWithTop(const CallICFGNode* call) override;
     void resetAbstractState(const ICFGNode* node) override;
     void copyAbstractState(const ICFGNode* source, const ICFGNode* destination) override;
+    /// Component memoization (native) must also see the pack input, and its
+    /// probe must not leave the node's pack state changed.
+    std::optional<ComponentInput> probeComponentInput(const ICFGNode* node) override;
 
 private:
     using PackState = std::vector<OctagonDomain>;
@@ -56,6 +59,8 @@ private:
     PackRules rules_;
     std::map<const ICFGNode*, PackState> packTrace_;
     std::map<const SVF::AbstractDomain*, PackState> cycleSnapshots_;
+    /// Pack input of a component head at its last executed visit.
+    std::map<const ICFGNode*, PackState> componentPackInputs_;
     std::size_t relationalAssignments_ = 0, intervalAssignments_ = 0, assumptions_ = 0;
 
     void computePacks();

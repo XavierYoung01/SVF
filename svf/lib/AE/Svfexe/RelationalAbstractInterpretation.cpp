@@ -68,6 +68,20 @@ void RelationalAbstractInterpretation::runOnModule()
     Base::runOnModule();
     SVFUtil::outs() << "AE_RELATIONAL_TRANSFERS relational=" << relationalAssignments_
                     << " interval=" << intervalAssignments_ << " assumptions=" << assumptions_ << '\n';
+    // Same metric as the sparse executor: stored pack values and their
+    // constrained coordinates (here one value per pack per analysed node).
+    std::size_t values = 0, coordinates = 0;
+    for (const auto& [node, packs] : packTrace_)
+    {
+        (void)node;
+        for (const auto& pack : packs)
+        {
+            ++values;
+            coordinates += pack.supportVariables().size();
+        }
+    }
+    SVFUtil::outs() << "AE_RELATIONAL_STORAGE nodes=" << packTrace_.size() << " versions_with_value=" << values
+                    << " coordinates=" << coordinates << '\n';
 }
 
 RelationalAbstractInterpretation::PackState RelationalAbstractInterpretation::topPacks() const
@@ -326,6 +340,43 @@ bool RelationalAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     }
     packTrace_.insert_or_assign(node, merged ? std::move(*merged) : topPacks());
     return true;
+}
+
+std::optional<AbstractInterpretation::ComponentInput>
+RelationalAbstractInterpretation::probeComponentInput(const ICFGNode* node)
+{
+    // The native probe merges (through mergeStatesFromPredecessors) and then
+    // restores its own state; restore the node's pack state too.
+    std::optional<PackState> saved;
+    if (const auto it = packTrace_.find(node); it != packTrace_.end())
+        saved = it->second;
+    auto input = Base::probeComponentInput(node);
+    std::optional<PackState> merged;
+    if (const auto it = packTrace_.find(node); input && it != packTrace_.end())
+        merged = it->second;
+    if (saved)
+        packTrace_.insert_or_assign(node, std::move(*saved));
+    else
+        packTrace_.erase(node);
+    if (!input)
+        return input;
+    // Covered only if the pack input is below the last executed visit's.
+    const auto previous = componentPackInputs_.find(node);
+    bool covered = previous != componentPackInputs_.end() && merged;
+    if (covered)
+        for (std::size_t p = 0; p < rules_.packs().size(); ++p)
+            if ((*merged)[p].isSubsetOf(previous->second[p]) != CheckResult::True)
+            {
+                covered = false;
+                break;
+            }
+    if (covered)
+        return input;
+    if (merged)
+        componentPackInputs_[node] = std::move(*merged);
+    else
+        componentPackInputs_.erase(node);
+    return std::nullopt;
 }
 
 std::unique_ptr<SVF::AbstractDomain> RelationalAbstractInterpretation::cloneCycleHeadState(
