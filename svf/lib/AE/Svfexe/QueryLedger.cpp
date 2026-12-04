@@ -61,6 +61,7 @@ void QueryLedger::visit(const ICFGNode* node, const SVFStmt* stmt, const char* k
     if (!enabled() || !node)
         return;
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
+    firstPass_.emplace(key, pass_);
     auto& pass = passOf_[key];
     if (pass != pass_ && resettable_.count({std::get<0>(key), std::get<1>(key)}))
         queries_[key] = false;
@@ -76,6 +77,14 @@ void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* k
     if (!enabled() || !node)
         return;
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
+    // A later pass (integrated on-demand) only refines the queries it may
+    // reset; every other query already visited keeps the outcome of the sound
+    // earlier pass, so transient states of the refining pass cannot add alarms.
+    const auto first = firstPass_.find(key);
+    if (first != firstPass_.end() && first->second < pass_ &&
+            !resettable_.count({std::get<0>(key), std::get<1>(key)}))
+        return;
+    firstPass_.emplace(key, pass_);
     passOf_[key] = pass_;
     queries_[key] = true;
     if (!sites_.count(key))

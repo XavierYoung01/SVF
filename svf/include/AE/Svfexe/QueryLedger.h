@@ -47,6 +47,8 @@ public:
 private:
     std::map<Key, bool> queries_; // value: alarmed
     std::map<Key, unsigned> passOf_;
+    /// Pass in which a query was first visited.
+    std::map<Key, unsigned> firstPass_;
     unsigned pass_ = 0;
     std::set<std::pair<unsigned, unsigned>> resettable_;
     std::map<Key, std::string> sites_;
