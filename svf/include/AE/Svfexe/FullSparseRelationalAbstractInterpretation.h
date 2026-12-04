@@ -18,6 +18,7 @@
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
 
 #include <map>
+#include <optional>
 #include <memory>
 #include <set>
 
@@ -52,6 +53,14 @@ private:
     const ICFGNode* current_ = nullptr;
     std::map<const SVF::AbstractDomain*, Values> snapshots_;
     std::map<Variable, const ObjVar*> contentObjects_;
+    /// Interface inputs: call-site (or callee-exit) versions feeding a
+    /// formal-in (or actual-out) version, with their source node.
+    std::map<PackSSA::VersionID, std::vector<std::pair<PackSSA::VersionID, const ICFGNode*>>> interface_;
+    /// Packs the callees of a call may modify (transitively); other packs
+    /// bypass the call from the call node to its return.
+    std::map<const ICFGNode*, PackSSA::PackSet> modifiedAtReturn_;
+    std::set<const ICFGNode*> recursiveReturns_;
+    std::optional<OctagonDomain> interfaceValue(const ICFGNode* node, std::size_t pack, PackSSA::VersionID version);
     std::size_t relational_ = 0, interval_ = 0, assumptions_ = 0, definedNodes_ = 0;
 
     void computePacks();

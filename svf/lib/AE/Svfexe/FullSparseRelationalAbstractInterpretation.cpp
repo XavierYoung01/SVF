@@ -63,7 +63,7 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
                     return true;
         return false;
     };
-    std::set<const ICFGNode*> recursiveReturns;
+    std::set<const ICFGNode*>& recursiveReturns = recursiveReturns_;
     for (auto it = icfg->begin(); it != icfg->end(); ++it)
         if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
             if (mayReachRecursion(call))
@@ -139,6 +139,55 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
             }
     }
     ssa_ = std::make_unique<PackSSA>(*icfg, all, writes, edgeWrites);
+    for (const auto& connection : ssa_->connections())
+        interface_[connection.target].emplace_back(connection.source, connection.edge->getSrcNode());
+    // Packs each function may modify, including through its callees.
+    std::map<const FunObjVar*, PackSSA::PackSet> modified;
+    std::map<const FunObjVar*, std::vector<const CallICFGNode*>> calls;
+    for (const auto& [node, defs] : writes)
+        if (node->getFun())
+        {
+            modified[node->getFun()].insert(defs.begin(), defs.end());
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+                calls[node->getFun()].push_back(call);
+        }
+    auto callees = [&](const CallICFGNode* call)
+    {
+        std::vector<const FunObjVar*> result;
+        if (const FunObjVar* callee = call->getCalledFunction())
+            result.push_back(callee);
+        else if (callGraph->hasIndCSCallees(call))
+            for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
+                result.push_back(callee);
+        return result;
+    };
+    for (bool changed = true; changed;)
+    {
+        changed = false;
+        for (auto& [fun, callList] : calls)
+            for (const CallICFGNode* call : callList)
+                for (const FunObjVar* callee : callees(call))
+                {
+                    const auto it = modified.find(callee);
+                    if (it == modified.end() || callee == fun)
+                        continue;
+                    auto& mine = modified[fun];
+                    const std::size_t before = mine.size();
+                    mine.insert(it->second.begin(), it->second.end());
+                    changed |= mine.size() != before;
+                }
+    }
+    for (auto it = icfg->begin(); it != icfg->end(); ++it)
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
+        {
+            auto& mod = modifiedAtReturn_[call->getRetICFGNode()];
+            for (const FunObjVar* callee : callees(call))
+            {
+                const auto found = modified.find(callee);
+                if (found != modified.end())
+                    mod.insert(found->second.begin(), found->second.end());
+            }
+        }
     for (const auto& [location, variable] : adapter_.memoryLayout().cells())
         contentObjects_[variable] = &adapter_.object(location);
     SVFUtil::outs() << "AE_RELATIONAL_PACKSSA versions=" << ssa_->versions().size()
@@ -308,21 +357,25 @@ bool FullSparseRelationalAbstractInterpretation::mergeStatesFromPredecessors(con
             values_.insert_or_assign(version, std::move(result));
         }
     }
-    // Input versions (merges, cycle heads, call interfaces): join feasible operands.
+    // Input versions: phis join their feasible operands; call interfaces take
+    // their values from call sites, callee exits or the call node.
     const auto& versions = ssa_->versions();
     for (const auto& [pack, version] : ssa_->inputDefinitions(node))
     {
-        (void)pack;
         std::optional<OctagonDomain> joined;
-        for (const auto& operand : versions.at(version).operands)
-        {
-            if (operand.predecessor && !hasAbsState(operand.predecessor))
-                continue;
-            const OctagonDomain* v = value(operand.version);
-            if (!v || v->isBottom())
-                continue;
-            joined = joined ? joined->join(*v) : *v;
-        }
+        const auto kind = versions.at(version).kind;
+        if (kind == PackSSA::Kind::FormalIn || kind == PackSSA::Kind::ActualOut)
+            joined = interfaceValue(node, pack, version);
+        else
+            for (const auto& operand : versions.at(version).operands)
+            {
+                if (operand.predecessor && !hasAbsState(operand.predecessor))
+                    continue;
+                const OctagonDomain* v = value(operand.version);
+                if (!v || v->isBottom())
+                    continue;
+                joined = joined ? joined->join(*v) : *v;
+            }
         if (joined)
             values_.insert_or_assign(version, std::move(*joined));
         else
@@ -330,6 +383,48 @@ bool FullSparseRelationalAbstractInterpretation::mergeStatesFromPredecessors(con
     }
     beginVisit(node);
     return true;
+}
+
+std::optional<OctagonDomain> FullSparseRelationalAbstractInterpretation::interfaceValue(
+    const ICFGNode* node, std::size_t pack, PackSSA::VersionID version)
+{
+    std::optional<OctagonDomain> joined;
+    auto join = [&](PackSSA::VersionID source)
+    {
+        const OctagonDomain* v = value(source);
+        if (v && !v->isBottom())
+            joined = joined ? joined->join(*v) : *v;
+    };
+    if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+    {
+        // A Top recursion summary may change any pack.
+        if (recursiveReturns_.count(node))
+            return std::nullopt;
+        const auto mod = modifiedAtReturn_.find(node);
+        if (mod == modifiedAtReturn_.end() || !mod->second.count(pack))
+        {
+            // The callees do not write this pack: its value bypasses the call.
+            const auto& after = ssa_->after(ret->getCallICFGNode());
+            const auto it = after.find(pack);
+            if (it != after.end())
+                join(it->second);
+            return joined;
+        }
+    }
+    const auto sources = interface_.find(version);
+    if (sources != interface_.end())
+        for (const auto& [source, from] : sources->second)
+            if (hasAbsState(from))
+                join(source);
+    if (!joined && SVFUtil::isa<FunEntryICFGNode>(node))
+    {
+        // An entry without analysed callers starts from the global node.
+        const auto& global = ssa_->after(icfg->getGlobalICFGNode());
+        const auto it = global.find(pack);
+        if (it != global.end())
+            join(it->second);
+    }
+    return joined;
 }
 
 void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
