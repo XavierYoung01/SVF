@@ -7,6 +7,7 @@
 // Box values of that pack's members with the pack bounds. A statement the
 // overlay cannot express relationally assigns its target the native Box value.
 #include "AE/Svfexe/RelationalAbstractInterpretation.h"
+#include "AE/Svfexe/FullSparseRelationalAbstractInterpretation.h"
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/DuetPacking.h"
 #include "AE/Svfexe/RelationalOptions.h"
@@ -23,12 +24,16 @@ RelationalAbstractInterpretation::RelationalAbstractInterpretation() : rules_(ad
 
 AbstractInterpretation* SVF::makeRelationalInterpretation()
 {
-    if (Options::AESparsity() != AbstractInterpretation::Dense)
+    switch (Options::AESparsity())
     {
-        SVFUtil::errs() << "ae: -ae-relational supports only -ae-sparsity=dense so far (T-107 N4)\n";
+    case AbstractInterpretation::Dense:
+        return new RelationalAbstractInterpretation();
+    case AbstractInterpretation::Sparse:
+        return new FullSparseRelationalAbstractInterpretation();
+    default:
+        SVFUtil::errs() << "ae: -ae-relational supports -ae-sparsity=dense or sparse\n";
         std::exit(2);
     }
-    return new RelationalAbstractInterpretation();
 }
 
 void RelationalAbstractInterpretation::computePacks()

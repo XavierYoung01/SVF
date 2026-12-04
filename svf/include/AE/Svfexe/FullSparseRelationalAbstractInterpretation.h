@@ -1,0 +1,72 @@
+//===- FullSparseRelationalAbstractInterpretation.h -- Sparse packed Octagon ===//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// Full-sparse packed Octagon analysis (D-043, T-107 N5). The native
+// FullSparseAbstractInterpretation computes the Box/Address facts (semi-sparse
+// top-level values, memory along SVFG object routes). Octagon packs live in
+// pack SSA: one value per version, defined at statements, branch and phi
+// edges, merges, cycle heads and non-intra nodes. Pack members are reduced on
+// read, as in the dense overlay, and the relational transfers are the shared
+// PackRules, so dense and sparse relational runs differ only through the
+// execution mode.
+#ifndef SVF_AE_FULL_SPARSE_RELATIONAL_ABSTRACT_INTERPRETATION_H
+#define SVF_AE_FULL_SPARSE_RELATIONAL_ABSTRACT_INTERPRETATION_H
+
+#include "AE/Core/OctagonDomain.h"
+#include "AE/Svfexe/PackRules.h"
+#include "AE/Svfexe/PackSSA.h"
+#include "AE/Svfexe/SparseAbstractInterpretation.h"
+
+#include <map>
+#include <memory>
+#include <set>
+
+namespace SVF
+{
+class FullSparseRelationalAbstractInterpretation : public FullSparseAbstractInterpretation
+{
+public:
+    using Base = FullSparseAbstractInterpretation;
+    FullSparseRelationalAbstractInterpretation();
+    void runOnModule() override;
+    SVF::Interval getInterval(const ValVar* var, const ICFGNode* node) override;
+    SVF::Interval getInterval(const ObjVar* var, const ICFGNode* node) override;
+    using Base::getInterval;
+
+protected:
+    void handleSVFStatement(const SVFStmt* stmt) override;
+    bool mergeStatesFromPredecessors(const ICFGNode* node) override;
+    std::unique_ptr<SVF::AbstractDomain> cloneCycleHeadState(const ICFGCycleWTO* cycle) override;
+    bool widenCycleState(const SVF::AbstractDomain& previous, const SVF::AbstractDomain& current,
+                         const ICFGCycleWTO* cycle) override;
+    bool narrowCycleState(const SVF::AbstractDomain& previous, const SVF::AbstractDomain& current,
+                          const ICFGCycleWTO* cycle) override;
+    void handleExtCall(const CallICFGNode* call) override;
+    void skipRecursionWithTop(const CallICFGNode* call) override;
+
+private:
+    using Values = std::map<PackSSA::VersionID, OctagonDomain>;
+    PackRules rules_;
+    std::unique_ptr<PackSSA> ssa_;
+    Values values_;
+    const ICFGNode* current_ = nullptr;
+    std::map<const SVF::AbstractDomain*, Values> snapshots_;
+    std::map<Variable, const ObjVar*> contentObjects_;
+    std::size_t relational_ = 0, interval_ = 0, assumptions_ = 0, definedNodes_ = 0;
+
+    void computePacks();
+    void buildPackSSA();
+    const OctagonDomain* value(PackSSA::VersionID version) const;
+    /// The pack version a read at node sees.
+    const OctagonDomain* readPack(const ICFGNode* node, std::size_t pack) const;
+    /// The output version of pack at node, created on first write in a visit.
+    OctagonDomain* writePack(const ICFGNode* node, std::size_t pack);
+    void beginVisit(const ICFGNode* node);
+    SVF::Interval nativeValue(Variable variable, const ICFGNode* node);
+    void seed(OctagonDomain& pack, Variable variable, const ICFGNode* node);
+    SVF::Interval reduced(Variable variable, SVF::Interval native, const ICFGNode* node) const;
+    Values snapshotHead(const ICFGNode* head) const;
+    bool equalValues(const Values& left, const Values& right) const;
+};
+}
+#endif
