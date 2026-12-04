@@ -21,6 +21,10 @@ struct RelationalOptions
     /// After the fixpoint, re-execute every node once and check that each pack
     /// version is a post-fixpoint (recomputed value below the stored one).
     static const Option<bool> PostCheck;
+    /// On-demand packing: a Box query ledger (-ae-query-ledger of a Box run on
+    /// the same input); only packs holding an operand of a Box-May numeric query
+    /// are kept, every other coordinate stays in Box. Empty: eager DUET.
+    static const Option<std::string> Demand;
 };
 class AbstractInterpretation;
 /// The relational interpreter for the selected sparsity (defined with the overlay).

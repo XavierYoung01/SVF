@@ -12,4 +12,6 @@ const Option<bool> RelationalOptions::DumpPacks(
     "ae-dump-packs", "Print the relational packs", false);
 const Option<bool> RelationalOptions::PostCheck(
     "ae-relational-post", "Check that every relational pack version is a post-fixpoint", false);
+const Option<std::string> RelationalOptions::Demand(
+    "ae-relational-demand", "Box query ledger; keep only packs that Box-May numeric queries read", "");
 }

@@ -22,6 +22,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <sstream>
+#include <fstream>
 
 namespace
 {
@@ -45,7 +47,10 @@ FullSparseRelationalAbstractInterpretation::FullSparseRelationalAbstractInterpre
 void FullSparseRelationalAbstractInterpretation::computePacks()
 {
     DuetPacking duet(*svfir, adapter_, *preAnalysis->getPointerAnalysis());
-    rules_.setPacks(duet.pack(RelationalOptions::DuetPackWidth()));
+    auto packs = duet.pack(RelationalOptions::DuetPackWidth());
+    if (!RelationalOptions::Demand().empty())
+        packs = demandedPacks(std::move(packs));
+    rules_.setPacks(std::move(packs));
     std::size_t coordinates = 0, largest = 0;
     for (const auto& pack : rules_.packs())
     {
@@ -57,6 +62,122 @@ void FullSparseRelationalAbstractInterpretation::computePacks()
                     << " largest=" << largest << " width=" << RelationalOptions::DuetPackWidth()
                     << " events=" << stats.events << " eligible=" << stats.eligible
                     << " merges=" << stats.merges << " refused_by_width=" << stats.refusedByWidth << '\n';
+}
+
+RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(RelationPacking packs)
+{
+    // Box-May numeric queries of the Box run: (node, statement) pairs.
+    std::ifstream in(RelationalOptions::Demand());
+    if (!in)
+    {
+        SVFUtil::errs() << "AE_RELATIONAL_DEMAND cannot read " << RelationalOptions::Demand() << '\n';
+        std::exit(2);
+    }
+    std::string line;
+    std::getline(in, line);
+    std::set<std::pair<NodeID, NodeID>> queries;
+    std::size_t rows = 0;
+    while (std::getline(in, line))
+    {
+        std::istringstream fields(line);
+        std::string node, statement, kind, outcome;
+        if (!std::getline(fields, node, '\t') || !std::getline(fields, statement, '\t') ||
+                !std::getline(fields, kind, '\t') || !std::getline(fields, outcome, '\t'))
+            continue;
+        ++rows;
+        // Null dereferences are pointer facts; Octagon packs cannot decide them.
+        if (outcome == "May" && kind != "null-dereference")
+            queries.emplace(std::stoul(node), std::stoul(statement));
+    }
+    // Numeric values a query reads: its operands, and the GEP offsets (through
+    // copies, phis and GEP chains) of the pointers it reads.
+    std::set<const SVFVar*> values;
+    std::vector<const SVFVar*> pointers;
+    auto operand = [&](const SVFVar* v)
+    {
+        const auto* value = v ? SVFUtil::dyn_cast<ValVar>(v) : nullptr;
+        if (!value)
+            return;
+        if (value->isPointer())
+            pointers.push_back(value);
+        else
+            values.insert(value);
+    };
+    std::size_t unmatched = 0;
+    for (const auto& [nodeId, statementId] : queries)
+    {
+        const ICFGNode* node = icfg->getICFGNode(nodeId);
+        bool matched = false;
+        for (const SVFStmt* stmt : node->getSVFStmts())
+        {
+            if (statementId != 0 && stmt->getEdgeID() != statementId)
+                continue;
+            matched = true;
+            if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
+            {
+                operand(gep->getRHSVar());
+                for (const auto& [offset, type] : gep->getOffsetVarAndGepTypePairVec())
+                    operand(offset);
+            }
+            else if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
+                operand(load->getRHSVar());
+            else if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
+            {
+                operand(store->getLHSVar());
+                operand(store->getRHSVar());
+            }
+            else if (const auto* binary = SVFUtil::dyn_cast<BinaryOPStmt>(stmt))
+                for (const auto* v : binary->getOpndVars())
+                    operand(v);
+            else if (const auto* assign = SVFUtil::dyn_cast<AssignStmt>(stmt))
+                operand(assign->getRHSVar());
+        }
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+        {
+            matched = true;
+            for (const auto* argument : call->getActualParms())
+                operand(argument);
+        }
+        unmatched += !matched;
+    }
+    std::set<const SVFVar*> seen;
+    while (!pointers.empty())
+    {
+        const SVFVar* pointer = pointers.back();
+        pointers.pop_back();
+        if (!seen.insert(pointer).second)
+            continue;
+        for (const auto* definition : pointer->getInEdges())
+        {
+            if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(definition))
+            {
+                for (const auto& [offset, type] : gep->getOffsetVarAndGepTypePairVec())
+                    operand(offset);
+                operand(gep->getRHSVar());
+            }
+            else if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(definition))
+                operand(copy->getRHSVar());
+            else if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(definition))
+                for (const auto* source : phi->getOpndVars())
+                    operand(source);
+        }
+    }
+    std::set<Variable> demand;
+    for (const SVFVar* v : values)
+        if (const auto* value = SVFUtil::dyn_cast<ValVar>(v))
+            if (adapter_.contains(*value))
+                demand.insert(adapter_.variable(*value));
+    RelationPacking kept;
+    for (auto& pack : packs)
+        if (std::any_of(pack.begin(), pack.end(), [&](Variable v)
+    {
+        return demand.count(v) > 0;
+        }))
+        kept.push_back(std::move(pack));
+    SVFUtil::outs() << "AE_RELATIONAL_DEMAND rows=" << rows << " may_queries=" << queries.size()
+                    << " unmatched=" << unmatched << " values=" << values.size() << " demand=" << demand.size()
+                    << " packs_before=" << packs.size() << " packs_kept=" << kept.size() << '\n';
+    return kept;
 }
 
 void FullSparseRelationalAbstractInterpretation::buildPackSSA()

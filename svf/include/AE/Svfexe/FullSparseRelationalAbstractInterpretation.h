@@ -74,6 +74,8 @@ private:
     double tMerge_ = 0, tStatement_ = 0, tRead_ = 0, tCycle_ = 0, tSetup_ = 0;
 
     void computePacks();
+    /// On-demand packing: keep the packs that Box-May numeric queries read.
+    RelationPacking demandedPacks(RelationPacking packs);
     void postCheck();
     /// Pack part of the merge: edge versions, input versions, output versions.
     void mergePacks(const ICFGNode* node);
