@@ -7,7 +7,7 @@ int main(void)
     int b = input();
     int c = input();
     int d = input();
-    if (a < b && c < d)
+    if (!(a < b && c < d))
         return 1;
     if (a < global)
         return 2;

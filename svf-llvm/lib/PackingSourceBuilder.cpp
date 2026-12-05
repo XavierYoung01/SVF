@@ -82,18 +82,22 @@ public:
             const auto location = declarations.empty() ? intrinsics.front()->getDebugLoc()
                                   : declarations.front()->getDebugLoc();
             const auto* inlined = location ? location->getInlinedAt() : nullptr;
+            const auto* subprogram = variable->getScope()->getSubprogram();
+            if (inlined && subprogram && isAssertion(subprogram->getName()))
+                return;
             if (expression->getNumElements() != 0)
             {
                 rememberVariable(*variable, inlined, *object->getFunction(), object->getAllocatedType());
                 ++source_.omissions["fragmented_address_declaration"];
                 return;
             }
-            declare(*object, object->getFunction()->getName().str() + "::" + variable->getName().str(),
+            const auto scope = subprogram ? subprogram->getName() : object->getFunction()->getName();
+            declare(*object, scope.str() + "::" + variable->getName().str(),
                     object->getAllocatedType(), false, isUnsigned(variable->getType()));
             if (const auto parameter = this->object(*object))
             {
                 logicalNames_.emplace(DebugKey{variable, inlined}, *parameter);
-                if (variable->getArg())
+                if (variable->getArg() && !inlined)
                 {
                     formals_.emplace(object, variable->getArg() - 1);
                     const auto* entry = modules_.getFunEntryICFGNode(object->getFunction());
@@ -152,7 +156,7 @@ public:
                 assignReturn(*ret);
             else if (const auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction))
                 bufferQuery(*gep);
-            else if (llvm::isa<llvm::PHINode>(instruction))
+            else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(&instruction); phi && !recoveredPhis_.count(phi))
                 ++source_.omissions["phi_without_source_assignment"];
             else if (const auto* switchInst = llvm::dyn_cast<llvm::SwitchInst>(&instruction))
                 assume(*switchInst, switchInst->getCondition());
@@ -343,6 +347,8 @@ private:
                     found = true;
                 }
         }
+        if (found)
+            recoveredPhis_.insert(&phi);
         return found;
     }
 
@@ -584,6 +590,8 @@ private:
 
     static std::optional<std::string> sourceText(const llvm::DIFile& file)
     {
+        if (const auto embedded = file.getSource())
+            return embedded->str();
         llvm::SmallString<256> filename(file.getFilename());
         if (!llvm::sys::path::is_absolute(filename))
         {
@@ -605,10 +613,9 @@ private:
         return (*buffer)->getBuffer().str();
     }
 
-    std::string comparisonOperandSpelling(const llvm::ICmpInst& cmp, unsigned operand)
+    llvm::StringRef sourceLine(const llvm::DebugLoc& location)
     {
-        const auto location = cmp.getDebugLoc();
-        if (!location || !location.getLine() || !location.getCol())
+        if (!location || !location.getLine())
             return {};
         const auto* file = location->getFile();
         if (!file)
@@ -621,7 +628,15 @@ private:
         llvm::StringRef line(*cached->second);
         for (unsigned i = 1; i < location.getLine(); ++i)
             line = line.split('\n').second;
-        line = line.split('\n').first;
+        return line.split('\n').first;
+    }
+
+    std::string comparisonOperandSpelling(const llvm::ICmpInst& cmp, unsigned operand)
+    {
+        const auto location = cmp.getDebugLoc();
+        const auto line = sourceLine(location);
+        if (line.empty() || !location.getCol())
+            return {};
         const unsigned column = location.getCol() - 1;
         if (column >= line.size() || llvm::StringRef("<>=!").find(line[column]) == llvm::StringRef::npos)
             return {};
@@ -853,19 +868,34 @@ private:
 
     void finishBranchAssumes()
     {
-        // Clang gives the short-circuit branches rooted at one source
-        // predicate the same location. Join only connected branches that
-        // also have the same short-circuit exit.
+        // Require a shared exit and a single incoming edge to the RHS. Clang
+        // either shares a location or locates the controlling branch at the
+        // connective and the terminal branch at the whole expression.
         std::set<const llvm::BranchInst*> children;
         std::map<const llvm::BranchInst*, const llvm::BranchInst*> next;
         for (const auto& [branch, guard] : branches_)
             for (unsigned edge = 0; edge < 2; ++edge)
                 if (const auto* child = llvm::dyn_cast<llvm::BranchInst>(branch->getSuccessor(edge)->getTerminator()))
-                    if (branches_.count(child) && child->getDebugLoc() == branch->getDebugLoc() &&
+                    if (branches_.count(child) &&
                             child->getParent()->getSinglePredecessor() == branch->getParent() &&
                             (child->getSuccessor(0) == branch->getSuccessor(1 - edge) ||
                              child->getSuccessor(1) == branch->getSuccessor(1 - edge)))
                     {
+                        if (child->getDebugLoc() != branch->getDebugLoc())
+                        {
+                            const auto& lhs = branch->getDebugLoc();
+                            const auto& rhs = child->getDebugLoc();
+                            const auto line = sourceLine(lhs);
+                            const auto column = lhs.getCol();
+                            const auto connective = column && column <= line.size() ?
+                                                    line.drop_front(column - 1).take_front(2) : llvm::StringRef();
+                            if (lhs->getScope() != rhs->getScope() || lhs->getInlinedAt() != rhs->getInlinedAt() ||
+                                    (connective != "&&" && connective != "||"))
+                            {
+                                ++source_.omissions["short_circuit_event_without_provenance"];
+                                continue;
+                            }
+                        }
                         next.emplace(branch, child);
                         children.insert(child);
                     }
@@ -1177,6 +1207,7 @@ private:
     std::map<const llvm::Value*, Variable> returnStorage_;
     std::map<DebugKey, Variable> logicalNames_;
     std::map<const llvm::Function*, std::vector<DebugBinding>> debugBindings_;
+    std::set<const llvm::PHINode*> recoveredPhis_;
     std::map<const llvm::DILocation*, std::pair<const llvm::Instruction*, const llvm::Value*>> inlinedAssertions_;
     std::uint64_t nextSourceID_ = 0;
     const DebugBinding* activeAssignment_ = nullptr;
