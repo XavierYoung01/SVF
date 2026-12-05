@@ -30,6 +30,7 @@ namespace SVF
 class FullSparseRelationalAbstractInterpretation : public FullSparseAbstractInterpretation
 {
 public:
+    bool relationalOffsetBelowSize(const GepStmt* gep, const AddrStmt* address, const ICFGNode* node) override;
     using Base = FullSparseAbstractInterpretation;
     FullSparseRelationalAbstractInterpretation();
     void runOnModule() override;
@@ -54,7 +55,11 @@ protected:
 
 private:
     using Values = std::map<PackSSA::VersionID, OctagonDomain>;
-    std::set<const ICFGCycleWTO*> widenOnly_; ///< cycles whose narrowing stopped decreasing (T-111)
+    std::set<const ICFGCycleWTO*> widenOnly_;
+    std::map<const ICFGNode*, bool> onCycle_;
+    bool onCycle(const ICFGNode* node);
+    std::map<std::pair<const SVFVar*, const AddrStmt*>, bool> slotHoldsAllocation_;
+    bool baseIsAllocation(const SVFVar* base, const AddrStmt* address); ///< cycles whose narrowing stopped decreasing (T-111)
     PackRules rules_;
     std::unique_ptr<PackSSA> ssa_;
     Values values_;

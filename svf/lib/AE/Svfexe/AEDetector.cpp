@@ -95,12 +95,16 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     if (!object || svfir->isNullOrBlkObj(objId) ||
                             ae.isFreedMemory(addr, node))
                     {
+                        if (std::getenv("AE_RELATIONAL_SIZE_DEBUG"))
+                            SVFUtil::errs() << "AE_SIZE_SKIP gep=" << gep->getEdgeID() << " node=" << node->getId()
+                                            << " reason=" << (!object ? "noobj" : svfir->isNullOrBlkObj(objId) ? "nullblk" : "freed") << '\n';
                         hasUnknownSizeTarget = true;
                         continue;
                     }
                     u32_t size = 0;
                     u32_t lower = 0;
                     bool knownSize = false;
+                    const AddrStmt* allocation = nullptr;
                     // like `int arr[10]` which has constant size before runtime
                     if (svfir->getBaseObject(objId)->isConstantByteSize())
                     {
@@ -122,9 +126,10 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                             if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
                             {
                                 const auto bounds = ae.getAllocaInstByteSize(addrStmt);
-                                size = bounds.upperBound;
+                                size = bounds.lowerBound; // T-112: a run-time size can be as small as the lower bound
                                 lower = bounds.lowerBound;
                                 knownSize = true;
+                                allocation = addrStmt;
                             }
                         }
                     }
@@ -136,7 +141,13 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     }
                     // Calculate access offset and check for potential overflow
                     Interval accessOffset = accessOffsetForObject(*this, object, gepOffset);
-                    if (upperAtLeast(accessOffset, size))
+                    if (std::getenv("AE_RELATIONAL_SIZE_DEBUG") && upperAtLeast(accessOffset, size))
+                        SVFUtil::errs() << "AE_SIZE_CAND gep=" << gep->getEdgeID() << " node=" << node->getId()
+                                        << " alloc=" << (allocation ? 1 : 0) << " base=" << SVFUtil::isa<BaseObjVar>(object)
+                                        << " size=" << size << " off=" << accessOffset.toString() << '\n';
+                    if (upperAtLeast(accessOffset, size) &&
+                            !(allocation && SVFUtil::isa<BaseObjVar>(object) &&
+                              ae.relationalOffsetBelowSize(gep, allocation, node)))
                     {
                         addBugToReporter(stmt->getICFGNode(),
                         {Interval::closed(Rational(lower), Rational(size)), accessOffset}, stmt);
@@ -539,7 +550,7 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Inter
                 if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
                 {
                     const auto bounds = ae.getAllocaInstByteSize(addrStmt);
-                    size = bounds.upperBound;
+                    size = bounds.lowerBound; // T-112: a run-time size can be as small as the lower bound
                     lower = bounds.lowerBound;
                 }
             }

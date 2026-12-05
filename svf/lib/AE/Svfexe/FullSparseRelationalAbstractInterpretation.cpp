@@ -207,6 +207,10 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
             else if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(definition))
                 for (const auto* source : phi->getOpndVars())
                     operand(source);
+            else if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(definition))
+                if (RelationalOptions::AllocSize())
+                    for (const auto* size : address->getArrSize())
+                        operand(size); // Size(o) coordinate (D-049 prototype)
         }
     }
     // A numeric operand that is a comparison result or a cast (svf_assert(x == y)
@@ -1471,4 +1475,129 @@ void FullSparseRelationalAbstractInterpretation::skipRecursionWithTop(const Call
                 (void)pack;
                 values_.insert_or_assign(version, OctagonDomain::top());
             }
+}
+
+bool FullSparseRelationalAbstractInterpretation::relationalOffsetBelowSize(const GepStmt* gep, const AddrStmt* address,
+        const ICFGNode* node)
+{
+    // Size(o) prototype (D-049): the byte count of a heap allocation is its
+    // single size operand s, an SSA value. If the GEP base is the allocation's
+    // own result and the allocation node lies on no cycle, s cannot change
+    // between the allocation and the GEP, so offset <= s - 1 proves the GEP.
+    const bool dbg = std::getenv("AE_RELATIONAL_SIZE_DEBUG") != nullptr;
+    auto reject = [&](const char* why) { if (dbg) SVFUtil::errs() << "AE_SIZE_REJECT gep=" << gep->getEdgeID() << " " << why << '\n'; return false; };
+    if (!RelationalOptions::AllocSize() || !ssa_)
+        return false;
+    const auto& sizes = address->getArrSize();
+    if (sizes.size() != 1)
+        return reject("sizes");
+    if (!baseIsAllocation(gep->getRHSVar(), address))
+        return reject("base");
+    const auto* size = SVFUtil::dyn_cast<ValVar>(sizes.front());
+    if (!size || !adapter_.contains(*size))
+        return reject("sizevar");
+    if (onCycle(address->getICFGNode()))
+        return reject("cycle");
+    const auto& pairs = gep->getOffsetVarAndGepTypePairVec();
+    if (pairs.size() != 1 || !SVFUtil::isa<SVFPointerType>(pairs.front().second))
+        return reject("pairs");
+    const ValVar* index = pairs.front().first;
+    if (!index || !adapter_.contains(*index) ||
+            gep->getAccessPath().gepSrcPointeeType()->getByteSize() != 1)
+        return reject("index/elem");
+    const Variable i = adapter_.variable(*index);
+    const Variable n = adapter_.variable(*size);
+    const auto p = rules_.packOf(i);
+    if (!p || rules_.packOf(n) != p)
+        return reject(!p ? "index-unpacked" : "different-packs");
+    const OctagonDomain* pack = readPack(node, *p);
+    if (!pack || pack->isBottom())
+        return reject("nopack");
+    LinearExpression difference(i);
+    difference = difference - LinearExpression(n);
+    const Interval bound = pack->bound(difference);
+    const bool proved = bound.upper().isFinite() && bound.upper().value() <= Rational(-1);
+    if (std::getenv("AE_RELATIONAL_SIZE_DEBUG"))
+        SVFUtil::errs() << "AE_SIZE gep=" << gep->getEdgeID() << " node=" << node->getId() << " index=" << index->getId()
+                        << " size=" << size->getId() << " bound=" << bound.toString() << " proved=" << proved << '\n';
+    return proved;
+}
+
+bool FullSparseRelationalAbstractInterpretation::onCycle(const ICFGNode* start)
+{
+    const auto cached = onCycle_.find(start);
+    if (cached != onCycle_.end())
+        return cached->second;
+    std::set<const ICFGNode*> seen;
+    std::vector<const ICFGNode*> work;
+    for (const auto* edge : start->getOutEdges())
+        if (SVFUtil::isa<IntraCFGEdge>(edge))
+            work.push_back(edge->getDstNode());
+    bool found = false;
+    while (!work.empty() && !found)
+    {
+        const ICFGNode* n = work.back();
+        work.pop_back();
+        if (n == start)
+            found = true;
+        else if (seen.insert(n).second)
+            for (const auto* edge : n->getOutEdges())
+                if (SVFUtil::isa<IntraCFGEdge>(edge))
+                    work.push_back(edge->getDstNode());
+    }
+    // Recursion re-enters the function with fresh SSA values, which is fine.
+    onCycle_[start] = found;
+    return found;
+}
+
+bool FullSparseRelationalAbstractInterpretation::baseIsAllocation(const SVFVar* base, const AddrStmt* address)
+{
+    // The base is the allocation result itself, or a load from a stack slot
+    // that does not escape and whose every store writes that result (code
+    // without mem2reg keeps `p = malloc(n)` in such a slot).
+    if (base == address->getLHSVar())
+        return true;
+    const LoadStmt* load = nullptr;
+    for (const auto* edge : base->getInEdges())
+        if (const auto* l = SVFUtil::dyn_cast<LoadStmt>(edge))
+            load = l;
+    if (!load || base->getInEdges().size() != 1)
+        return false;
+    const auto* slotPointer = SVFUtil::dyn_cast<ValVar>(load->getRHSVar());
+    if (!slotPointer)
+        return false;
+    // The slot pointer must be the address of one stack object.
+    const AddrStmt* slotAddress = nullptr;
+    for (const auto* edge : slotPointer->getInEdges())
+    {
+        if (const auto* a = SVFUtil::dyn_cast<AddrStmt>(edge))
+            slotAddress = a;
+        else if (!SVFUtil::isa<StoreStmt>(edge))
+            return false;
+    }
+    if (!slotAddress || !slotAddress->getArrSize().empty())
+        return false;
+    const auto* slot = SVFUtil::dyn_cast<ObjVar>(slotAddress->getRHSVar());
+    const BaseObjVar* object = slot ? PAG::getPAG()->getBaseObject(slot->getId()) : nullptr;
+    if (!object || !object->isStack())
+        return false;
+    const auto key = std::make_pair(slotPointer, address);
+    const auto cached = slotHoldsAllocation_.find(key);
+    if (cached != slotHoldsAllocation_.end())
+        return cached->second;
+    bool ok = true;
+    std::size_t stores = 0;
+    // No escape: the slot address is only loaded from or stored through.
+    for (const auto* edge : slotPointer->getOutEdges())
+        if (!SVFUtil::isa<LoadStmt>(edge))
+            ok = false;
+    for (const auto* edge : slotPointer->getInEdges())
+        if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(edge))
+        {
+            ++stores;
+            ok &= store->getRHSVar() == address->getLHSVar();
+        }
+    ok &= stores >= 1;
+    slotHoldsAllocation_[key] = ok;
+    return ok;
 }

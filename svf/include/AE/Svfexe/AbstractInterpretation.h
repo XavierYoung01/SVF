@@ -290,6 +290,12 @@ protected:
     /// Narrow prev with cur; write the narrowed state back.  Returns true
     /// when narrowing is disabled or the narrowed state equals prev.
     /// Semi-sparse subclass scatters the narrowed ValVars on non-fixpoint.
+    /// Relational proof that a GEP on a heap allocation stays below its
+    /// symbolic size (Size(o) prototype); the Box engine has none.
+    virtual bool relationalOffsetBelowSize(const GepStmt*, const AddrStmt*, const ICFGNode*)
+    {
+        return false;
+    }
     virtual bool narrowCycleState(const SVF::AbstractDomain& prev,
                                   const SVF::AbstractDomain& cur,
                                   const ICFGCycleWTO* cycle);

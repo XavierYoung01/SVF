@@ -18,6 +18,8 @@ const Option<bool> RelationalOptions::ClosureAllOps(
     "ae-closure-all-ops", "Closure: link every binary and unary operation (pre-D-036 rule)", false);
 const Option<bool> RelationalOptions::ClosureBooleans(
     "ae-closure-booleans", "Closure: also link i1 values", false);
+const Option<bool> RelationalOptions::AllocSize(
+    "ae-alloc-size", "Size(o) prototype: heap allocation size operands as pack coordinates, checked at GEPs", false);
 const Option<bool> RelationalOptions::DumpPacks(
     "ae-dump-packs", "Print the relational packs", false);
 const Option<bool> RelationalOptions::PostCheck(

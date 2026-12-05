@@ -25,6 +25,7 @@ struct RelationalOptions
     /// Closure diagnostics: link every binary/unary operation (pre-D-036), and i1 values.
     static const Option<bool> ClosureAllOps;
     static const Option<bool> ClosureBooleans;
+    static const Option<bool> AllocSize;
     /// Print the computed packs.
     static const Option<bool> DumpPacks;
     /// After the fixpoint, re-execute every node once and check that each pack
