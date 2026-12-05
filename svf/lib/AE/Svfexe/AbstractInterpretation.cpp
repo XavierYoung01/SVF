@@ -346,6 +346,60 @@ static const LoadStmt* findBackingLoad(const SVFVar* var)
     return nullptr;
 }
 
+bool AbstractInterpretation::isBackingLoadCurrent(
+    const LoadStmt& load, const ObjVar& object, const ICFGNode* branch)
+{
+    const auto* base = svfir->getBaseObject(object.getId());
+    auto* pta = preAnalysis->getPointerAnalysis();
+    FIFOWorkList<const ICFGNode*> pending;
+    NodeBS visited;
+    pending.push(branch);
+    while (!pending.empty())
+    {
+        const ICFGNode* node = pending.pop();
+        if (!visited.test_and_set(node->getId()))
+            continue;
+        if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+        {
+            pending.push(ret->getCallICFGNode());
+            continue;
+        }
+        // AE has no mod/ref summary at this point. Calls may overwrite
+        // the object after the load, including through other functions.
+        if (SVFUtil::isa<CallICFGNode>(node))
+            return false;
+        const auto& statements = node->getSVFStmts();
+        auto statement = statements.rbegin();
+        for (; statement != statements.rend() && *statement != &load; ++statement)
+        {
+            const auto* store = SVFUtil::dyn_cast<StoreStmt>(*statement);
+            if (!store)
+                continue;
+            const PointsTo& targets = pta->getPts(store->getLHSVarID());
+            if (targets.empty() || pta->containBlackHoleNode(targets))
+                return false;
+            for (NodeID target : targets)
+                if (!svfir->isNullOrBlkObj(target) &&
+                        svfir->getBaseObject(target) == base)
+                    return false;
+        }
+        if (statement != statements.rend())
+            continue;
+
+        bool hasPredecessor = false;
+        for (const ICFGEdge* edge : node->getInEdges())
+            if (SVFUtil::isa<IntraCFGEdge>(edge) &&
+                    edge->getSrcNode()->getFun() == branch->getFun())
+            {
+                pending.push(edge->getSrcNode());
+                hasPredecessor = true;
+            }
+        if (!hasPredecessor)
+            return false;
+    }
+    return true;
+}
+
 /// Compute the interval constraint on one cmp operand given the predicate,
 /// branch direction (succ), which side it is on, and the other operand's
 /// interval. Returns top if no useful narrowing is possible.
@@ -571,7 +625,8 @@ bool AbstractInterpretation::collectSwitchRefinement(
     if (!targets.isSingleton() || targets.hasUnknownObject())
         return true;
     const ObjVar* object = objectAt(*targets.begin());
-    if (object && object->getId() != PAGBase::NullPtr && object->getId() != PAGBase::BlackHole)
+    if (object && !svfir->isNullOrBlkObj(object->getId()) &&
+            isBackingLoadCurrent(*load, *object, edge->getSrcNode()))
         return recordBranchRefinement(object->getId(),
                                       SVF::Interval::singleton(SVF::Rational(caseValue)), state,
                                       load->getICFGNode(), edge->getDstNode());
@@ -662,13 +717,13 @@ bool AbstractInterpretation::collectBranchRefinement(
                             }
                             else
                             {
-                                for (const SVF::Location location : ptrVal)
+                                const ObjVar* object = objectAt(*ptrVal.begin());
+                                if (object && !svfir->isNullOrBlkObj(object->getId()) &&
+                                        isBackingLoadCurrent(*load, *object, pred))
                                 {
-                                    if (const ObjVar* object = objectAt(location))
-
-                                        feasible &= recordBranchRefinement(
-                                                        object->getId(), narrowed, state,
-                                                        loadIcfg, succNode);
+                                    feasible &= recordBranchRefinement(
+                                                    object->getId(), narrowed, state,
+                                                    loadIcfg, succNode);
                                 }
                             }
                         }
