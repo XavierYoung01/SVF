@@ -16,6 +16,7 @@
 #include <llvm/Support/ModRef.h>
 #include <llvm/Support/Path.h>
 #include <cctype>
+#include <cstdlib>
 #include <llvm/Support/MemoryBuffer.h>
 #include <limits>
 #include <llvm/IR/DebugInfoMetadata.h>
@@ -39,7 +40,8 @@ class PackingSourceBuilder
 public:
     PackingSourceBuilder(LLVMModuleSet& modules, PointerAnalysis& pointsTo)
         : modules_(modules), pointsTo_(pointsTo), adapter_(*PAG::getPAG()),
-          duet_(RelationalOptions::Packing() == RelationalPackingPolicy::Duet)
+          duet_(RelationalOptions::Packing() == RelationalPackingPolicy::Duet),
+          traceRecovery_(duet_ && std::getenv("AE_DUET_TRACE_RECOVERY"))
     {
         for (const auto& [id, object] : *PAG::getPAG())
             nextSourceID_ = std::max(nextSourceID_, std::uint64_t(id) + 1);
@@ -54,7 +56,8 @@ public:
                 global.getDebugInfo(metadata);
                 if (duet_ && !metadata.empty() &&
                         (metadata.size() != 1 || metadata.front()->getExpression()->getNumElements() != 0))
-                    ++source_.omissions["global_without_whole_source_identity"];
+                    recordOmission("global_without_whole_source_identity", &global, nullptr, {},
+                                   global.getValueType()->isIntegerTy());
                 if (metadata.size() == 1 && metadata.front()->getExpression()->getNumElements() == 0 &&
                         !metadata.front()->getVariable()->getName().empty())
                 {
@@ -79,7 +82,8 @@ public:
             if (declarations.size() + intrinsics.size() != 1)
             {
                 if (duet_ && (!declarations.empty() || !intrinsics.empty()))
-                    ++source_.omissions["stack_slot_without_unique_source_identity"];
+                    recordOmission("stack_slot_without_unique_source_identity", object, object, {},
+                                   object->getAllocatedType()->isIntegerTy());
                 return;
             }
             const auto* variable = declarations.empty() ? intrinsics.front()->getVariable()
@@ -96,8 +100,10 @@ public:
                 return;
             if (expression->getNumElements() != 0)
             {
-                rememberVariable(*variable, inlined, *object->getFunction(), object->getAllocatedType());
-                ++source_.omissions["fragmented_address_declaration"];
+                const auto identity = rememberVariable(*variable, inlined, *object->getFunction(),
+                                      object->getAllocatedType());
+                recordOmission("fragmented_address_declaration", object, object, {identity},
+                               object->getAllocatedType()->isIntegerTy());
                 return;
             }
             const auto scope = subprogram ? subprogram->getName() : object->getFunction()->getName();
@@ -182,12 +188,18 @@ public:
             else if (const auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction))
                 bufferQuery(*gep);
             else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(&instruction); phi && !recoveredPhis_.count(phi))
-                ++source_.omissions[duet_ && !phi->isUsedByMetadata() ?
-                                   "phi_only_flow" : "phi_without_source_assignment"];
+            {
+                if (duet_ && !phi->isUsedByMetadata())
+                    ++source_.omissions["phi_only_flow"];
+                else
+                    recordOmission("phi_without_source_assignment", phi, phi, {}, phi->getType()->isIntegerTy());
+            }
             else if (const auto* switchInst = llvm::dyn_cast<llvm::SwitchInst>(&instruction))
                 assume(*switchInst, switchInst->getCondition());
         });
         finishBranchAssumes();
+        if (traceRecovery_)
+            dumpRecoveryDependencies();
         return std::move(source_);
     }
 
@@ -206,6 +218,154 @@ private:
     }
 
     using DebugKey = std::pair<const llvm::DILocalVariable*, const llvm::DILocation*>;
+
+    std::string traceValue(const llvm::Value* value) const
+    {
+        if (!value || !modules_.hasValueNode(value) || llvm::isa<llvm::ConstantInt>(value) ||
+                llvm::isa<llvm::ConstantFP>(value))
+            return {};
+        return "v" + std::to_string(modules_.getValueNode(value));
+    }
+
+    void recordOmission(const char* reason, const llvm::Value* value, const llvm::Instruction* event,
+                        const std::set<Variable>& identities = {}, std::optional<bool> integer = std::nullopt)
+    {
+        ++source_.omissions[reason];
+        if (!traceRecovery_)
+            return;
+
+        const auto* node = event && modules_.hasICFGNode(event) ? modules_.getICFGNode(event) : nullptr;
+        const auto location = event ? event->getDebugLoc() : llvm::DebugLoc();
+        auto& out = SVFUtil::outs();
+        out << "AE_DUET_MISS\t" << reason << '\t' << (node ? node->getId() : 0)
+            << '\t' << (integer ? (*integer ? "integer" : "other") : "unknown")
+            << '\t' << traceValue(value) << '\t';
+        for (const auto variable : identities)
+            out << "s" << variable.id() << " ";
+        out << '\t' << (location ? location->getFilename().str() : std::string())
+            << '\t' << (location ? location.getLine() : 0) << '\t' << (location ? location.getCol() : 0)
+            << '\t';
+        std::string rendered;
+        llvm::raw_string_ostream buffer(rendered);
+        if (event)
+            event->print(buffer);
+        else if (value)
+            value->printAsOperand(buffer, true);
+        std::replace(rendered.begin(), rendered.end(), '\t', ' ');
+        std::replace(rendered.begin(), rendered.end(), '\n', ' ');
+        out << rendered << '\n';
+    }
+
+    void dumpRecoveryDependencies()
+    {
+        auto& out = SVFUtil::outs();
+        const auto* pag = PAG::getPAG();
+        for (const auto& [variable, symbol] : source_.symbols)
+        {
+            out << "AE_DUET_SYMBOL\ts" << variable.id() << '\t' << (symbol.integer ? "integer" : "other")
+                << '\t' << (symbol.global ? "global" : "local") << '\t' << symbol.name << '\t';
+            if (const auto promoted = source_.promotedCoordinates.find(variable);
+                    promoted != source_.promotedCoordinates.end())
+                for (Variable coordinate : promoted->second)
+                    out << (coordinate.role() == Variable::Role::ObjectContent ? "o" : "v") << coordinate.id() << ' ';
+            if (variable.role() == Variable::Role::ObjectContent)
+                out << "o" << variable.id();
+            out << '\n';
+        }
+        forEachInstruction([&](llvm::Instruction& instruction)
+        {
+            const auto output = traceValue(&instruction);
+            std::set<std::string> operands;
+            for (const auto& operand : instruction.operands())
+                if (const auto name = traceValue(operand.get()); !name.empty())
+                {
+                    operands.insert(name);
+                    if (operand->getType()->isIntegerTy() && !llvm::isa<llvm::CmpInst>(operand.get()))
+                        out << "AE_DUET_SCALAR\t" << name << '\n';
+                }
+            const auto dependencies = [&](const std::string& destination, const std::set<std::string>& sources)
+            {
+                if (destination.empty() || sources.empty())
+                    return;
+                out << "AE_DUET_DEP\t" << destination << '\t';
+                for (const auto& source : sources)
+                    out << source << ' ';
+                out << '\n';
+            };
+            const auto memory = [&](const llvm::Value* pointer)
+            {
+                std::set<std::string> objects;
+                if (!modules_.hasValueNode(pointer))
+                    return objects;
+                const auto& pointsTo = pointsTo_.getPts(modules_.getValueNode(pointer));
+                for (NodeID id : pointsTo)
+                    if (pag->isNullOrBlkObj(id))
+                        objects.insert("*");
+                    else if (const auto* base = pag->getBaseObject(id))
+                    {
+                        objects.insert("o" + std::to_string(id));
+                        objects.insert("o" + std::to_string(base->getId()));
+                    }
+                if (objects.empty())
+                    objects.insert("*");
+                return objects;
+            };
+            std::set<std::string> writes;
+            if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(&instruction))
+            {
+                const auto objects = memory(load->getPointerOperand());
+                operands.insert(objects.begin(), objects.end());
+            }
+            else if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction))
+            {
+                writes = memory(store->getPointerOperand());
+                for (const auto& target : writes)
+                    dependencies(target, operands);
+            }
+            dependencies(output, operands);
+            if (!modules_.hasICFGNode(&instruction))
+                return;
+            const auto* node = modules_.getICFGNode(&instruction);
+            out << "AE_DUET_SITE\t" << node->getId() << '\t' << instruction.getFunction()->getName().str() << '\t';
+            for (const auto& operand : operands)
+                out << operand << ' ';
+            out << '\t';
+            for (const auto& destination : writes)
+                out << destination << ' ';
+            out << '\n';
+            if (llvm::isa<llvm::BranchInst>(instruction) || llvm::isa<llvm::SwitchInst>(instruction))
+            {
+                out << "AE_DUET_CONTROL\t" << instruction.getFunction()->getName().str() << '\t';
+                for (const auto& operand : operands)
+                    out << operand << ' ';
+                out << '\n';
+            }
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+            {
+                if (const auto* callee = call->getCalledFunction())
+                    out << "AE_DUET_CALL\t" << call->getId() << '\t' << callee->getName() << '\n';
+                for (const auto* outgoing : node->getOutEdges())
+                    if (const auto* edge = SVFUtil::dyn_cast<CallCFGEdge>(outgoing))
+                    {
+                        out << "AE_DUET_CALL\t" << call->getId() << '\t'
+                            << edge->getDstNode()->getFun()->getName() << '\n';
+                        for (const auto* binding : edge->getCallPEs())
+                        {
+                            std::set<std::string> actuals;
+                            for (const auto* actual : binding->getOpndVars())
+                                actuals.insert("v" + std::to_string(actual->getId()));
+                            dependencies("v" + std::to_string(binding->getRes()->getId()), actuals);
+                        }
+                    }
+                if (const auto* continuation = call->getRetICFGNode())
+                    for (const auto* incoming : continuation->getInEdges())
+                        if (const auto* edge = SVFUtil::dyn_cast<RetCFGEdge>(incoming))
+                            if (const auto* binding = edge->getRetPE())
+                                dependencies("v" + std::to_string(binding->getLHSVarID()),
+                                             {"v" + std::to_string(binding->getRHSVarID())});
+            }
+        });
+    }
 
     struct DebugBinding
     {
@@ -233,9 +393,10 @@ private:
             if (duet_ && !marker.getVariable()->isArtificial())
             {
                 const auto& location = marker.getDebugLoc();
-                rememberVariable(*marker.getVariable(), location ? location->getInlinedAt() : nullptr,
-                                 *anchor.getFunction(), nullptr);
-                ++source_.omissions["debug_value_without_single_source_operand"];
+                const auto identity = rememberVariable(*marker.getVariable(), location ? location->getInlinedAt() : nullptr,
+                                      *anchor.getFunction(), nullptr);
+                recordOmission("debug_value_without_single_source_operand", nullptr, &anchor, {identity},
+                               isDebugInteger(marker.getVariable()->getType()));
             }
             return;
         }
@@ -391,7 +552,8 @@ private:
                                anchor.getParent() == &anchor.getFunction()->getEntryBlock() && !inlined;
         debugBindings_[anchor.getFunction()].push_back({&anchor, value, variable, complete, parameter});
         if (!complete)
-            ++source_.omissions["partial_or_computed_debug_value"];
+            recordOmission("partial_or_computed_debug_value", value, &anchor, {variable},
+                           isDebugInteger(declaration.getType()));
         if (parameter)
             parameters_[modules_.getFunEntryICFGNode(anchor.getFunction())].emplace(argument->getArgNo(), variable);
         if (complete && modules_.hasValueNode(value))
@@ -424,6 +586,7 @@ private:
                 matching.insert(variable);
         if (matching.empty())
             return std::nullopt;
+        const auto candidates = traceRecovery_ ? matching : std::set<Variable>{};
         if (matching.size() > 1)
         {
             for (auto it = matching.begin(); it != matching.end();)
@@ -438,7 +601,8 @@ private:
         }
         if (matching.size() == 1)
             return Expression{matching, LinearExpression(*matching.begin()), true};
-        ++source_.omissions["ambiguous_promoted_operand"];
+        recordOmission("ambiguous_promoted_operand", &value, &event, candidates,
+                       value.getType()->isIntegerTy());
         return Expression{{}, std::nullopt, false};
     }
 
@@ -470,7 +634,8 @@ private:
         if (binding.complete && rhs.recovered)
             source_.assignments.push_back(std::move(assignment));
         else if (duet_ && binding.complete)
-            ++source_.omissions["promoted_assignment_without_source_rhs"];
+            recordOmission("promoted_assignment_without_source_rhs", binding.value, binding.anchor, {binding.variable},
+                           source_.symbols.at(binding.variable).integer);
     }
 
     bool assignPhi(Variable target, const llvm::PHINode& phi)
@@ -584,7 +749,8 @@ private:
             const auto offset = bitOffset + member->getOffsetInBits();
             if (member->isBitField() || offset % 8 || !member->getSizeInBits())
             {
-                ++source_.omissions["field_without_byte_identity"];
+                recordOmission("field_without_byte_identity", &address,
+                               llvm::dyn_cast<llvm::Instruction>(&address), {}, isDebugInteger(memberType));
                 continue;
             }
             const auto* leaf = memberType;
@@ -627,7 +793,8 @@ private:
         const auto& aliases = pointsTo_.getPts(modules_.getValueNode(&gep));
         if (aliases.count() != 1)
         {
-            ++source_.omissions["field_without_unique_native_coordinate"];
+            recordOmission("field_without_unique_native_coordinate", &gep, &gep, {variable},
+                           source_.symbols.at(variable).integer);
             return;
         }
         for (NodeID id : aliases)
@@ -870,7 +1037,9 @@ private:
                 ++source_.omissions["unobserved_compiler_storage"];
                 return;
             }
-            ++source_.omissions[target ? "store_without_location" : "store_without_source_target"];
+            recordOmission(target ? "store_without_location" : "store_without_source_target",
+                           store.getValueOperand(), &store, target.value_or(std::set<Variable>{}),
+                           store.getValueOperand()->getType()->isIntegerTy());
             source_.unknownWrites.insert(node);
             return;
         }
@@ -883,7 +1052,8 @@ private:
         else if (rhs.recovered)
             source_.assignments.push_back(effect);
         else
-            ++source_.omissions["store_without_source_rhs"];
+            recordOmission("store_without_source_rhs", store.getValueOperand(), &store, *target,
+                           store.getValueOperand()->getType()->isIntegerTy());
         source_.writes[node].push_back(std::move(effect));
     }
 
@@ -1114,7 +1284,7 @@ private:
                 location = definition->getDebugLoc();
         if (!predicate.recovered || !location)
         {
-            ++source_.omissions["assume_without_source_predicate"];
+            recordOmission("assume_without_source_predicate", condition, &instruction, predicate.variables);
             return;
         }
         PackingSource::Guard guard{std::move(predicate.variables), {}};
@@ -1198,7 +1368,8 @@ private:
                                     llvm::isa<llvm::DILexicalBlock>(lhs->getScope());
                             if (!sameScope || (!lexicalPredicate && connective != "&&" && connective != "||"))
                             {
-                                ++source_.omissions["short_circuit_event_without_provenance"];
+                                recordOmission("short_circuit_event_without_provenance", branch->getCondition(), branch,
+                                               event.guard.referenced);
                                 continue;
                             }
                         }
@@ -1605,6 +1776,7 @@ private:
     PointerAnalysis& pointsTo_;
     SVFIRAdapter adapter_;
     const bool duet_;
+    const bool traceRecovery_;
     PackingSource source_;
     std::map<const llvm::Value*, Variable> objects_;
     std::map<const llvm::Value*, std::map<std::uint64_t, SourceField>> fields_;
