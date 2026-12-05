@@ -2,59 +2,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "AE/Svfexe/PublishedPacking.h"
 #include "AE/Svfexe/RelationalOptions.h"
-#include "AE/Svfexe/AbsExtAPI.h"
-#include "AE/Svfexe/AEDetector.h"
 #include "SVFValues/SVFVariables.h"
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "Util/SVFUtil.h"
-#include "Util/Options.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
+#include <iterator>
 #include <tuple>
 
 using namespace SVF;
 
 namespace
 {
-// Use the independent native interval/Address state for reachability and
-// memory locations. It shares the native PAG and the input entry policy.
-class ImpactIntervals : public AbstractInterpretation
-{
-public:
-    const std::vector<const CallICFGNode*>& context() const
-    {
-        return context_;
-    }
-
-protected:
-    void handleFunCall(const CallICFGNode* site) override
-    {
-        context_.push_back(site);
-        AbstractInterpretation::handleFunCall(site);
-        context_.pop_back();
-    }
-
-
-    void handleExtCall(const CallICFGNode* call) override
-    {
-        const auto* function = call->getCalledFunction();
-        if (function && (function->getName() == "svf_assert" ||
-                         function->getName() == "svf_assert_eq"))
-        {
-            utils->checkpoints.erase(call);
-            return;
-        }
-        AbstractInterpretation::handleExtCall(call);
-    }
-
-private:
-    std::vector<const CallICFGNode*> context_;
-};
-
-using AccessKey = std::tuple<const ICFGNode*, const GepStmt*, const SVFVar*, const SVFVar*,
-      const BaseObjVar*, const ObjVar*, std::vector<const CallICFGNode*>>;
-using Accesses = std::map<AccessKey, BufOverflowDetector::RangeObservation>;
-
 std::optional<LinearExpression> singleton(const Interval& interval)
 {
     if (interval.isSingleton() && interval.lower().isFinite())
@@ -62,13 +22,13 @@ std::optional<LinearExpression> singleton(const Interval& interval)
     return std::nullopt;
 }
 
-void addAccessQueries(PackingSource& source, const Accesses& accesses)
+void addAccessQueries(PackingSource& source, const ImpactAccesses& accesses)
 {
     const LinearExpression one(Rational(1));
     using Obligation = std::tuple<const ICFGNode*, const GepStmt*, const SVFVar*, const SVFVar*,
           const BaseObjVar*, std::vector<const CallICFGNode*>, std::string>;
     std::set<Obligation> emitted;
-    for (const auto& [key, access] : accesses)
+    for (const auto& [key, access] : accesses.records)
     {
         auto relative = singleton(access.relativeLastByte);
         if (access.gep)
@@ -151,47 +111,18 @@ void addAccessQueries(PackingSource& source, const Accesses& accesses)
     }
 }
 
-}
-
-RelationPacking SVF::makePublishedPacks(const PackingSource* source, ICFG& cfg)
+const PackingSource& requireSource(const PackingSource* source)
 {
     if (!source)
     {
         SVFUtil::errs() << "ae: the selected packing requires source events from the frontend\n";
         std::exit(2);
     }
-    RelationPacking packs;
-    PackingSource expanded;
-    const bool impact = RelationalOptions::Packing() == RelationalPackingPolicy::Impact;
-    if (impact)
-    {
-        ImpactIntervals intervals;
-        Accesses accesses;
-        if (RelationalOptions::AllocSize() && Options::BufferOverflowCheck())
-            intervals.addDetector(std::make_unique<BufOverflowDetector>(intervals,
-                    [&](const BufOverflowDetector::RangeObservation& access)
-        {
-            const auto [item, fresh] = accesses.emplace(std::make_tuple(
-                    access.node, access.gep, access.pointer, access.count, access.allocation, access.target,
-                    intervals.context()), access);
-            if (!fresh)
-            {
-                item->second.baseOffset.joinWith(access.baseOffset);
-                item->second.relativeLastByte.joinWith(access.relativeLastByte);
-            }
-        }));
-        intervals.runOnModule();
-        if (RelationalOptions::AllocSize())
-        {
-            expanded = *source;
-            addAccessQueries(expanded, accesses);
-            source = &expanded;
-        }
-        packs = publishedImpactPacking(*source, cfg, intervals);
-    }
-    else
-        packs = publishedDuetPacking(*source);
+    return *source;
+}
 
+RelationPacking nativePacks(const PackingSource* source, const RelationPacking& packs, bool impact)
+{
     SVFUtil::outs() << "AE_PACKING_SOURCE policy=" << (impact ? "impact" : "duet")
                     << " symbols=" << source->symbols.size() << " assignments=" << source->assignments.size()
                     << " assumes=" << source->assumes.size() << " queries=" << source->queries.size()
@@ -241,4 +172,42 @@ RelationPacking SVF::makePublishedPacks(const PackingSource* source, ICFG& cfg)
                     << " largest=" << largest << " policy=" << (impact ? "impact" : "duet")
                     << " source_packs=" << packs.size() << '\n';
     return native;
+}
+
+}
+
+void ImpactAccesses::observe(const Observation& access, const Context& callers)
+{
+    // The sparse traversal includes a null entry marker before real calls.
+    const auto first = !callers.empty() && !callers.front() ? std::next(callers.begin()) : callers.begin();
+    const auto [item, fresh] = records.emplace(Key{access.node, access.gep, access.pointer,
+            access.count, access.allocation, access.target, Context(first, callers.end())}, access);
+    if (!fresh)
+    {
+        item->second.baseOffset.joinWith(access.baseOffset);
+        item->second.relativeLastByte.joinWith(access.relativeLastByte);
+    }
+}
+
+RelationPacking SVF::makePublishedDuetPacks(const PackingSource* source)
+{
+    return nativePacks(source, publishedDuetPacking(requireSource(source)), false);
+}
+
+RelationPacking SVF::makePublishedImpactPacks(const PackingSource* source, ICFG& cfg,
+        AbstractInterpretation& box, const ImpactAccesses& accesses)
+{
+    requireSource(source);
+    PackingSource expanded;
+    if (RelationalOptions::AllocSize())
+    {
+        expanded = *source;
+        addAccessQueries(expanded, accesses);
+        source = &expanded;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    auto packs = publishedImpactPacking(*source, cfg, box);
+    SVFUtil::outs() << "AE_IMPACT_SETUP packing_s="
+                    << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << '\n';
+    return nativePacks(source, packs, true);
 }

@@ -5,10 +5,12 @@
 
 #include "AE/Core/NumericalDomain.h"
 #include "AE/Core/RelationPacking.h"
+#include "AE/Svfexe/AEDetector.h"
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace SVF
@@ -89,9 +91,21 @@ struct PackingSource
     std::map<std::string, std::size_t> omissions;
 };
 
-/// Build and report the selected source policy. Singleton numerical values
-/// are represented by the native Box component.
-RelationPacking makePublishedPacks(const PackingSource* source, ICFG& cfg);
+/// Per-target access bounds collected during the sparse Box solve.
+struct ImpactAccesses
+{
+    using Context = std::vector<const CallICFGNode*>;
+    using Key = std::tuple<const ICFGNode*, const GepStmt*, const SVFVar*, const SVFVar*,
+          const BaseObjVar*, const ObjVar*, Context>;
+    using Observation = BufOverflowDetector::RangeObservation;
+    std::map<Key, Observation> records;
+    void observe(const Observation& access, const Context& context);
+};
+
+/// Build and report the source policy. The runtime Box holds singleton values.
+RelationPacking makePublishedDuetPacks(const PackingSource* source);
+RelationPacking makePublishedImpactPacks(const PackingSource* source, ICFG& cfg,
+        AbstractInterpretation& box, const ImpactAccesses& accesses);
 
 /// Algorithm 2, including singleton program variables.
 RelationPacking publishedDuetPacking(const PackingSource& source);

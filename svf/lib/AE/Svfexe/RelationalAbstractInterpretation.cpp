@@ -59,7 +59,7 @@ void RelationalAbstractInterpretation::computePacks()
     if (RelationalOptions::usesPublishedPacking())
     {
         rules_.setPackingSource(packingSource_);
-        rules_.setPacks(makePublishedPacks(packingSource_, *icfg));
+        rules_.setPacks(makePublishedDuetPacks(packingSource_));
         return;
     }
     DuetPacking duet(*svfir, adapter_, *preAnalysis->getPointerAnalysis());

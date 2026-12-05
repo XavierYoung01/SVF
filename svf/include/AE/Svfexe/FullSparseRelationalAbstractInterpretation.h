@@ -83,6 +83,9 @@ private:
     double tMerge_ = 0, tStatement_ = 0, tRead_ = 0, tCycle_ = 0, tSetup_ = 0;
 
     void computePacks();
+    RelationPacking runImpactBoxAndPack(bool eager);
+    void resetEagerBoxState();
+    bool impactEagerPrepass_ = false;
     /// On-demand packing: keep the packs that Box-May numeric queries read.
     RelationPacking demandedPacks(RelationPacking packs);
     /// AE_PACK_ATTRIB: per Box-May query, whether eager Closure keeps the

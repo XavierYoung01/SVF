@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <utility>
 #include <sstream>
 #include <fstream>
 
@@ -60,7 +61,7 @@ void FullSparseRelationalAbstractInterpretation::computePacks()
     if (RelationalOptions::usesPublishedPacking())
     {
         rules_.setPackingSource(packingSource_);
-        rules_.setPacks(makePublishedPacks(packingSource_, *icfg));
+        rules_.setPacks(makePublishedDuetPacks(packingSource_));
         return;
     }
     DuetPacking duet(*svfir, adapter_, *preAnalysis->getPointerAnalysis());
@@ -759,9 +760,78 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
                     << " defining_nodes=" << definedNodes_ << '\n';
 }
 
+RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(bool eager)
+{
+    ImpactAccesses accesses;
+    const auto boxStart = std::chrono::steady_clock::now();
+    std::vector<std::unique_ptr<AEDetector>> eagerDetectors;
+    if (eager)
+    {
+        // Use fresh detectors for the eager prepass. Their offsets, alarms and
+        // ledger belong to the Box run and must not enter the eager product.
+        eagerDetectors.swap(detectors);
+        if (Options::BufferOverflowCheck())
+            addDetector(std::make_unique<BufOverflowDetector>());
+        if (Options::NullDerefCheck())
+            addDetector(std::make_unique<NullptrDerefDetector>());
+    }
+    const bool observeAccesses = RelationalOptions::AllocSize() && Options::BufferOverflowCheck();
+    if (observeAccesses)
+        addDetector(std::make_unique<BufOverflowDetector>(*this, [&](const auto& access)
+        {
+            accesses.observe(access, activeCallContext_);
+        }));
+
+    if (eager)
+    {
+        // The prepass uses the same transfer and detector models, but
+        // verification checkpoints and reports belong to the eager product.
+        auto& ledger = QueryLedger::instance();
+        auto eagerLedger = std::exchange(ledger, QueryLedger{});
+        impactEagerPrepass_ = true;
+        analyseWithoutReporting();
+        impactEagerPrepass_ = false;
+        ledger = std::move(eagerLedger);
+        eagerDetectors.swap(detectors);
+    }
+    else
+    {
+        Base::runOnModule();
+        if (observeAccesses)
+            detectors.pop_back();
+    }
+    const double boxSeconds =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - boxStart).count();
+    SVFUtil::outs() << "AE_IMPACT_BOX mode=" << (eager ? "eager" : "integrated")
+                    << " sparse_box_s=" << boxSeconds << " reached=" << getAnalyzedNodes().size() << '\n';
+    Timer setup(tSetup_);
+    if (eager)
+        tSetup_ += boxSeconds;
+    return makePublishedImpactPacks(packingSource_, *icfg, *this, accesses);
+}
+
+void FullSparseRelationalAbstractInterpretation::resetEagerBoxState()
+{
+    // Eager starts from bottom, with a clean solver and query ledger, once its
+    // packs have been selected. Integrated keeps the usual pass-1 state.
+    abstractTrace_.clear();
+    definedValues_.clear();
+    memorySupport().clear();
+    allAnalyzedNodes.clear();
+    preIterationInputs_.clear();
+    lastExecutedContexts_.clear();
+    widenOnly_.clear();
+    nonDecreasingNarrow_ = 0;
+    tMerge_ = tStatement_ = tRead_ = tCycle_ = 0;
+    relational_ = interval_ = assumptions_ = 0;
+    resetPackState();
+}
+
 void FullSparseRelationalAbstractInterpretation::runOnModule()
 {
     const auto start = std::chrono::steady_clock::now();
+    const bool impact = RelationalOptions::usesPublishedPacking() &&
+                        RelationalOptions::Packing() == RelationalPackingPolicy::Impact;
     if (RelationalOptions::Integrated())
     {
         QueryLedger::enableInMemory();
@@ -772,12 +842,21 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
         RelationPacking full;
         {
             Timer t(tSetup_);
-            computePacks();
-            full = rules_.packs();
-            rules_.setPacks({});
+            if (!impact)
+            {
+                computePacks();
+                full = rules_.packs();
+                rules_.setPacks({});
+            }
             buildPackSSA();
         }
-        Base::runOnModule();
+        if (impact)
+        {
+            full = runImpactBoxAndPack(false);
+            rules_.setPackingSource(packingSource_);
+        }
+        else
+            Base::runOnModule();
         const double pass1 = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         {
             Timer t(tSetup_);
@@ -926,9 +1005,21 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
     }
     else
     {
+        if (impact)
+        {
+            {
+                Timer t(tSetup_);
+                buildPackSSA();
+            }
+            auto packs = runImpactBoxAndPack(true);
+            resetEagerBoxState();
+            rules_.setPackingSource(packingSource_);
+            rules_.setPacks(std::move(packs));
+        }
         {
             Timer t(tSetup_);
-            computePacks();
+            if (!impact)
+                computePacks();
             buildPackSSA();
         }
         Base::runOnModule();
@@ -1871,6 +1962,14 @@ bool FullSparseRelationalAbstractInterpretation::narrowCycleState(const SVF::Abs
 
 void FullSparseRelationalAbstractInterpretation::handleExtCall(const CallICFGNode* call)
 {
+    if (impactEagerPrepass_)
+        if (const auto* callee = call->getCalledFunction())
+        {
+            const auto& name = callee->getName();
+            if (name == "svf_assert" || name == "svf_assert_eq" || name == "SAFE_BUFACCESS" ||
+                    name == "UNSAFE_BUFACCESS" || name == "SAFE_LOAD" || name == "UNSAFE_LOAD")
+                return;
+        }
     Base::handleExtCall(call);
     if (!hasAbsState(call))
         return;

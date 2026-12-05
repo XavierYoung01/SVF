@@ -272,6 +272,19 @@ void AbstractInterpretation::analyse()
     analyzeFromAllProgEntries();
 }
 
+void AbstractInterpretation::analyseWithoutReporting()
+{
+    AEStat passStat(this);
+    AbsExtAPI passAPI(this);
+    auto* savedStat = stat;
+    auto* savedAPI = utils;
+    stat = &passStat;
+    utils = &passAPI;
+    analyse();
+    utils = savedAPI;
+    stat = savedStat;
+}
+
 /// Analyze the entry functions selected by collectProgEntryFuns().
 /// Abstract state is shared across entry points so that functions analyzed from
 /// earlier entries are not re-analyzed from scratch.

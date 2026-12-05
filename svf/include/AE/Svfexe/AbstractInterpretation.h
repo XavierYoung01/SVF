@@ -354,6 +354,9 @@ protected:
         const ICFGNode* succ);
 
 protected:
+    /// Solve an auxiliary pass without reporting or checking test checkpoints.
+    void analyseWithoutReporting();
+
     /// Initialize abstract state for the global ICFG node and process global
     /// statements
     virtual void handleGlobalNode();
@@ -448,7 +451,7 @@ protected:
     allAnalyzedNodes; // All nodes ever analyzed (across all entry points)
 
     std::vector<std::unique_ptr<AEDetector>> detectors;
-    AbsExtAPI* utils;
+    AbsExtAPI* utils = nullptr;
 
 protected:
 
