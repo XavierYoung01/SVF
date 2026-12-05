@@ -481,7 +481,10 @@ protected:
     bool equivalentValues(const State& left, const State& right) const;
 
     Map<const ICFGNode*, State> abstractTrace_;
-    Map<const ICFGNode*, ComponentInput> preIterationInputs_;
+    using ComponentContext = std::vector<const CallICFGNode*>;
+    Map<std::pair<const ICFGNode*, ComponentContext>, ComponentInput> preIterationInputs_;
+    Map<const ICFGNode*, ComponentContext> lastExecutedContexts_;
+    ComponentContext activeCallContext_;
     Map<const ICFGNode*, NodeBS> definedValues_;
 
     bool shouldApplyNarrowing(const FunObjVar* fun);

@@ -815,6 +815,7 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
  */
 void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller)
 {
+    activeCallContext_.push_back(caller);
     auto it = preAnalysis->getFuncToWTO().find(funEntry->getFun());
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
 
@@ -827,8 +828,15 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
 
         bool inputInstalled = false;
         if (!isInputCoveredByPreIteration(comp, inputInstalled))
+        {
             handleWTOComponent(comp, caller, inputInstalled);
+            const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+            const ICFGNode* head = singleton ? singleton->getICFGNode()
+                                   : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+            lastExecutedContexts_.insert_or_assign(head, activeCallContext_);
+        }
     }
+    activeCallContext_.pop_back();
 }
 
 std::optional<AbstractInterpretation::ComponentInput>
@@ -912,8 +920,12 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                 collectComponentScalarInputs(node, input->state);
         }
     }
-    const auto previous = preIterationInputs_.find(head);
+    const auto key = std::make_pair(head, activeCallContext_);
+    const auto previous = preIterationInputs_.find(key);
     if (previous != preIterationInputs_.end() &&
+            lastExecutedContexts_.find(head) != lastExecutedContexts_.end() &&
+            lastExecutedContexts_.at(head) == activeCallContext_ &&
+            input->hasDefinedValues == previous->second.hasDefinedValues &&
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
             input->state.isSubsetOf(previous->second.state) == CheckResult::True)
@@ -924,7 +936,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                                                   input->memorySupport, input->hasDefinedValues});
         inputInstalled = true;
     }
-    preIterationInputs_.insert_or_assign(head, std::move(*input));
+    preIterationInputs_.insert_or_assign(key, std::move(*input));
     return false;
 }
 

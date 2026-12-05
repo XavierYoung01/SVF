@@ -760,6 +760,8 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
         // Forced functions restart from bottom, as in the eager run: a cycle
         // whose head already holds the pass-1 fixpoint would otherwise count
         // as converged before the packs (and the Box values they reduce) grow.
+        preIterationInputs_.clear();
+        lastExecutedContexts_.clear();
         std::size_t forgotten = 0;
         for (const auto& [id, node] : *icfg)
         {
@@ -774,7 +776,6 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
                 ++forgotten;
             }
             definedValues_.erase(node);
-            preIterationInputs_.erase(node);
         }
         SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED forced_functions=" << forcedFunctions_.size()
                         << " forgotten_nodes=" << forgotten << '\n';
