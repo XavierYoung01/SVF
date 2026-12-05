@@ -374,6 +374,8 @@ private:
         Variable variable;
         bool complete;
         bool parameter;
+        const llvm::DILocalVariable* declaration;
+        llvm::DebugLoc location;
     };
 
     struct DebugValue
@@ -550,7 +552,8 @@ private:
         const auto* argument = llvm::dyn_cast_or_null<llvm::Argument>(value);
         const bool parameter = argument && declaration.getArg() == argument->getArgNo() + 1 &&
                                anchor.getParent() == &anchor.getFunction()->getEntryBlock() && !inlined;
-        debugBindings_[anchor.getFunction()].push_back({&anchor, value, variable, complete, parameter});
+        debugBindings_[anchor.getFunction()].push_back({&anchor, value, variable, complete, parameter,
+                                                        &declaration, location});
         if (!complete)
             recordOmission("partial_or_computed_debug_value", value, &anchor, {variable},
                            isDebugInteger(declaration.getType()));
@@ -587,13 +590,36 @@ private:
         if (matching.empty())
             return std::nullopt;
         const auto candidates = traceRecovery_ ? matching : std::set<Variable>{};
+        const auto location = activeAssignment_ ? activeAssignment_->location : event.getDebugLoc();
+        if (duet_ && matching.size() > 1 && location)
+        {
+            std::set<Variable> visible;
+            for (const auto candidate : matching)
+            {
+                const auto* binding = current.at(candidate);
+                const auto* inlined = binding->location ? binding->location->getInlinedAt() : nullptr;
+                if (inlined != location->getInlinedAt())
+                    continue;
+                for (const llvm::DILocalScope* lexical = location->getScope(); lexical;)
+                {
+                    if (lexical == binding->declaration->getScope())
+                    {
+                        visible.insert(candidate);
+                        break;
+                    }
+                    const auto* block = llvm::dyn_cast<llvm::DILexicalBlockBase>(lexical);
+                    lexical = block ? block->getScope() : nullptr;
+                }
+            }
+            if (!visible.empty())
+                matching = std::move(visible);
+        }
         if (matching.size() > 1)
         {
             for (auto it = matching.begin(); it != matching.end();)
             {
                 const auto& name = source_.symbols.at(*it).name;
-                if (&value == preferredOperand_ && !preferredSpelling_.empty() &&
-                        name.substr(name.rfind("::") + 2) == preferredSpelling_)
+                if (&value == preferredOperand_ && preferredSpellings_.count(name.substr(name.rfind("::") + 2)))
                     ++it;
                 else
                     it = matching.erase(it);
@@ -941,16 +967,29 @@ private:
         }
         Expression result;
         std::vector<Expression> operands;
-        for (const llvm::Use& use : instruction->operands())
+        const auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(instruction);
+        char arithmetic = 0;
+        if (duet_ && binary && debugBindings_.count(event.getFunction()))
+            switch (binary->getOpcode())
+            {
+            case llvm::Instruction::Add: arithmetic = '+'; break;
+            case llvm::Instruction::Sub: arithmetic = '-'; break;
+            case llvm::Instruction::Mul: arithmetic = '*'; break;
+            default: break;
+            }
+        for (unsigned index = 0; index < instruction->getNumOperands(); ++index)
         {
-            auto operand = expression(*use, event);
+            const auto* value = instruction->getOperand(index);
+            auto spellings = arithmetic ? operandSpellings(instruction->getDebugLoc(), index, arithmetic) :
+                             std::set<std::string>();
+            auto operand = spellings.empty() ? expression(*value, event) :
+                           evaluateOperand(*value, event, std::move(spellings));
             result.variables.insert(operand.variables.begin(), operand.variables.end());
             result.recovered &= operand.recovered;
             operands.push_back(std::move(operand));
         }
         if (instruction->getOpcode() == llvm::Instruction::SExt && operands[0].linear)
             result.linear = operands[0].linear;
-        const auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(instruction);
         if (!binary || !operands[0].linear || !operands[1].linear)
             return result;
         const auto& lhs = *operands[0].linear;
@@ -1001,6 +1040,11 @@ private:
     void assignment(const llvm::StoreInst& store)
     {
         const auto* pointer = duet_ ? store.getPointerOperand() : store.getPointerOperand()->stripPointerCasts();
+        if (duet_ && llvm::isa<llvm::UndefValue>(pointer))
+        {
+            ++source_.omissions["undefined_store_target"];
+            return;
+        }
         const auto result = returnStorage_.find(pointer);
         if (result != returnStorage_.end())
         {
@@ -1057,59 +1101,122 @@ private:
         source_.writes[node].push_back(std::move(effect));
     }
 
-    static std::optional<std::string> sourceText(const llvm::DIFile& file)
+    std::optional<std::string> sourceText(const llvm::DIFile& file)
     {
         if (const auto embedded = file.getSource())
             return embedded->str();
+        const auto checksum = file.getChecksum();
+        if (!checksum || checksum->Kind != llvm::DIFile::CSK_MD5)
+            return std::nullopt;
+        const auto verified = [&](llvm::StringRef path) -> std::optional<std::string>
+        {
+            const auto buffer = llvm::MemoryBuffer::getFile(path);
+            if (!buffer)
+                return std::nullopt;
+            llvm::MD5 digest;
+            digest.update((*buffer)->getBuffer());
+            llvm::MD5::MD5Result result;
+            digest.final(result);
+            llvm::SmallString<32> hex;
+            llvm::MD5::stringifyResult(result, hex);
+            if (hex != checksum->Value)
+                return std::nullopt;
+            return (*buffer)->getBuffer().str();
+        };
         llvm::SmallString<256> filename(file.getFilename());
         if (!llvm::sys::path::is_absolute(filename))
         {
             filename = file.getDirectory();
             llvm::sys::path::append(filename, file.getFilename());
         }
-        const auto buffer = llvm::MemoryBuffer::getFile(filename);
-        const auto checksum = file.getChecksum();
-        if (!buffer || !checksum || checksum->Kind != llvm::DIFile::CSK_MD5)
-            return std::nullopt;
-        llvm::MD5 digest;
-        digest.update((*buffer)->getBuffer());
-        llvm::MD5::MD5Result result;
-        digest.final(result);
-        llvm::SmallString<32> hex;
-        llvm::MD5::stringifyResult(result, hex);
-        if (hex != checksum->Value)
-            return std::nullopt;
-        return (*buffer)->getBuffer().str();
+        if (auto original = verified(filename))
+            return original;
+        if (duet_ && checksum->Value.size() == 32 &&
+                llvm::all_of(checksum->Value, [](unsigned char ch) { return std::isxdigit(ch); }))
+            if (const auto* archive = std::getenv("AE_DUET_SOURCE_DIR"))
+            {
+                llvm::SmallString<256> archived(archive);
+                llvm::sys::path::append(archived, checksum->Value);
+                return verified(archived);
+            }
+        return std::nullopt;
     }
 
-    llvm::StringRef sourceLine(const llvm::DebugLoc& location)
+    llvm::StringRef sourceContents(const llvm::DIFile* file)
     {
-        if (!location || !location.getLine())
-            return {};
-        const auto* file = location->getFile();
         if (!file)
             return {};
         auto cached = sourceTexts_.find(file);
         if (cached == sourceTexts_.end())
             cached = sourceTexts_.emplace(file, sourceText(*file)).first;
-        if (!cached->second)
-            return {};
-        llvm::StringRef line(*cached->second);
-        for (unsigned i = 1; i < location.getLine(); ++i)
-            line = line.split('\n').second;
-        return line.split('\n').first;
+        return cached->second ? llvm::StringRef(*cached->second) : llvm::StringRef();
     }
 
-    std::string comparisonOperandSpelling(const llvm::ICmpInst& cmp, unsigned operand)
+    std::vector<llvm::StringRef> sourceLines(const llvm::DebugLoc& location)
     {
-        const auto location = cmp.getDebugLoc();
-        const auto line = sourceLine(location);
-        if (line.empty() || !location.getCol())
+        if (!location || !location.getLine())
+            return {};
+        if (auto direct = sourceContents(location->getFile()); !direct.empty())
+        {
+            for (unsigned i = 1; i < location.getLine(); ++i)
+                direct = direct.split('\n').second;
+            return {direct.split('\n').first};
+        }
+        if (!duet_)
+            return {};
+        const auto* subprogram = location->getScope()->getSubprogram();
+        const auto* unit = subprogram ? subprogram->getUnit() : nullptr;
+        const auto* file = unit ? unit->getFile() : nullptr;
+        auto source = sourceContents(file);
+        if (source.empty())
+            return {};
+        auto [mapping, fresh] = remappedLines_.try_emplace(file);
+        if (fresh)
+        {
+            unsigned number = 1;
+            std::string name = file->getFilename().str();
+            while (!source.empty())
+            {
+                const auto [line, remaining] = source.split('\n');
+                source = remaining;
+                auto directive = line.ltrim();
+                if (directive.consume_front("#"))
+                {
+                    directive = directive.ltrim();
+                    if (directive.consume_front("line"))
+                        directive = directive.ltrim();
+                    unsigned logicalLine = 0;
+                    if (!directive.consumeInteger(10, logicalLine) && logicalLine)
+                    {
+                        number = logicalLine;
+                        directive = directive.ltrim();
+                        if (directive.consume_front("\"") && directive.contains('"'))
+                            name = directive.split('"').first.str();
+                        continue;
+                    }
+                }
+                mapping->second[{name, number++}].push_back(line);
+            }
+        }
+        const auto lines = mapping->second.find({location->getFilename().str(), location.getLine()});
+        return lines == mapping->second.end() ? std::vector<llvm::StringRef>{} : lines->second;
+    }
+
+    std::set<std::string> operandSpellings(const llvm::DebugLoc& location, unsigned operand, char operation)
+    {
+        if (!location || !location.getCol())
             return {};
         const unsigned column = location.getCol() - 1;
-        if (column >= line.size() || llvm::StringRef("<>=!").find(line[column]) == llvm::StringRef::npos)
-            return {};
-        const auto comparison = line.drop_front(column);
+        std::set<std::string> names;
+        for (const auto line : sourceLines(location))
+            if (column < line.size() && line[column] == operation)
+                if (auto name = identifierAtOperand(line, column, operand); !name.empty())
+                    names.insert(std::move(name));
+        return names;
+    }
+
+    std::set<std::string> comparisonOperandSpellings(const llvm::ICmpInst& cmp, unsigned operand)
+    {
         char direction = 0;
         switch (cmp.getPredicate())
         {
@@ -1134,8 +1241,11 @@ private:
         default:
             return {};
         }
-        if (comparison.front() != direction)
-            return {};
+        return operandSpellings(cmp.getDebugLoc(), operand, direction);
+    }
+
+    std::string identifierAtOperand(llvm::StringRef line, unsigned column, unsigned operand) const
+    {
         const auto identifier = [](char ch)
         {
             return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
@@ -1148,16 +1258,25 @@ private:
                 --boundary;
             // A bare identifier can be disambiguated at the comparison.
             const auto before = left.take_front(boundary).rtrim();
-            if (!before.empty() && before.back() != '(' && before.back() != ';')
+            const bool startsClause = !before.empty() && duet_ &&
+                                      (before.back() == ',' || before.back() == '=' ||
+                                       before.ends_with("&&") || before.ends_with("||"));
+            if (!before.empty() && before.back() != '(' && before.back() != ';' && !startsClause)
                 return {};
             return left.drop_front(boundary).str();
         }
-        const auto right = line.drop_front(column).ltrim("<>=!").ltrim();
+        const auto opcode = line[column];
+        const auto suffix = line.drop_front(column + 1);
+        const auto right = !duet_ ? line.drop_front(column).ltrim("<>=!").ltrim() :
+                           (llvm::StringRef("<>=!").contains(opcode) && suffix.starts_with("=") ?
+                            suffix.drop_front() : suffix).ltrim();
         std::size_t end = 0;
         while (end < right.size() && identifier(right[end]))
             ++end;
         const auto after = right.drop_front(end).ltrim();
-        if (!after.empty() && after.front() != ')' && after.front() != ';')
+        const bool endsClause = !after.empty() && duet_ &&
+                                (after.front() == ',' || after.starts_with("&&") || after.starts_with("||"));
+        if (!after.empty() && after.front() != ')' && after.front() != ';' && !endsClause)
             return {};
         return right.take_front(end).str();
     }
@@ -1165,15 +1284,20 @@ private:
     Expression comparisonOperand(const llvm::ICmpInst& cmp, unsigned index,
                                  const llvm::Instruction& event)
     {
+        return evaluateOperand(*cmp.getOperand(index), event, debugBindings_.count(event.getFunction()) ?
+                               comparisonOperandSpellings(cmp, index) : std::set<std::string>());
+    }
+
+    Expression evaluateOperand(const llvm::Value& operand, const llvm::Instruction& event, std::set<std::string> spellings)
+    {
         const auto* outer = preferredOperand_;
-        auto outerSpelling = std::move(preferredSpelling_);
-        preferredOperand_ = cmp.getOperand(index);
-        if (debugBindings_.count(event.getFunction()))
-            preferredSpelling_ = comparisonOperandSpelling(cmp, index);
+        auto outerSpellings = std::move(preferredSpellings_);
+        preferredOperand_ = &operand;
+        preferredSpellings_ = std::move(spellings);
         expressions_.clear();
         auto result = expression(*preferredOperand_, event);
         preferredOperand_ = outer;
-        preferredSpelling_ = std::move(outerSpelling);
+        preferredSpellings_ = std::move(outerSpellings);
         return result;
     }
 
@@ -1276,6 +1400,12 @@ private:
 
     void assume(const llvm::Instruction& instruction, const llvm::Value* condition)
     {
+        if (duet_ && !instruction.getDebugLoc() && !instruction.getFunction()->getSubprogram() &&
+                isAssertion(instruction.getFunction()->getName()))
+        {
+            ++source_.omissions["runtime_assertion_check"];
+            return;
+        }
         expressions_.clear();
         auto predicate = expression(*condition, instruction);
         auto location = instruction.getDebugLoc();
@@ -1358,15 +1488,19 @@ private:
                         {
                             const auto& lhs = event.location;
                             const auto& rhs = childLocation;
-                            const auto line = sourceLine(lhs);
+                            const auto lines = sourceLines(lhs);
                             const auto column = lhs.getCol();
-                            const auto connective = column && column <= line.size() ?
-                                                    line.drop_front(column - 1).take_front(2) : llvm::StringRef();
+                            const bool sourcePredicate = !lines.empty() && llvm::all_of(lines, [&](llvm::StringRef line)
+                            {
+                                const auto token = column && column <= line.size() ?
+                                                   line.drop_front(column - 1).take_front(2) : llvm::StringRef();
+                                return token == "&&" || token == "||";
+                            });
                             const bool sameScope = lhs->getScope() == rhs->getScope() &&
                                                    lhs->getInlinedAt() == rhs->getInlinedAt();
-                            const bool lexicalPredicate = duet_ && line.empty() &&
+                            const bool lexicalPredicate = duet_ && lines.empty() &&
                                     llvm::isa<llvm::DILexicalBlock>(lhs->getScope());
-                            if (!sameScope || (!lexicalPredicate && connective != "&&" && connective != "||"))
+                            if (!sameScope || (!lexicalPredicate && !sourcePredicate))
                             {
                                 recordOmission("short_circuit_event_without_provenance", branch->getCondition(), branch,
                                                event.guard.referenced);
@@ -1795,8 +1929,9 @@ private:
     std::uint64_t nextSourceID_ = 0;
     const DebugBinding* activeAssignment_ = nullptr;
     const llvm::Value* preferredOperand_ = nullptr;
-    std::string preferredSpelling_;
+    std::set<std::string> preferredSpellings_;
     std::map<const llvm::DIFile*, std::optional<std::string>> sourceTexts_;
+    std::map<const llvm::DIFile*, std::map<std::pair<std::string, unsigned>, std::vector<llvm::StringRef>>> remappedLines_;
     struct BranchEvent
     {
         PackingSource::Guard guard;

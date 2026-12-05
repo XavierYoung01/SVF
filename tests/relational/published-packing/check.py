@@ -2,6 +2,8 @@
 """Compile the paper examples with source provenance and check native packs."""
 
 import argparse
+import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -16,7 +18,7 @@ def pack_names(fields):
 
 
 def run_input(ae, clang, extapi, work, source, policy, options=(), passes="", fragments=0,
-              without_location=None, without_source=False):
+              without_location=None, without_source=False, archived_source=False):
     label = f"{source}-{passes}" if passes else source
     if fragments:
         label += f"-fragments{fragments}"
@@ -24,6 +26,8 @@ def run_input(ae, clang, extapi, work, source, policy, options=(), passes="", fr
         label += "-without-location"
     if without_source:
         label += "-without-source"
+    if archived_source:
+        label += "-archived-source"
     input_file = work / f"{label}.ll"
     subprocess.run([clang, "-g", "-O0", "-Xclang", "-disable-O0-optnone", "-S", "-emit-llvm",
                     str(HERE / f"{source}.c"), "-o", str(input_file)], check=True)
@@ -53,6 +57,19 @@ def run_input(ae, clang, extapi, work, source, policy, options=(), passes="", fr
         ir, changed = re.subn(r'(!DIFile\(filename: ")[^"]+', r'\1unavailable-source-fixture.c', ir)
         assert changed, ir
         input_file.write_text(ir)
+    env = os.environ.copy()
+    if archived_source:
+        contents = (HERE / f"{source}.c").read_bytes()
+        checksum = hashlib.md5(contents).hexdigest()
+        archive = work / "source-archive"
+        archive.mkdir(exist_ok=True)
+        (archive / checksum).write_bytes(contents)
+        env["AE_DUET_SOURCE_DIR"] = str(archive)
+        ir, changed = re.subn(
+            rf'(!DIFile\(filename: ")[^"]+(".*checksum: "{checksum}")',
+            r'\1unavailable-primary-source.c\2', input_file.read_text())
+        assert changed, ir
+        input_file.write_text(ir)
     if without_location:
         ir = input_file.read_text()
         variable = re.search(rf'^!(\d+) = !DILocalVariable\(name: "{without_location}",', ir, re.M)[1]
@@ -64,7 +81,7 @@ def run_input(ae, clang, extapi, work, source, policy, options=(), passes="", fr
     run = subprocess.run([ae, "-stat=false", "-ae-sparsity=sparse", "-ae-relational",
                           f"-ae-relational-packing={policy}", "-ae-dump-packs",
                           "-ae-relational-post", f"-extapi={extapi}", *options, str(input_file)],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, env=env)
     (work / f"{label}.out").write_text(run.stdout)
     (work / f"{label}.err").write_text(run.stderr)
     if run.returncode:
@@ -114,6 +131,9 @@ def main():
               [("main::x", "main::y", "main::z")])
         check(args.ae, args.clang, args.extapi, work, "duet-disjunction", "duet",
               [("main::x", "main::y", "main::z")], without_source=True)
+        check(args.ae, args.clang, args.extapi, work, "duet-remapped-source", "duet",
+              [("main::first", "main::n", "main::i"), ("main::second", "main::m", "main::j")],
+              passes="mem2reg", archived_source=True)
         abi = ("main::a", "main::b", "main::i")
         check(args.ae, args.clang, args.extapi, work, "impact-a-b-i", "impact",
               [abi, ("main::c",)], [("F", abi), ("Top", ())])
