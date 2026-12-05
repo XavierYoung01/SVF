@@ -86,6 +86,11 @@ protected:
     State propagatedState(const State& source) const override;
     void storeValue(const ValVar* pointer, const Interval& interval,
                     const AddressSet& addresses, const ICFGNode* node) override;
+    /// Memory-definition support per node (integrated reuse moves it aside).
+    Map<const ICFGNode*, NodeBS>& memorySupport()
+    {
+        return memoryDefinitionSupport_;
+    }
 
 private:
     std::unique_ptr<SparseObjGraph> objRoutes_;

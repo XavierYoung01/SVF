@@ -29,6 +29,8 @@ struct RelationalOptions
     /// strlen prototype (#327): strlen results bounded by object size - offset - 1,
     /// and every strlen call checked as a read of its string and terminator.
     static const Option<bool> StrlenBound;
+    /// Integrated mode: reuse pass-1 Box states in forced functions (#430).
+    static const Option<bool> IntegratedReuse;
     /// Print the computed packs.
     static const Option<bool> DumpPacks;
     /// After the fixpoint, re-execute every node once and check that each pack

@@ -835,6 +835,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                                    : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
             lastExecutedContexts_.insert_or_assign(head, activeCallContext_);
         }
+        else
+            componentCovered(comp);
     }
     activeCallContext_.pop_back();
 }

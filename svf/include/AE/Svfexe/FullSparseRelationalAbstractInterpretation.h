@@ -112,6 +112,27 @@ private:
     /// The demanded queries with their kind (the ledger may reset only these).
     std::set<std::tuple<unsigned, unsigned, std::string>> demandedKeys_;
     std::set<const FunObjVar*> forcedFunctions_;
+    /// -ae-integrated-reuse: forced functions keep their pass-1 states. A
+    /// component of a forced function re-runs if it reads or defines a selected
+    /// pack, holds a demanded query, or its Box input is not covered by pass 1;
+    /// a cycle re-runs from bottom on its first pass-2 entry, as in the eager run.
+    std::map<const ICFGNode*, std::vector<const ICFGNode*>> componentNodes_;
+    std::set<const ICFGNode*> demandNodes_;
+    std::set<const ICFGNode*> resetCycles_;
+    std::size_t reuseResets_ = 0;
+    void forgetNode(const ICFGNode* node);
+    bool holdsDemand(const ICFGNode* head) const;
+    void handleLoopOrRecursion(const ICFGCycleWTO* cycle, const CallICFGNode* caller) override;
+    /// Pass-1 states of forced functions, set aside at the start of pass 2 and
+    /// restored for the components that pass 2 skips as covered.
+    struct Pass1State
+    {
+        std::optional<State> trace;
+        std::optional<NodeBS> defined, support;
+    };
+    std::map<const ICFGNode*, Pass1State> pass1States_;
+    std::size_t reuseRestored_ = 0;
+    void componentCovered(const ICFGWTOComp* comp) override;
     void resetPackState();
     void buildPackSSA();
     const OctagonDomain* value(PackSSA::VersionID version) const;

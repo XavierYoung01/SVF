@@ -760,28 +760,86 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
         // Forced functions restart from bottom, as in the eager run: a cycle
         // whose head already holds the pass-1 fixpoint would otherwise count
         // as converged before the packs (and the Box values they reduce) grow.
-        preIterationInputs_.clear();
-        lastExecutedContexts_.clear();
-        std::size_t forgotten = 0;
-        for (const auto& [id, node] : *icfg)
+        // Without reuse, pass 2 memoizes nothing from pass 1 (T-113). With
+        // reuse, the pass-1 inputs stay: they are keyed by call context.
+        if (!RelationalOptions::IntegratedReuse())
         {
-            if (!node->getFun() || !forcedFunctions_.count(node->getFun()))
-                continue;
-            const auto trace = abstractTrace_.find(node);
-            if (trace != abstractTrace_.end())
-            {
-                // Clears the memory-definition support and defined values too.
-                Base::installComponentInput(node, ComponentInput{trace->second, {}, {}, false});
-                abstractTrace_.erase(node);
-                ++forgotten;
-            }
-            definedValues_.erase(node);
+            preIterationInputs_.clear();
+            lastExecutedContexts_.clear();
         }
+        std::size_t forgotten = 0;
+        if (RelationalOptions::IntegratedReuse())
+        {
+            // Component node sets of the forced functions (a cycle: all its
+            // nodes, nested cycles included), and the demanded query nodes.
+            for (const auto& [nodeId, statementId] : demandedQueries_)
+                demandNodes_.insert(icfg->getICFGNode(nodeId));
+            std::function<void(const ICFGWTOComp*, std::vector<const ICFGNode*>&)> collect =
+                [&](const ICFGWTOComp* comp, std::vector<const ICFGNode*>& into)
+            {
+                if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
+                {
+                    into.push_back(single->getICFGNode());
+                    componentNodes_[single->getICFGNode()] = {single->getICFGNode()};
+                    return;
+                }
+                const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(comp);
+                std::vector<const ICFGNode*> nodes{cycle->head()->getICFGNode()};
+                for (const ICFGWTOComp* child : cycle->getWTOComponents())
+                    collect(child, nodes);
+                into.insert(into.end(), nodes.begin(), nodes.end());
+                componentNodes_[cycle->head()->getICFGNode()] = std::move(nodes);
+            };
+            for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+                if (forcedFunctions_.count(fun))
+                {
+                    std::vector<const ICFGNode*> all;
+                    for (const ICFGWTOComp* comp : wto->getWTOComponents())
+                        collect(comp, all);
+                }
+            // Set the pass-1 states aside: a node pass 2 never reaches must not
+            // keep its pass-1 state (as in the eager run); the pass-1 memoization
+            // inputs stay, so covered components are skipped and restored.
+            for (const auto& [id, node] : *icfg)
+            {
+                if (!node->getFun() || !forcedFunctions_.count(node->getFun()))
+                    continue;
+                Pass1State saved;
+                if (const auto t = abstractTrace_.find(node); t != abstractTrace_.end())
+                {
+                    saved.trace = std::move(t->second);
+                    abstractTrace_.erase(t);
+                    ++forgotten;
+                }
+                if (const auto d = definedValues_.find(node); d != definedValues_.end())
+                {
+                    saved.defined = std::move(d->second);
+                    definedValues_.erase(d);
+                }
+                if (const auto m = memorySupport().find(node); m != memorySupport().end())
+                {
+                    saved.support = std::move(m->second);
+                    memorySupport().erase(m);
+                }
+                if (saved.trace || saved.defined || saved.support)
+                    pass1States_.emplace(node, std::move(saved));
+            }
+        }
+        else
+            for (const auto& [id, node] : *icfg)
+            {
+                if (!node->getFun() || !forcedFunctions_.count(node->getFun()))
+                    continue;
+                if (abstractTrace_.count(node))
+                    ++forgotten;
+                forgetNode(node);
+            }
         SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED forced_functions=" << forcedFunctions_.size()
                         << " forgotten_nodes=" << forgotten << '\n';
         integratedPass2_ = true;
         Base::runOnModule();
-        SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED pass1_s=" << pass1 << '\n';
+        SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED pass1_s=" << pass1 << " reuse_cycle_resets=" << reuseResets_
+                        << " reuse_restored_nodes=" << reuseRestored_ << '\n';
     }
     else
     {
@@ -986,7 +1044,8 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
     // native (Box) decision against its pass-1 input.
     // The same holds whenever there are no packs at all (the integrated Box pass).
     if (!covered && (integratedPass2_ || rules_.packs().empty()) && keys.empty() && !componentDefines(node) &&
-            !(integratedPass2_ && forcedFunctions_.count(node->getFun())))
+            !(integratedPass2_ && forcedFunctions_.count(node->getFun()) &&
+              (!RelationalOptions::IntegratedReuse() || holdsDemand(node))))
         return input;
     if (covered)
         for (const auto version : keys)
@@ -1017,6 +1076,76 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
         return input;
     componentPackInputs_[node] = std::move(packs);
     return std::nullopt;
+}
+
+void FullSparseRelationalAbstractInterpretation::forgetNode(const ICFGNode* node)
+{
+    const auto trace = abstractTrace_.find(node);
+    if (trace != abstractTrace_.end())
+    {
+        // Clears the memory-definition support and defined values too.
+        Base::installComponentInput(node, ComponentInput{trace->second, {}, {}, false});
+        abstractTrace_.erase(node);
+    }
+    definedValues_.erase(node);
+}
+
+bool FullSparseRelationalAbstractInterpretation::holdsDemand(const ICFGNode* head) const
+{
+    // A demanded query, or a call into a forced function (whose queries must
+    // be seen again in this calling context), keeps the component running.
+    const auto holds = [&](const ICFGNode* n)
+    {
+        if (demandNodes_.count(n))
+            return true;
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(n))
+            if (const FunObjVar* callee = call->getCalledFunction())
+                return forcedFunctions_.count(callee) > 0;
+        return false;
+    };
+    const auto it = componentNodes_.find(head);
+    if (it == componentNodes_.end())
+        return holds(head);
+    for (const ICFGNode* n : it->second)
+        if (holds(n))
+            return true;
+    return false;
+}
+
+void FullSparseRelationalAbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle,
+        const CallICFGNode* caller)
+{
+    // -ae-integrated-reuse: a forced function's cycle body has no pass-1 state
+    // in pass 2 (set aside), so its first entry starts from bottom as in the
+    // eager run.
+    if (integratedPass2_ && RelationalOptions::IntegratedReuse() &&
+            resetCycles_.insert(cycle->head()->getICFGNode()).second)
+        ++reuseResets_;
+    Base::handleLoopOrRecursion(cycle, caller);
+}
+
+void FullSparseRelationalAbstractInterpretation::componentCovered(const ICFGWTOComp* comp)
+{
+    if (!integratedPass2_ || !RelationalOptions::IntegratedReuse())
+        return;
+    const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+    const ICFGNode* head = single ? single->getICFGNode() : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+    const auto nodes = componentNodes_.find(head);
+    if (nodes == componentNodes_.end())
+        return;
+    for (const ICFGNode* n : nodes->second)
+    {
+        const auto saved = pass1States_.find(n);
+        if (saved == pass1States_.end())
+            continue;
+        if (saved->second.trace && !abstractTrace_.count(n))
+            abstractTrace_.emplace(n, *saved->second.trace);
+        if (saved->second.defined && !definedValues_.count(n))
+            definedValues_.emplace(n, *saved->second.defined);
+        if (saved->second.support && !memorySupport().count(n))
+            memorySupport().emplace(n, *saved->second.support);
+        ++reuseRestored_;
+    }
 }
 
 bool FullSparseRelationalAbstractInterpretation::componentDefines(const ICFGNode* head)

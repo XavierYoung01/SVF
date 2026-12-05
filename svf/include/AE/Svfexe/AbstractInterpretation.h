@@ -373,6 +373,8 @@ protected:
     void handleWTOComponent(const ICFGWTOComp* comp, const CallICFGNode* caller,
                             bool inputInstalled = false);
     bool isInputCoveredByPreIteration(const ICFGWTOComp* comp, bool& inputInstalled);
+    /// A top-level component skipped because its input is covered.
+    virtual void componentCovered(const ICFGWTOComp*) {}
     struct ComponentInput
     {
         State state;
