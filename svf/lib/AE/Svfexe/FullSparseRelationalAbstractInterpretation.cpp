@@ -810,6 +810,32 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
                         if (const FunObjVar* caller = edge->getSrcNode()->getFun())
                             pending.push_back(caller);
             }
+            // Every function a forced function can call is forced too: pass 2
+            // restarts forced functions from bottom, so their callees must run
+            // again for the memory they write to reach the restarted callers
+            // (barcode: bc->partial written by an encoder reached through a
+            // function pointer was otherwise read as no memory).
+            {
+                std::vector<const FunObjVar*> work(forcedFunctions_.begin(), forcedFunctions_.end());
+                std::map<const FunObjVar*, std::vector<const CallICFGNode*>> calls;
+                for (auto it = icfg->begin(); it != icfg->end(); ++it)
+                    if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
+                        if (call->getFun())
+                            calls[call->getFun()].push_back(call);
+                const std::size_t demanded = forcedFunctions_.size();
+                while (!work.empty())
+                {
+                    const FunObjVar* fun = work.back();
+                    work.pop_back();
+                    for (const CallICFGNode* call : calls[fun])
+                        for (const ICFGEdge* edge : call->getOutEdges())
+                            if (const FunObjVar* callee = edge->getDstNode()->getFun())
+                                if (forcedFunctions_.insert(callee).second)
+                                    work.push_back(callee);
+                }
+                SVFUtil::outs() << "AE_RELATIONAL_FORCED demanded_and_callers=" << demanded
+                                << " with_callees=" << forcedFunctions_.size() << '\n';
+            }
             QueryLedger::instance().beginPass(demandedKeys_);
             // Forced functions restart from bottom, as in the eager run: a cycle
             // whose head already holds the pass-1 fixpoint would otherwise count
