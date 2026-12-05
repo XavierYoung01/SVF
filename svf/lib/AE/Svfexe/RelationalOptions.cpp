@@ -6,8 +6,14 @@ namespace SVF
 {
 const Option<bool> RelationalOptions::Enabled(
     "ae-relational", "Run the packed Octagon analysis on the native interpreter", false);
+const OptionMap<RelationalPackingPolicy> RelationalOptions::Packing(
+    "ae-relational-packing", "Variable packing policy for the relational interpreter",
+    RelationalPackingPolicy::Duet,
+    {{RelationalPackingPolicy::Duet, "duet", "POPL 2012 Algorithm 2"},
+     {RelationalPackingPolicy::Impact, "impact", "PLDI 2014 finite-bound impact packing"},
+     {RelationalPackingPolicy::LegacyDuetCapped, "legacy-duet-capped", "Legacy capped SVF event packing"}});
 const Option<u32_t> RelationalOptions::DuetPackWidth(
-    "ae-duet-pack-width", "Maximum number of coordinates in one DUET pack", 32);
+    "ae-duet-pack-width", "Maximum number of coordinates in one legacy-duet-capped pack", 32);
 const Option<bool> RelationalOptions::ClosurePacking(
     "ae-closure-packing", "Closure packing (D-036): uncapped components of octagonal-form dependencies", false);
 const Option<bool> RelationalOptions::ReachErrorQueries(
@@ -28,4 +34,9 @@ const Option<std::string> RelationalOptions::Demand(
     "ae-relational-demand", "Box query ledger; keep only packs that Box-May numeric queries read", "");
 const Option<bool> RelationalOptions::Integrated(
     "ae-relational-integrated", "On-demand packing in one process: Box pass, then relational pass on demanded packs", false);
+
+bool RelationalOptions::usesPublishedPacking()
+{
+    return !ClosurePacking() && Packing() != RelationalPackingPolicy::LegacyDuetCapped;
+}
 }

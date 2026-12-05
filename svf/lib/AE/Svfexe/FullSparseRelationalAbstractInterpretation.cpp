@@ -11,6 +11,7 @@
 #include "AE/Svfexe/FullSparseRelationalAbstractInterpretation.h"
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/DuetPacking.h"
+#include "AE/Svfexe/PublishedPacking.h"
 #include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/ICFG.h"
@@ -47,6 +48,12 @@ FullSparseRelationalAbstractInterpretation::FullSparseRelationalAbstractInterpre
 
 void FullSparseRelationalAbstractInterpretation::computePacks()
 {
+    if (RelationalOptions::usesPublishedPacking())
+    {
+        rules_.setPackingSource(packingSource_);
+        rules_.setPacks(makePublishedPacks(packingSource_, *icfg));
+        return;
+    }
     DuetPacking duet(*svfir, adapter_, *preAnalysis->getPointerAnalysis());
     auto packs = duet.pack(RelationalOptions::DuetPackWidth(), RelationalOptions::ClosurePacking());
     if (!RelationalOptions::Demand().empty() && !RelationalOptions::Integrated())
@@ -60,9 +67,20 @@ void FullSparseRelationalAbstractInterpretation::computePacks()
     }
     const auto& stats = duet.statistics();
     SVFUtil::outs() << "AE_RELATIONAL_PACKS packs=" << rules_.packs().size() << " coordinates=" << coordinates
-                    << " largest=" << largest << " width=" << (RelationalOptions::ClosurePacking() ? std::string("closure") : std::to_string(RelationalOptions::DuetPackWidth()))
+                    << " largest=" << largest << " policy="
+                    << (RelationalOptions::ClosurePacking() ? "closure" : "legacy-duet-capped")
+                    << " width=" << (RelationalOptions::ClosurePacking() ? std::string("closure") :
+                                     std::to_string(RelationalOptions::DuetPackWidth()))
                     << " events=" << stats.events << " eligible=" << stats.eligible
                     << " merges=" << stats.merges << " refused_by_width=" << stats.refusedByWidth << '\n';
+    if (RelationalOptions::DumpPacks())
+        for (std::size_t p = 0; p < rules_.packs().size(); ++p)
+        {
+            SVFUtil::outs() << "AE_RELATIONAL_PACK " << p << ':';
+            for (Variable variable : rules_.packs()[p])
+                SVFUtil::outs() << " v" << variable.id();
+            SVFUtil::outs() << '\n';
+        }
 }
 
 RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(RelationPacking packs)
@@ -359,19 +377,20 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
                 for (const ValVar* argument : call->getActualParms())
                     for (NodeID id : pointsTo->getPts(argument->getId()))
                         bases.insert(svfir->getBaseObjVarID(id));
-                for (const auto& [variable, pack] : rules_.owners())
+                for (const auto& [variable, packs] : rules_.owners())
                     if (!adapter_.value(variable))
                     {
                         const auto object = contentObjects_.find(variable);
                         if (object == contentObjects_.end() || bases.count(svfir->getBaseObjVarID(object->second->getId())))
-                        {
-                            defs.insert(pack);
-                            externalWrites_[call].push_back(variable);
-                        }
+                            for (const auto pack : packs)
+                            {
+                                defs.insert(pack);
+                                externalWrites_[call][pack].push_back(variable);
+                            }
                     }
                 if (const auto* ret = call->getRetICFGNode())
-                    if (const auto p = rules_.packOf(ret->getActualRet()))
-                        defs.insert(*p);
+                    for (const auto pack : rules_.packsOf(ret->getActualRet()))
+                        defs.insert(pack);
             }
         }
         for (const SVFStmt* stmt : node->getSVFStmts())
@@ -381,23 +400,23 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
             if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
                 for (NodeID id : pointsTo->getPts(load->getRHSVar()->getId()))
                     if (const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(id)))
-                        if (const auto p = rules_.packOf(adapter_.contentVariable(*object)))
-                            loaded[node->getFun()].insert(*p);
+                        for (const auto pack : rules_.packsOf(adapter_.contentVariable(*object)))
+                            loaded[node->getFun()].insert(pack);
             if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
             {
                 const auto& targets = pointsTo->getPts(store->getLHSVar()->getId());
                 if (targets.empty() || targets.test(PAG::BlackHole))
                 {
                     // An unknown target may be any packed memory cell.
-                    for (const auto& [variable, pack] : rules_.owners())
+                    for (const auto& [variable, packs] : rules_.owners())
                         if (!adapter_.value(variable))
-                            defs.insert(pack);
+                            defs.insert(packs.begin(), packs.end());
                     continue;
                 }
                 for (NodeID id : targets)
                     if (const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(id)))
-                        if (const auto p = rules_.packOf(adapter_.contentVariable(*object)))
-                            defs.insert(*p);
+                        for (const auto pack : rules_.packsOf(adapter_.contentVariable(*object)))
+                            defs.insert(pack);
                 continue;
             }
             const SVFVar* target = nullptr;
@@ -407,22 +426,24 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
                 target = multi->getRes();
             else if (const auto* unary = SVFUtil::dyn_cast<UnaryOPStmt>(stmt))
                 target = unary->getRes();
-            if (const auto p = rules_.packOf(target))
-                defs.insert(*p);
+            for (const auto pack : rules_.packsOf(target))
+                defs.insert(pack);
         }
+        for (const auto& [pack, constraint] : rules_.nodeAssumptions(node))
+            defs.insert(pack);
         definedNodes_ += !defs.empty();
         writes[node] = std::move(defs);
         for (const ICFGEdge* incoming : node->getInEdges())
             if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming))
             {
                 PackSSA::PackSet edgeDefs;
-                if (const auto assumption = rules_.branch(edge))
-                    edgeDefs.insert(assumption->first);
+                for (const auto& [pack, constraint] : rules_.branch(edge))
+                    edgeDefs.insert(pack);
                 const auto phis = rules_.edgePhis(edge, node);
                 for (const auto& [p, assignments] : phis.relational)
                     edgeDefs.insert(p);
-                for (const auto& [variable, operandValue] : phis.unary)
-                    edgeDefs.insert(*rules_.packOf(variable));
+                for (const auto& [pack, assignments] : phis.unary)
+                    edgeDefs.insert(pack);
                 edgeWrites[edge] = std::move(edgeDefs);
             }
     }
@@ -476,8 +497,8 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
             {
                 // Top summary (skipRecursionWithTop): the callees' writes and the result.
                 PackSSA::PackSet top = mod;
-                if (const auto p = rules_.packOf(call->getRetICFGNode()->getActualRet()))
-                    top.insert(*p);
+                for (const auto pack : rules_.packsOf(call->getRetICFGNode()->getActualRet()))
+                    top.insert(pack);
                 writes[call].insert(top.begin(), top.end());
                 writes[call->getRetICFGNode()].insert(top.begin(), top.end());
             }
@@ -494,10 +515,10 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
     for (const auto& [fun, packs] : loaded)
         if (fun)
             scopes[fun].insert(packs.begin(), packs.end());
-    for (const auto& [variable, pack] : rules_.owners())
+    for (const auto& [variable, packs] : rules_.owners())
         if (const ValVar* v = adapter_.value(variable))
             if (const FunObjVar* fun = v->getFunction())
-                scopes[fun].insert(pack);
+                scopes[fun].insert(packs.begin(), packs.end());
     for (bool changed = true; changed;)
     {
         changed = false;
@@ -695,15 +716,11 @@ void FullSparseRelationalAbstractInterpretation::seed(OctagonDomain& pack, Varia
 SVF::Interval FullSparseRelationalAbstractInterpretation::reduced(Variable variable, SVF::Interval native,
         const ICFGNode* node) const
 {
-    const auto p = rules_.packOf(variable);
-    if (!p || native.isBottom() || !ssa_)
+    if (native.isBottom() || !ssa_)
         return native;
-    const OctagonDomain* pack = readPack(node, *p);
-    if (!pack)
-        return native;
-    const Interval bound = pack->bound(variable);
-    if (!bound.isTop())
-        native.meetWith(bound);
+    for (const auto packIndex : rules_.packsOf(variable))
+        if (const OctagonDomain* pack = readPack(node, packIndex))
+            native.meetWith(pack->bound(variable));
     return native;
 }
 
@@ -964,16 +981,17 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
         if (defined.empty())
             continue;
         const auto& after = ssa_->after(edge->getSrcNode());
-        const auto assumption = rules_.branch(edge);
+        const auto assumptions = rules_.branch(edge);
         const auto phis = rules_.edgePhis(edge, node);
         for (const auto& [pack, version] : defined)
         {
             const auto source = after.find(pack);
             const OctagonDomain* from = source == after.end() ? nullptr : value(source->second);
             OctagonDomain result = from ? *from : OctagonDomain::top();
-            if (assumption && assumption->first == pack)
+            const auto constraints = assumptions.equal_range(pack);
+            for (auto it = constraints.first; it != constraints.second; ++it)
             {
-                result.assume(assumption->second);
+                result.assume(it->second);
                 ++assumptions_;
             }
             const auto relational = phis.relational.find(pack);
@@ -982,8 +1000,9 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
                 result.assignParallel(relational->second);
                 relational_ += relational->second.size();
             }
-            for (const auto& [variable, operandValue] : phis.unary)
-                if (rules_.packOf(variable) == pack)
+            const auto unary = phis.unary.find(pack);
+            if (unary != phis.unary.end())
+                for (const auto& [variable, operandValue] : unary->second)
                 {
                     const auto* op = SVFUtil::dyn_cast<ValVar>(operandValue);
                     const Interval v = op && !op->isPointer() ? Base::getInterval(op, edge->getSrcNode())
@@ -1224,10 +1243,11 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
         const AddressSet targets = getAddressSet(pointer, node);
         if (targets.hasUnknownObject() || !targets.isFinite())
         {
-            for (const auto& [variable, pack] : rules_.owners())
+            for (const auto& [variable, packs] : rules_.owners())
                 if (!adapter_.value(variable))
-                    if (OctagonDomain* written = writePack(node, pack))
-                        seed(*written, variable, node);
+                    for (const auto pack : packs)
+                        if (OctagonDomain* written = writePack(node, pack))
+                            seed(*written, variable, node);
             return;
         }
         std::size_t count = 0;
@@ -1239,20 +1259,20 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
             if (!object)
                 continue;
             const Variable content = adapter_.contentVariable(*object);
-            const auto p = rules_.packOf(content);
-            OctagonDomain* current = p ? writePack(node, *p) : nullptr;
-            if (!current)
-                continue;
             const bool strong = count == 1 && canStrongStore(targets, *object, ensureState(node));
-            OctagonDomain written = *current;
-            if (const auto value = rules_.operand(store->getRHSVar(), *p))
-            {
-                written.assign(content, *value);
-                ++relational_;
-            }
-            else
-                seed(written, content, node);
-            *current = strong ? std::move(written) : current->join(written);
+            for (const auto pack : rules_.packsOf(content))
+                if (OctagonDomain* current = writePack(node, pack))
+                {
+                    OctagonDomain written = *current;
+                    if (const auto value = rules_.storeExpression(stmt, content, pack))
+                    {
+                        written.assign(content, *value);
+                        ++relational_;
+                    }
+                    else
+                        seed(written, content, node);
+                    *current = strong ? std::move(written) : current->join(written);
+                }
         }
         return;
     }
@@ -1266,64 +1286,66 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
         target = multi->getRes();
     else if (const auto* unary = SVFUtil::dyn_cast<UnaryOPStmt>(stmt))
         target = unary->getRes();
-    const auto p = rules_.packOf(target);
-    OctagonDomain* pack = p ? writePack(node, *p) : nullptr;
-    if (!pack)
-        return;
-    const Variable variable = adapter_.variable(*SVFUtil::cast<ValVar>(target));
-    std::optional<LinearExpression> expression = rules_.expression(stmt, *p);
-    if (!expression)
-        if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
-        {
-            const auto* pointer = SVFUtil::dyn_cast<ValVar>(load->getRHSVar());
-            const AddressSet sources = pointer ? getAddressSet(pointer, node) : AddressSet::top();
-            if (!sources.hasUnknownObject() && sources.isFinite())
+    for (const auto packIndex : rules_.packsOf(target))
+    {
+        OctagonDomain* pack = writePack(node, packIndex);
+        if (!pack)
+            continue;
+        const Variable variable = adapter_.variable(*SVFUtil::cast<ValVar>(target));
+        std::optional<LinearExpression> expression = rules_.expression(stmt, packIndex);
+        if (!expression)
+            if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
             {
-                const ObjVar* only = nullptr;
-                std::size_t count = 0;
-                for (Location location : sources)
-                    if (!location.isNull())
-                    {
-                        ++count;
-                        only = objectAt(location);
-                    }
-                if (count == 1 && only)
+                const auto* pointer = SVFUtil::dyn_cast<ValVar>(load->getRHSVar());
+                const AddressSet sources = pointer ? getAddressSet(pointer, node) : AddressSet::top();
+                if (!sources.hasUnknownObject() && sources.isFinite())
                 {
-                    const Variable content = adapter_.contentVariable(*only);
-                    if (rules_.packOf(content) == p && !nativeValue(content, node).isTop())
-                        expression = LinearExpression(content);
+                    const ObjVar* only = nullptr;
+                    std::size_t count = 0;
+                    for (Location location : sources)
+                        if (!location.isNull())
+                        {
+                            ++count;
+                            only = objectAt(location);
+                        }
+                    if (count == 1 && only)
+                    {
+                        const Variable content = adapter_.contentVariable(*only);
+                        if (rules_.contains(content, packIndex) && !nativeValue(content, node).isTop())
+                            expression = LinearExpression(content);
+                    }
                 }
             }
-        }
-    const Interval native = nativeValue(variable, node);
-    if (std::getenv("AE_RELATIONAL_CYCLE_DEBUG"))
-    {
-        const auto& bf = ssa_->before(node);
-        const auto b = bf.find(*p);
-        SVFUtil::errs() << "AE_STMT node=" << node->getId() << " var=" << target->getId() << " pack=" << *p
-                        << " before_v=" << (b == bf.end() ? -1 : (long)b->second)
-                        << " before=" << (b != bf.end() && value(b->second) ? value(b->second)->toString() : "null")
-                        << " native=" << native.toString() << " expr=" << (expression ? 1 : 0) << '\n';
-    }
-    if (expression && !Base::numericalValueMayBeUninitialized(SVFUtil::cast<ValVar>(target), node))
-    {
-        pack->assign(variable, *expression);
-        ++relational_;
-        // T-111: the native iterate of a loop-carried value inside a cycle is
-        // not a post-fixpoint (it is recomputed from pack-reduced reads after
-        // the head widening), so meeting the pack with it can freeze a finite
-        // unsound bound. Readers still meet pack and native values.
-        static const bool nativeAssume = std::getenv("AE_T111_NATIVE_ASSUME") != nullptr;
-        if (nativeAssume && !native.isTop() && !native.isBottom())
+        const Interval native = nativeValue(variable, node);
+        if (std::getenv("AE_RELATIONAL_CYCLE_DEBUG"))
         {
-            if (native.lower().isFinite())
-                pack->assume(greaterEqual(LinearExpression(variable), LinearExpression(native.lower().value())));
-            if (native.upper().isFinite())
-                pack->assume(lessEqual(LinearExpression(variable), LinearExpression(native.upper().value())));
+            const auto& bf = ssa_->before(node);
+            const auto b = bf.find(packIndex);
+            SVFUtil::errs() << "AE_STMT node=" << node->getId() << " var=" << target->getId() << " pack=" << packIndex
+                            << " before_v=" << (b == bf.end() ? -1 : (long)b->second)
+                            << " before=" << (b != bf.end() && value(b->second) ? value(b->second)->toString() : "null")
+                            << " native=" << native.toString() << " expr=" << (expression ? 1 : 0) << '\n';
         }
+        if (expression && !Base::numericalValueMayBeUninitialized(SVFUtil::cast<ValVar>(target), node))
+        {
+            pack->assign(variable, *expression);
+            ++relational_;
+            // T-111: the native iterate of a loop-carried value inside a cycle is
+            // not a post-fixpoint (it is recomputed from pack-reduced reads after
+            // the head widening), so meeting the pack with it can freeze a finite
+            // unsound bound. Readers still meet pack and native values.
+            static const bool nativeAssume = std::getenv("AE_T111_NATIVE_ASSUME") != nullptr;
+            if (nativeAssume && !native.isTop() && !native.isBottom())
+            {
+                if (native.lower().isFinite())
+                    pack->assume(greaterEqual(LinearExpression(variable), LinearExpression(native.lower().value())));
+                if (native.upper().isFinite())
+                    pack->assume(lessEqual(LinearExpression(variable), LinearExpression(native.upper().value())));
+            }
+        }
+        else
+            seed(*pack, variable, node);
     }
-    else
-        seed(*pack, variable, node);
 }
 
 FullSparseRelationalAbstractInterpretation::Values FullSparseRelationalAbstractInterpretation::snapshotHead(
@@ -1454,13 +1476,20 @@ void FullSparseRelationalAbstractInterpretation::handleExtCall(const CallICFGNod
     // The external model writes the cells its arguments may point to and the result.
     const auto cells = externalWrites_.find(call);
     if (cells != externalWrites_.end())
-        for (const Variable variable : cells->second)
-            if (OctagonDomain* written = writePack(call, *rules_.packOf(variable)))
-                seed(*written, variable, call);
+        for (const auto& [pack, variables] : cells->second)
+            if (OctagonDomain* written = writePack(call, pack))
+                for (const Variable variable : variables)
+                    seed(*written, variable, call);
     if (const auto* result = call->getRetICFGNode() ? call->getRetICFGNode()->getActualRet() : nullptr)
-        if (const auto p = rules_.packOf(result))
-            if (OctagonDomain* written = writePack(call, *p))
+        for (const auto pack : rules_.packsOf(result))
+            if (OctagonDomain* written = writePack(call, pack))
                 seed(*written, adapter_.variable(*SVFUtil::cast<ValVar>(result)), call);
+    for (const auto& [pack, constraint] : rules_.nodeAssumptions(call))
+        if (OctagonDomain* written = writePack(call, pack))
+        {
+            written->assume(constraint);
+            ++assumptions_;
+        }
 }
 
 void FullSparseRelationalAbstractInterpretation::skipRecursionWithTop(const CallICFGNode* call)
