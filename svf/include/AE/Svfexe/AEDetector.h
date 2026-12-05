@@ -133,6 +133,7 @@ public:
         const AddrStmt* address;
         Interval baseOffset;
         Interval relativeLastByte;
+        const ObjVar* target = nullptr;
     };
     using RangeObserver = std::function<void(const RangeObservation&)>;
     BufOverflowDetector(AbstractInterpretation& analysis, RangeObserver observer)

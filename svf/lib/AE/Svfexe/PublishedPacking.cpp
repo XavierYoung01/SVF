@@ -52,7 +52,7 @@ private:
 };
 
 using AccessKey = std::tuple<const ICFGNode*, const GepStmt*, const SVFVar*, const SVFVar*,
-      const BaseObjVar*, std::vector<const CallICFGNode*>>;
+      const BaseObjVar*, const ObjVar*, std::vector<const CallICFGNode*>>;
 using Accesses = std::map<AccessKey, BufOverflowDetector::RangeObservation>;
 
 std::optional<LinearExpression> singleton(const Interval& interval)
@@ -65,6 +65,9 @@ std::optional<LinearExpression> singleton(const Interval& interval)
 void addAccessQueries(PackingSource& source, const Accesses& accesses)
 {
     const LinearExpression one(Rational(1));
+    using Obligation = std::tuple<const ICFGNode*, const GepStmt*, const SVFVar*, const SVFVar*,
+          const BaseObjVar*, std::vector<const CallICFGNode*>, std::string>;
+    std::set<Obligation> emitted;
     for (const auto& [key, access] : accesses)
     {
         auto relative = singleton(access.relativeLastByte);
@@ -89,6 +92,8 @@ void addAccessQueries(PackingSource& source, const Accesses& accesses)
         if (!access.allocation)
         {
             ++source.omissions["access_without_resolved_site"];
+            if (RelationalOptions::DumpPacks())
+                SVFUtil::outs() << "AE_IMPACT_ACCESS_MISSING " << access.node->getId() << " site=unknown\n";
             continue;
         }
         if (access.allocation->isConstantByteSize())
@@ -100,27 +105,46 @@ void addAccessQueries(PackingSource& source, const Accesses& accesses)
                 size = LinearExpression(extent->second);
         }
 
-        auto base = singleton(access.baseOffset);
+        std::vector<LinearExpression> bases;
         const auto offsets = source.baseOffsets.find(access.node);
         if (offsets != source.baseOffsets.end())
         {
             const auto found = offsets->second.find(access.pointer);
             if (found != offsets->second.end())
-                base = found->second;
+                for (const auto& alternative : found->second)
+                    if (alternative.allocation == access.allocation->getId())
+                        bases.push_back(alternative.offset);
         }
-        if (!base)
+        if (bases.empty())
+            if (const auto base = singleton(access.baseOffset))
+                bases.push_back(*base);
+        if (bases.empty())
             ++source.omissions["access_without_fixed_base_offset"];
         if (!relative)
             ++source.omissions["access_without_byte_expression"];
         if (!size)
             ++source.omissions["access_without_extent"];
-        if (relative && base && size)
+        if (!relative || bases.empty() || !size)
         {
             if (RelationalOptions::DumpPacks())
-                SVFUtil::outs() << "AE_IMPACT_ACCESS " << access.node->getId()
-                                << " site=" << access.allocation->getId()
-                                << " kind=" << (access.gep ? "gep" : access.count ? "count" : "string") << '\n';
-            source.queries.push_back({access.node, *base + *relative - *size + one, std::get<5>(key)});
+                SVFUtil::outs() << "AE_IMPACT_ACCESS_MISSING " << access.node->getId()
+                                << " site=" << access.allocation->getId() << '\n';
+            continue;
+        }
+        const auto& context = std::get<6>(key);
+        for (const auto& base : bases)
+        {
+            auto expression = base + *relative - *size + one;
+            if (emitted.emplace(access.node, access.gep, access.pointer, access.count, access.allocation,
+                                context, expression.toString()).second)
+            {
+                if (RelationalOptions::DumpPacks())
+                    SVFUtil::outs() << "AE_IMPACT_ACCESS " << access.node->getId()
+                                    << " site=" << access.allocation->getId()
+                                    << " kind=" << (access.gep ? "gep" : access.count ? "count" : "string") << '\n';
+                source.queries.push_back({access.node, std::move(expression), context, access.pointer,
+                                          access.gep, access.allocation->getId()});
+            }
         }
     }
 }
@@ -146,7 +170,8 @@ RelationPacking SVF::makePublishedPacks(const PackingSource* source, ICFG& cfg)
                     [&](const BufOverflowDetector::RangeObservation& access)
         {
             const auto [item, fresh] = accesses.emplace(std::make_tuple(
-                    access.node, access.gep, access.pointer, access.count, access.allocation, intervals.context()), access);
+                    access.node, access.gep, access.pointer, access.count, access.allocation, access.target,
+                    intervals.context()), access);
             if (!fresh)
             {
                 item->second.baseOffset.joinWith(access.baseOffset);
@@ -168,7 +193,8 @@ RelationPacking SVF::makePublishedPacks(const PackingSource* source, ICFG& cfg)
     SVFUtil::outs() << "AE_PACKING_SOURCE policy=" << (impact ? "impact" : "duet")
                     << " symbols=" << source->symbols.size() << " assignments=" << source->assignments.size()
                     << " assumes=" << source->assumes.size() << " queries=" << source->queries.size()
-                    << " bound_call_edges=" << source->callBindings.size() << " extent_sites=" << source->extents.size() << '\n';
+                    << " bound_call_edges=" << source->callBindings.size() << " extent_sites=" << source->extents.size()
+                    << " recovered_fragments=" << source->recoveredFragments << '\n';
     for (const auto& [reason, count] : source->omissions)
         SVFUtil::outs() << "AE_PACKING_SOURCE_OMISSION " << reason << '=' << count << '\n';
 

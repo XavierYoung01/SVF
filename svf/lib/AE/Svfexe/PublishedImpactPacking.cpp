@@ -296,29 +296,57 @@ RelationPacking SVF::publishedImpactPacking(const PackingSource& source, ICFG& c
             state.assign(before, std::nullopt);
     };
 
-    const auto havocTargets = [&](FiniteBounds& output, const AddressSet& targets)
+    const auto havocAll = [&](FiniteBounds& output)
+    {
+        for (const auto& [variable, symbol] : source.symbols)
+            if (symbol.integer)
+                output.assign(variable, std::nullopt);
+        for (Variable transport : source.callValues)
+            output.assign(transport, std::nullopt);
+    };
+    const auto havocTargets = [&](FiniteBounds& output, AddressSet targets, const ICFGNode* node,
+                                   bool followPointees)
     {
         const auto* pag = PAG::getPAG();
-        bool unknown = targets.hasUnknownObject() || !targets.isFinite() || targets.isBottom();
-        for (Location target : targets)
-            if (!target.isNull() && pag->isNullOrBlkObj(target.id()))
-                unknown = true;
-        if (unknown)
+        if (!targets.isFinite() || targets.isBottom())
         {
-            for (const auto& [variable, symbol] : source.symbols)
-                if (symbol.integer)
-                    output.assign(variable, std::nullopt);
-            for (Variable transport : source.callValues)
-                output.assign(transport, std::nullopt);
+            havocAll(output);
             return;
         }
-        for (Location target : targets)
+        std::deque<Location> unresolved(targets.begin(), targets.end());
+        std::set<Location> visited;
+        while (!unresolved.empty())
         {
+            const auto target = unresolved.front();
+            unresolved.pop_front();
+            if (target.isNull() || !visited.insert(target).second)
+                continue;
+            if (pag->isNullOrBlkObj(target.id()))
+            {
+                havocAll(output);
+                return;
+            }
             const auto found = objectVariables.find(target.id());
-            if (!target.isNull() && found != objectVariables.end())
+            if (found != objectVariables.end())
                 output.assign(found->second, std::nullopt);
+            if (followPointees)
+            {
+                const auto pointerFields = PAG::getPAG()->getAllFieldsObjVars(target.id());
+                for (NodeID field : pointerFields)
+                {
+                    const auto contents = intervals.getMemoryAddressSet(Location(field), node);
+                    if (!contents.isFinite() && !contents.isBottom())
+                    {
+                        havocAll(output);
+                        return;
+                    }
+                    if (contents.isFinite())
+                        unresolved.insert(unresolved.end(), contents.begin(), contents.end());
+                }
+            }
         }
     };
+    std::set<Point> recursivePoints;
 
     while (!pending.empty())
     {
@@ -335,17 +363,15 @@ RelationPacking SVF::publishedImpactPacking(const PackingSource& source, ICFG& c
             for (const auto* stmt : node->getSVFStmts())
                 if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
                 {
-                    havocTargets(output, intervals.getAddressSet(store->getLHSVar(), node));
+                    havocTargets(output, intervals.getAddressSet(store->getLHSVar(), node), node, false);
                 }
-        if (source.externalWrites.count(node) && intervals.hasAbsState(node))
+        if (const auto* effects = find(source.externalWrites, node); effects && intervals.hasAbsState(node))
         {
-            const auto* call = SVFUtil::cast<CallICFGNode>(node);
-            for (const auto& [variable, symbol] : source.symbols)
-                if (symbol.integer && symbol.global)
-                    output.assign(variable, std::nullopt);
-            for (const auto* parameter : call->getActualParms())
-                if (parameter->isPointer())
-                    havocTargets(output, intervals.getAddressSet(parameter, node));
+            if (effects->unknown)
+                havocAll(output);
+            else
+                for (const auto* pointer : effects->pointers)
+                    havocTargets(output, intervals.getAddressSet(pointer, node), node, effects->followPointees);
         }
         if (const auto* guard = find(source.nodeGuards, node))
             output.assume(*guard);
@@ -368,6 +394,7 @@ RelationPacking SVF::publishedImpactPacking(const PackingSource& source, ICFG& c
                     if (node->getFun() == callee || inContext)
                     {
                         recursiveCall = true;
+                        recursivePoints.insert(point);
                         continue;
                     }
                     entersCallee = true;
@@ -412,6 +439,9 @@ RelationPacking SVF::publishedImpactPacking(const PackingSource& source, ICFG& c
         }
     }
 
+    if (RelationalOptions::DumpPacks())
+        SVFUtil::outs() << "AE_IMPACT_RECURSIVE_REENTRY " << recursivePoints.size() << '\n';
+
     std::set<const ICFGNode*> queried;
     for (const auto& query : source.queries)
         queried.insert(query.node);
@@ -441,6 +471,22 @@ RelationPacking SVF::publishedImpactPacking(const PackingSource& source, ICFG& c
         const auto* state = query.context ? (contextual ? &*contextual : nullptr)
                             : find(queryValues, query.node);
         const auto arc = bound(query.expression);
+        if (RelationalOptions::DumpPacks())
+        {
+            auto& out = SVFUtil::outs();
+            out << "AE_IMPACT_QUERY_KEY " << query.node->getId();
+            if (query.allocation)
+                out << " site=" << *query.allocation << " ptr=" << query.accessPointer->getId()
+                    << " gep=" << (query.accessGep ? query.accessGep->getEdgeID() : 0);
+            if (query.context)
+            {
+                out << " context=";
+                for (const auto* frame : *query.context)
+                    out << frame->getId() << ',';
+            }
+            out << " expr=" << query.expression.toString()
+                << " status=" << (!state ? "unreachable" : !arc ? "non_octagonal" : "emitted") << '\n';
+        }
         if (!state || !arc)
             continue;
         auto dependencies = state->finite(*arc);

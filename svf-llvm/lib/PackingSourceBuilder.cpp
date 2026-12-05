@@ -13,6 +13,7 @@
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/Support/MD5.h>
+#include <llvm/Support/ModRef.h>
 #include <llvm/Support/Path.h>
 #include <cctype>
 #include <llvm/Support/MemoryBuffer.h>
@@ -111,13 +112,18 @@ public:
             for (const auto& record : anchor.getDbgRecordRange())
                 if (const auto* value = llvm::dyn_cast<llvm::DbgVariableRecord>(&record))
                     if (value->isDbgValue() && value->getNumVariableLocationOps() == 1)
-                        addDebugBinding(anchor, *value->getVariable(), *value->getExpression(),
-                                        value->getVariableLocationOp(0), value->getDebugLoc());
+                        debugValues_[&anchor].push_back({value->getVariable(), value->getExpression(),
+                                                        value->getVariableLocationOp(0), value->getDebugLoc()});
             if (const auto* value = llvm::dyn_cast<llvm::DbgValueInst>(&anchor))
                 if (const auto* next = anchor.getNextNonDebugInstruction())
                     if (value->getNumVariableLocationOps() == 1)
-                        addDebugBinding(*next, *value->getVariable(), *value->getExpression(),
-                                        value->getVariableLocationOp(0), value->getDebugLoc());
+                        debugValues_[next].push_back({value->getVariable(), value->getExpression(),
+                                                     value->getVariableLocationOp(0), value->getDebugLoc()});
+        });
+        forEachInstruction([&](llvm::Instruction& anchor)
+        {
+            if (const auto values = debugValues_.find(&anchor); values != debugValues_.end())
+                recoverDebugValues(anchor, values->second);
         });
 
         forEachInstruction([&](llvm::Instruction& instruction)
@@ -189,6 +195,94 @@ private:
         bool complete;
         bool parameter;
     };
+
+    struct DebugValue
+    {
+        const llvm::DILocalVariable* variable;
+        const llvm::DIExpression* expression;
+        const llvm::Value* operand;
+        llvm::DebugLoc location;
+    };
+
+    static const llvm::Value* assembleFragments(const llvm::Instruction& anchor,
+            const std::map<std::uint64_t, const DebugValue*>& pieces, unsigned width)
+    {
+        const llvm::Value* origin = nullptr;
+        llvm::APInt constant(width, 0);
+        bool allConstant = true;
+        bool sameOrigin = true;
+        std::uint64_t end = 0;
+        for (const auto& [offset, piece] : pieces)
+        {
+            const auto fragment = *piece->expression->getFragmentInfo();
+            const auto* value = piece->operand;
+            if (offset != end || fragment.SizeInBits > width - end || !value ||
+                    !value->getType()->isIntegerTy() ||
+                    value->getType()->getIntegerBitWidth() < fragment.SizeInBits ||
+                    llvm::isa<llvm::UndefValue>(value))
+                return nullptr;
+            end += fragment.SizeInBits;
+            if (const auto* literal = llvm::dyn_cast<llvm::ConstantInt>(value))
+                constant |= literal->getValue().trunc(fragment.SizeInBits).zext(width).shl(offset);
+            else
+                allConstant = false;
+
+            if (const auto* trunc = llvm::dyn_cast<llvm::TruncInst>(value))
+                value = trunc->getOperand(0);
+            std::uint64_t shift = 0;
+            if (const auto* op = llvm::dyn_cast<llvm::BinaryOperator>(value); op && op->getOpcode() == llvm::Instruction::LShr)
+                if (const auto* count = llvm::dyn_cast<llvm::ConstantInt>(op->getOperand(1)))
+                {
+                    shift = count->getValue().getLimitedValue();
+                    value = op->getOperand(0);
+                }
+            if (!origin)
+                origin = value;
+            sameOrigin &= origin == value && shift == offset && value->getType()->isIntegerTy(width);
+        }
+        if (end != width)
+            return nullptr;
+        if (allConstant)
+            return llvm::ConstantInt::get(anchor.getContext(), constant);
+        return sameOrigin ? origin : nullptr;
+    }
+
+    void recoverDebugValues(const llvm::Instruction& anchor, const std::vector<DebugValue>& values)
+    {
+        std::set<DebugKey> assembled;
+        for (const auto& value : values)
+        {
+            const auto* inlined = value.location ? value.location->getInlinedAt() : nullptr;
+            const DebugKey key{value.variable, inlined};
+            if (assembled.count(key))
+                continue;
+            const auto width = value.variable->getSizeInBits();
+            if (value.expression->getFragmentInfo() && width && *width <= llvm::IntegerType::MAX_INT_BITS)
+            {
+                std::map<std::uint64_t, const DebugValue*> pieces;
+                bool compatible = true;
+                for (const auto& piece : values)
+                    if (piece.variable == value.variable &&
+                            (piece.location ? piece.location->getInlinedAt() : nullptr) == inlined)
+                    {
+                        const auto fragment = piece.expression->getFragmentInfo();
+                        if (!fragment || piece.expression->getNumElements() != 3 ||
+                                !pieces.emplace(fragment->OffsetInBits, &piece).second)
+                            compatible = false;
+                    }
+                if (compatible && pieces.size() > 1)
+                    if (const auto* original = assembleFragments(anchor, pieces, *width))
+                    {
+                        addDebugBinding(anchor, *value.variable, *llvm::DIExpression::get(anchor.getContext(), {}),
+                                        original, value.location);
+                        assembled.insert(key);
+                        ++source_.recoveredFragments;
+                        continue;
+                    }
+            }
+            addDebugBinding(anchor, *value.variable, *value.expression, value.operand, value.location);
+        }
+    }
 
     static bool isAssertion(llvm::StringRef name)
     {
@@ -997,21 +1091,72 @@ private:
         const auto* node = SVFUtil::dyn_cast<CallICFGNode>(modules_.getICFGNode(&call));
         const auto* target = node ? node->getCalledFunction() : nullptr;
         const auto* llvmFunction = call.getCalledFunction();
-        if (node && call.mayWriteToMemory() && (!target || SVFUtil::isExtCall(target)) &&
-                (!llvmFunction || (llvmFunction->getName() != "__VERIFIER_assert" &&
-                                   llvmFunction->getName() != "__VERIFIER_assume" &&
-                                   !llvmFunction->getName().starts_with("__VERIFIER_nondet_"))))
-            source_.externalWrites.insert(node);
+        if (node && call.mayWriteToMemory() && (!target || SVFUtil::isExtCall(target)))
+            recoverExternalWrite(call, *node, llvmFunction);
         if (RelationalOptions::Packing() == RelationalPackingPolicy::Impact && RelationalOptions::AllocSize())
             recoverCallCounts(call);
         const auto* function = call.getCalledFunction();
         if (!function || call.arg_size() != 1)
             return;
         const auto name = function->getName();
-        if (name == "__VERIFIER_assume" || name == "llvm.assume")
+        if (name == "__VERIFIER_assume" || name == "assume" || name == "llvm.assume")
             assume(call, call.getArgOperand(0));
         else if (isAssertion(name))
             assertion(call, call.getArgOperand(0));
+    }
+
+    void recoverExternalWrite(const llvm::CallBase& call, const CallICFGNode& node, const llvm::Function* callee)
+    {
+        const auto name = callee ? callee->getName() : llvm::StringRef();
+        if (name == "assume" || name == "__VERIFIER_assume" || isAssertion(name) ||
+                name == "svf_assert_eq" || name.starts_with("__VERIFIER_nondet_"))
+            return;
+
+        PackingSource::ExternalWrite effects;
+        const auto addArgument = [&](unsigned index)
+        {
+            if (index < node.arg_size() && node.getArgument(index)->isPointer())
+                effects.pointers.push_back(node.getArgument(index));
+            else
+                effects.unknown = true;
+        };
+        if (callee && (modules_.hasExtFuncAnnotation(callee, "MEMCPY") ||
+                       modules_.hasExtFuncAnnotation(callee, "MEMSET") ||
+                       modules_.hasExtFuncAnnotation(callee, "STRCPY") ||
+                       modules_.hasExtFuncAnnotation(callee, "STRCAT")))
+        {
+            if (name == "iconv")
+            {
+                for (unsigned index : {1u, 2u, 3u, 4u})
+                    addArgument(index);
+                effects.followPointees = true;
+            }
+            else
+                addArgument(name == "bcopy" ? 1 : 0);
+        }
+        else if (SVFUtil::isHeapAllocExtCallViaRet(&node))
+            return; // Allocation introduces a new site, with no source scalar write.
+        else if (SVFUtil::isHeapAllocExtCallViaArg(&node))
+            addArgument(SVFUtil::getHeapAllocHoldingArgPosition(node.getCalledFunction()));
+        else
+        {
+            const auto memory = call.getMemoryEffects();
+            using Location = llvm::MemoryEffects::Location;
+            if (llvm::isModSet(memory.getModRef(Location::Other)))
+                effects.unknown = true;
+            else if (llvm::isModSet(memory.getModRef(Location::ArgMem)))
+            {
+                effects.followPointees = true;
+                for (unsigned index = 0; index < call.arg_size(); ++index)
+                    if (call.getArgOperand(index)->getType()->isPointerTy() &&
+                            !call.paramHasAttr(index, llvm::Attribute::ReadOnly) &&
+                            !call.paramHasAttr(index, llvm::Attribute::ReadNone) &&
+                            !call.isByValArgument(index))
+                        addArgument(index);
+            }
+        }
+        if (effects.unknown || !effects.pointers.empty())
+            source_.externalWrites.emplace(&node, std::move(effects));
     }
 
     void assertion(const llvm::Instruction& event, const llvm::Value* condition)
@@ -1047,8 +1192,8 @@ private:
             else if (operand->getType()->isPointerTy())
             {
                 std::set<const llvm::Value*> seen;
-                if (const auto offset = pointerOffset(*operand, call, seen))
-                    source_.baseOffsets[node].emplace(node->getArgument(index), *offset);
+                if (auto offsets = pointerOffsets(*operand, call, seen))
+                    source_.baseOffsets[node].emplace(node->getArgument(index), std::move(*offsets));
             }
         }
     }
@@ -1115,37 +1260,86 @@ private:
         return offset;
     }
 
-    std::optional<LinearExpression> pointerOffset(const llvm::Value& value, const llvm::Instruction& event,
-            std::set<const llvm::Value*>& seen)
+    const llvm::Value* spilledPointer(const llvm::LoadInst& load)
+    {
+        const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(load.getPointerOperand());
+        if (!slot)
+            return nullptr;
+        const llvm::StoreInst* definition = nullptr;
+        for (const auto* user : slot->users())
+        {
+            if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                    store && store->getPointerOperand() == slot && store->getValueOperand() != slot &&
+                    !store->isVolatile() && !definition)
+                definition = store;
+            else if (const auto* read = llvm::dyn_cast<llvm::LoadInst>(user); !read || read->getPointerOperand() != slot)
+                return nullptr;
+        }
+        return definition && modules_.getDomTree(load.getFunction()).dominates(definition, &load) ?
+               definition->getValueOperand() : nullptr;
+    }
+
+    using Offsets = std::vector<PackingSource::OffsetAlternative>;
+
+    std::optional<Offsets> pointerOffsets(const llvm::Value& value, const llvm::Instruction& event,
+            std::set<const llvm::Value*> seen)
     {
         const auto* pointer = value.stripPointerCasts();
         if (!seen.insert(pointer).second)
             return std::nullopt;
-        if (modules_.objSyms().count(pointer))
-            return LinearExpression(Rational(0));
+        if (const auto site = modules_.objSyms().find(pointer); site != modules_.objSyms().end())
+            return Offsets{{site->second, LinearExpression(Rational(0))}};
         if (const auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer))
         {
             const auto offset = gepByteOffset(*gep, event);
-            const auto base = pointerOffset(*gep->getPointerOperand(), event, seen);
-            if (base && offset)
-                return *base + *offset;
+            auto base = pointerOffsets(*gep->getPointerOperand(), event, std::move(seen));
+            if (!base || !offset)
+                return std::nullopt;
+            for (auto& alternative : *base)
+                alternative.offset += *offset;
+            return base;
         }
-        return std::nullopt;
+        if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(pointer))
+        {
+            if (const auto* original = spilledPointer(*load))
+                return pointerOffsets(*original, event, std::move(seen));
+            return std::nullopt;
+        }
+        llvm::SmallVector<const llvm::Value*, 4> incoming;
+        if (const auto* choice = llvm::dyn_cast<llvm::SelectInst>(pointer))
+        {
+            incoming.push_back(choice->getTrueValue());
+            incoming.push_back(choice->getFalseValue());
+        }
+        else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(pointer))
+            for (const llvm::Use& input : phi->incoming_values())
+                incoming.push_back(input.get());
+        else
+            return std::nullopt;
+        Offsets offsets;
+        for (const auto* candidate : incoming)
+        {
+            const auto recovered = pointerOffsets(*candidate, event, seen);
+            if (!recovered)
+                return std::nullopt;
+            offsets.insert(offsets.end(), recovered->begin(), recovered->end());
+        }
+        return offsets;
     }
 
     void recoverByteOffset(const llvm::GetElementPtrInst& gep)
     {
         const auto offset = gepByteOffset(gep, gep);
         std::set<const llvm::Value*> seen;
-        const auto base = pointerOffset(*gep.getPointerOperand(), gep, seen);
+        const auto bases = pointerOffsets(*gep.getPointerOperand(), gep, seen);
         const auto* node = modules_.getICFGNode(&gep);
         for (const auto* stmt : node->getSVFStmts())
             if (const auto* indexed = SVFUtil::dyn_cast<GepStmt>(stmt))
             {
                 if (offset)
                     source_.byteOffsets.emplace(indexed, *offset);
-                if (base)
-                    source_.baseOffsets[node].emplace(indexed->getRHSVar(), *base);
+                if (bases)
+                    source_.baseOffsets[node].emplace(indexed->getRHSVar(), *bases);
             }
     }
 
@@ -1206,6 +1400,7 @@ private:
     std::map<const llvm::Value*, Variable> returnValues_;
     std::map<const llvm::Value*, Variable> returnStorage_;
     std::map<DebugKey, Variable> logicalNames_;
+    std::map<const llvm::Instruction*, std::vector<DebugValue>> debugValues_;
     std::map<const llvm::Function*, std::vector<DebugBinding>> debugBindings_;
     std::set<const llvm::PHINode*> recoveredPhis_;
     std::map<const llvm::DILocation*, std::pair<const llvm::Instruction*, const llvm::Value*>> inlinedAssertions_;
