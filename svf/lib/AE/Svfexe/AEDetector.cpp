@@ -135,7 +135,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     }
                     // Calculate access offset and check for potential overflow
                     Interval accessOffset = accessOffsetForObject(*this, object, gepOffset);
-                    if (upperAtLeast(accessOffset, size))
+                    if (upperAtLeast(accessOffset, lower))
                     {
                         addBugToReporter(stmt->getICFGNode(),
                         {Interval::closed(Rational(lower), Rational(size)), accessOffset}, stmt);
@@ -556,7 +556,7 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Inter
         }
 
         // if the offset is greater than the size, return false
-        if (upperAtLeast(offset, size))
+        if (upperAtLeast(offset, lower))
         {
             if (info) *info = {Interval::closed(Rational(lower), Rational(size)), offset};
             return false;
