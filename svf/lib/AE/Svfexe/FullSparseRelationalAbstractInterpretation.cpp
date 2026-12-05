@@ -394,6 +394,14 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
         }
         return demandOf(qs, {});
     });
+    if (RelationalOptions::IntegratedReuse() && kept.empty())
+    {
+        // Reuse: with no kept pack, pass 2 would repeat the Box pass exactly,
+        // so nothing is forced and every query keeps its pass-1 outcome.
+        SVFUtil::outs() << "AE_RELATIONAL_REUSE_NO_PACKS queries=" << demandedQueries_.size() << '\n';
+        demandedQueries_.clear();
+        demandedKeys_.clear();
+    }
     return kept;
 }
 
