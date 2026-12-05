@@ -26,6 +26,9 @@ struct RelationalOptions
     static const Option<bool> ClosureAllOps;
     static const Option<bool> ClosureBooleans;
     static const Option<bool> AllocSize;
+    /// strlen prototype (#327): strlen results bounded by object size - offset - 1,
+    /// and every strlen call checked as a read of its string and terminator.
+    static const Option<bool> StrlenBound;
     /// Print the computed packs.
     static const Option<bool> DumpPacks;
     /// After the fixpoint, re-execute every node once and check that each pack

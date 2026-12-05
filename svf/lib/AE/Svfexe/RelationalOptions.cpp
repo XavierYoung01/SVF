@@ -20,6 +20,8 @@ const Option<bool> RelationalOptions::ClosureBooleans(
     "ae-closure-booleans", "Closure: also link i1 values", false);
 const Option<bool> RelationalOptions::AllocSize(
     "ae-alloc-size", "Size(o) prototype: heap allocation size operands as pack coordinates, checked at GEPs", false);
+const Option<bool> RelationalOptions::StrlenBound(
+    "ae-strlen-bound", "strlen prototype: bound strlen(p) by size - offset - 1 and check each strlen read", false);
 const Option<bool> RelationalOptions::DumpPacks(
     "ae-dump-packs", "Print the relational packs", false);
 const Option<bool> RelationalOptions::PostCheck(

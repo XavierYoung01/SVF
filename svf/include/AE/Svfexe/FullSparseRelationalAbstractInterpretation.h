@@ -20,6 +20,7 @@
 #include <map>
 #include <optional>
 #include <memory>
+#include <functional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -84,6 +85,11 @@ private:
     void computePacks();
     /// On-demand packing: keep the packs that Box-May numeric queries read.
     RelationPacking demandedPacks(RelationPacking packs);
+    /// AE_PACK_ATTRIB: per Box-May query, whether eager Closure keeps the
+    /// query's demanded variables together where uncapped DUET splits them, and
+    /// the statements that DUET refuses at the split.
+    void packAttribution(const std::set<std::pair<NodeID, NodeID>>& queries,
+                         const std::function<std::set<Variable>(NodeID, NodeID)>& demandOf);
     void postCheck();
     /// Pack part of the merge: edge versions, input versions, output versions.
     void mergePacks(const ICFGNode* node);

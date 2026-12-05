@@ -30,6 +30,8 @@
 #include <AE/Svfexe/AbsExtAPI.h>
 #include <AE/Svfexe/AbstractInterpretation.h>
 #include "AE/Core/AddressDomain.h"
+#include "AE/Svfexe/RelationalOptions.h"
+#include <limits>
 #include <algorithm>
 
 using namespace SVF;
@@ -351,10 +353,73 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
             addBugToReporter(call, info);
         }
     }
+    else if (RelationalOptions::StrlenBound() &&
+             (call->getCalledFunction()->getName() == "strlen") && call->arg_size() >= 1)
+    {
+        // strlen reads bytes 0..len (len = the terminator index).
+        const ValVar* string = call->getArgument(0);
+        if (!canSafelyAccessMemory(string, ae.getUtils()->getStrlen(string, call), call, &info))
+            addBugToReporter(call, info);
+    }
     else
     {
         // Handle other cases
     }
+}
+
+std::optional<s64_t> BufOverflowDetector::stringLengthCap(const ValVar* value, const ICFGNode* node)
+{
+    PAG* svfir = PAG::getPAG();
+    auto& ae = AbstractInterpretation::getAEInstance();
+    const AddressSet addresses = ae.getAddressSet(value, node);
+    if (addresses.isBottom() || !addresses.isFinite() || addresses.empty())
+        return std::nullopt;
+    std::optional<s64_t> cap;
+    for (Location location : addresses)
+    {
+        const ObjVar* object = ae.objectAt(location);
+        if (location.isNull() || !object || ae.isFreedMemory(location, node))
+            return std::nullopt;
+        const auto* base = svfir->getBaseObject(object->getId());
+        if (!base || base->isBlackHoleObj())
+            return std::nullopt;
+        s64_t size = 0;
+        if (base->isConstantByteSize())
+            size = base->getByteSizeOfObj();
+        else
+        {
+            const ICFGNode* addrNode = base->getICFGNode();
+            bool found = false;
+            if (addrNode)
+            for (const SVFStmt* stmt : addrNode->getSVFStmts())
+                if (const auto* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt))
+                {
+                    const auto bounds = ae.getAllocaInstByteSize(addrStmt);
+                    if (bounds.upperBound == std::numeric_limits<decltype(bounds.upperBound)>::max())
+                        return std::nullopt;
+                    size = bounds.upperBound;
+                    found = true;
+                }
+            if (!found)
+                return std::nullopt;
+        }
+        s64_t offset = 0;
+        if (const auto* gep = SVFUtil::dyn_cast<GepObjVar>(object))
+        {
+            if (!hasGepObjOffsetFromBase(gep))
+                return std::nullopt;
+            const Interval o = getGepObjOffsetFromBase(gep);
+            std::int64_t lowest = 0;
+            if (o.isBottom() || !o.lower().isFinite() || !o.lower().value().tryToInt64(lowest))
+                return std::nullopt;
+            offset = lowest;
+        }
+        else if (!SVFUtil::isa<BaseObjVar>(object))
+            return std::nullopt;
+        const s64_t bound = size - offset - 1;
+        cap = cap ? std::max(*cap, bound) : bound;
+    }
+    return cap;
 }
 
 /**

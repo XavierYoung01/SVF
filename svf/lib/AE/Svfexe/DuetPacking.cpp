@@ -143,6 +143,7 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
     statistics_ = {};
     CappedUnion packs(closure ? std::numeric_limits<std::size_t>::max() / 2 : std::max<std::size_t>(width, 1));
     std::map<const BaseObjVar*, Scope> objectScopes;
+    const SVFStmt* current = nullptr;
     const auto addValue = [&](Event& event, const SVFVar* variable)
     {
         if (variable && SVFUtil::isa<ConstDataValVar>(variable))
@@ -197,6 +198,18 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
         {
             return member.second == variables.begin()->second;
         });
+        if (trace_ && variables.size() > 1)
+        {
+            TraceEvent record;
+            record.statement = current;
+            for (const auto& member : variables)
+                record.variables.push_back(member.first);
+            if (!eligible)
+                record.reason = !event.resolved ? "unresolved" :
+                                (!assume && variables.size() > 2) ? "more-than-2-vars" :
+                                variables.begin()->second == Scope::Unknown ? "unknown-scope" : "mixed-scope";
+            trace_->push_back(std::move(record));
+        }
         if (!eligible)
             return;
         ++statistics_.eligible;
@@ -257,6 +270,7 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
     });
     for (const auto* statement : statements)
     {
+        current = statement;
         Event event;
         if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
         {
@@ -343,6 +357,7 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
         }
         submit(event, false);
     }
+    current = nullptr;
     for (auto it = ir_.getICFG()->begin(); it != ir_.getICFG()->end(); ++it)
         if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
             if (const auto* function = call->getCalledFunction(); function && call->arg_size() == 1)

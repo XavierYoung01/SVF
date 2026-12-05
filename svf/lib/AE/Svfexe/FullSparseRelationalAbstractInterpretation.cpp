@@ -43,6 +43,15 @@ struct Timer
 
 using namespace SVF;
 
+static bool isErrorCall(const CallICFGNode* call)
+{
+    const auto* callee = call->getCalledFunction();
+    if (!callee)
+        return false;
+    const std::string& name = callee->getName();
+    return name == "reach_error" || name == "__VERIFIER_error" || name == "__assert_fail";
+}
+
 FullSparseRelationalAbstractInterpretation::FullSparseRelationalAbstractInterpretation() : rules_(adapter_) {}
 
 void FullSparseRelationalAbstractInterpretation::computePacks()
@@ -63,6 +72,17 @@ void FullSparseRelationalAbstractInterpretation::computePacks()
                     << " largest=" << largest << " width=" << (RelationalOptions::ClosurePacking() ? std::string("closure") : std::to_string(RelationalOptions::DuetPackWidth()))
                     << " events=" << stats.events << " eligible=" << stats.eligible
                     << " merges=" << stats.merges << " refused_by_width=" << stats.refusedByWidth << '\n';
+    if (RelationalOptions::DumpPacks())
+    {
+        std::size_t over32 = 0;
+        SVFUtil::outs() << "AE_RELATIONAL_PACK_SIZES";
+        for (const auto& pack : rules_.packs())
+        {
+            over32 += pack.size() > 32;
+            SVFUtil::outs() << ' ' << pack.size();
+        }
+        SVFUtil::outs() << "\nAE_RELATIONAL_PACKS_OVER32 " << over32 << '\n';
+    }
 }
 
 RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(RelationPacking packs)
@@ -109,143 +129,148 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
             demandedKeys_.emplace(std::stoul(node), std::stoul(statement), kind);
         }
     }
-    // Numeric values a query reads: its operands, and the GEP offsets (through
-    // copies, phis and GEP chains) of the pointers it reads.
-    std::set<const SVFVar*> values;
-    std::vector<const SVFVar*> pointers;
-    auto operand = [&](const SVFVar* v)
-    {
-        const auto* value = v ? SVFUtil::dyn_cast<ValVar>(v) : nullptr;
-        if (!value)
-            return;
-        if (value->isPointer())
-            pointers.push_back(value);
-        else
-            values.insert(value);
-    };
     demandedQueries_ = queries;
-    std::size_t unmatched = 0;
-    for (const auto& [nodeId, statementId] : queries)
-    {
-        const ICFGNode* node = icfg->getICFGNode(nodeId);
-        bool matched = false;
-        for (const SVFStmt* stmt : node->getSVFStmts())
-        {
-            if (statementId != 0 && stmt->getEdgeID() != statementId)
-                continue;
-            matched = true;
-            if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
-            {
-                operand(gep->getRHSVar());
-                for (const auto& [offset, type] : gep->getOffsetVarAndGepTypePairVec())
-                    operand(offset);
-            }
-            else if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
-                operand(load->getRHSVar());
-            else if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
-            {
-                operand(store->getLHSVar());
-                operand(store->getRHSVar());
-            }
-            else if (const auto* binary = SVFUtil::dyn_cast<BinaryOPStmt>(stmt))
-                for (const auto* v : binary->getOpndVars())
-                    operand(v);
-            else if (const auto* assign = SVFUtil::dyn_cast<AssignStmt>(stmt))
-                operand(assign->getRHSVar());
-        }
-        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
-        {
-            matched = true;
-            for (const auto* argument : call->getActualParms())
-                operand(argument);
-        }
-        unmatched += !matched;
-    }
     // SV-COMP assertions (-ae-reach-error-queries): an error call that the Box
     // pass reaches demands the branch conditions of its function.
     std::size_t errorCalls = 0;
+    std::set<const FunObjVar*> errorFunctions;
     if (RelationalOptions::ReachErrorQueries() && RelationalOptions::Integrated())
-    {
-        std::set<const FunObjVar*> functions;
         for (auto it = icfg->begin(); it != icfg->end(); ++it)
             if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
-                if (const auto* callee = call->getCalledFunction())
+                if (isErrorCall(call) && hasAbsState(call) && !getAbstractState(call).isBottom())
                 {
-                    const std::string& name = callee->getName();
-                    if ((name == "reach_error" || name == "__VERIFIER_error" || name == "__assert_fail") &&
-                            hasAbsState(call) && !getAbstractState(call).isBottom())
-                    {
-                        ++errorCalls;
-                        functions.insert(call->getFun());
-                        demandedQueries_.emplace(call->getId(), 0);
-                    }
+                    ++errorCalls;
+                    errorFunctions.insert(call->getFun());
+                    demandedQueries_.emplace(call->getId(), 0);
                 }
+    std::size_t unmatched = 0, valueCount = 0;
+    // Demanded variables of a query set: numeric values the queries read (their
+    // operands, and the GEP offsets, through copies, phis and GEP chains, of the
+    // pointers they read), plus the branch conditions of the given functions.
+    const auto demandOf = [&](const std::set<std::pair<NodeID, NodeID>>& qs,
+                              const std::set<const FunObjVar*>& functions)
+    {
+        // Numeric values a query reads: its operands, and the GEP offsets (through
+        // copies, phis and GEP chains) of the pointers it reads.
+        std::set<const SVFVar*> values;
+        std::vector<const SVFVar*> pointers;
+        auto operand = [&](const SVFVar* v)
+        {
+            const auto* value = v ? SVFUtil::dyn_cast<ValVar>(v) : nullptr;
+            if (!value)
+                return;
+            if (value->isPointer())
+                pointers.push_back(value);
+            else
+                values.insert(value);
+        };
+        for (const auto& [nodeId, statementId] : qs)
+        {
+            const ICFGNode* node = icfg->getICFGNode(nodeId);
+            bool matched = false;
+            for (const SVFStmt* stmt : node->getSVFStmts())
+            {
+                if (statementId != 0 && stmt->getEdgeID() != statementId)
+                    continue;
+                matched = true;
+                if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
+                {
+                    operand(gep->getRHSVar());
+                    for (const auto& [offset, type] : gep->getOffsetVarAndGepTypePairVec())
+                        operand(offset);
+                }
+                else if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
+                    operand(load->getRHSVar());
+                else if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
+                {
+                    operand(store->getLHSVar());
+                    operand(store->getRHSVar());
+                }
+                else if (const auto* binary = SVFUtil::dyn_cast<BinaryOPStmt>(stmt))
+                    for (const auto* v : binary->getOpndVars())
+                        operand(v);
+                else if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(stmt))
+                    operand(branch->getCondition());
+                else if (const auto* assign = SVFUtil::dyn_cast<AssignStmt>(stmt))
+                    operand(assign->getRHSVar());
+            }
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+            {
+                matched = true;
+                for (const auto* argument : call->getActualParms())
+                    operand(argument);
+            }
+            unmatched += !matched;
+        }
         for (auto it = icfg->begin(); it != icfg->end(); ++it)
             if (functions.count(it->second->getFun()))
                 for (const SVFStmt* stmt : it->second->getSVFStmts())
                     if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(stmt))
                         if (branch->isConditional())
                             operand(branch->getCondition());
-    }
-    std::set<const SVFVar*> seen;
-    while (!pointers.empty())
-    {
-        const SVFVar* pointer = pointers.back();
-        pointers.pop_back();
-        if (!seen.insert(pointer).second)
-            continue;
-        for (const auto* definition : pointer->getInEdges())
+        std::set<const SVFVar*> seen;
+        while (!pointers.empty())
         {
-            if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(definition))
+            const SVFVar* pointer = pointers.back();
+            pointers.pop_back();
+            if (!seen.insert(pointer).second)
+                continue;
+            for (const auto* definition : pointer->getInEdges())
             {
-                for (const auto& [offset, type] : gep->getOffsetVarAndGepTypePairVec())
-                    operand(offset);
-                operand(gep->getRHSVar());
-            }
-            else if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(definition))
-                operand(copy->getRHSVar());
-            else if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(definition))
-                for (const auto* source : phi->getOpndVars())
-                    operand(source);
-            else if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(definition))
-                if (RelationalOptions::AllocSize())
-                    for (const auto* size : address->getArrSize())
-                        operand(size); // Size(o) coordinate (D-049 prototype)
-        }
-    }
-    // A numeric operand that is a comparison result or a cast (svf_assert(x == y)
-    // reads the comparison) demands the values compared or cast.
-    std::vector<const SVFVar*> numeric(values.begin(), values.end());
-    std::set<const SVFVar*> walked;
-    while (!numeric.empty())
-    {
-        const SVFVar* v = numeric.back();
-        numeric.pop_back();
-        if (!walked.insert(v).second)
-            continue;
-        for (const auto* definition : v->getInEdges())
-        {
-            std::vector<const SVFVar*> sources;
-            if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(definition))
-                for (const auto* source : cmp->getOpndVars())
-                    sources.push_back(source);
-            else if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(definition))
-                sources.push_back(copy->getRHSVar());
-            for (const SVFVar* source : sources)
-            {
-                const auto* value = source ? SVFUtil::dyn_cast<ValVar>(source) : nullptr;
-                if (!value || value->isPointer())
-                    continue;
-                values.insert(value);
-                numeric.push_back(value);
+                if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(definition))
+                {
+                    for (const auto& [offset, type] : gep->getOffsetVarAndGepTypePairVec())
+                        operand(offset);
+                    operand(gep->getRHSVar());
+                }
+                else if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(definition))
+                    operand(copy->getRHSVar());
+                else if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(definition))
+                    for (const auto* source : phi->getOpndVars())
+                        operand(source);
+                else if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(definition))
+                    if (RelationalOptions::AllocSize())
+                        for (const auto* size : address->getArrSize())
+                            operand(size); // Size(o) coordinate (D-049 prototype)
             }
         }
-    }
-    std::set<Variable> demand;
-    for (const SVFVar* v : values)
-        if (const auto* value = SVFUtil::dyn_cast<ValVar>(v))
-            if (adapter_.contains(*value))
-                demand.insert(adapter_.variable(*value));
+        // A numeric operand that is a comparison result or a cast (svf_assert(x == y)
+        // reads the comparison) demands the values compared or cast.
+        std::vector<const SVFVar*> numeric(values.begin(), values.end());
+        std::set<const SVFVar*> walked;
+        while (!numeric.empty())
+        {
+            const SVFVar* v = numeric.back();
+            numeric.pop_back();
+            if (!walked.insert(v).second)
+                continue;
+            for (const auto* definition : v->getInEdges())
+            {
+                std::vector<const SVFVar*> sources;
+                if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(definition))
+                    for (const auto* source : cmp->getOpndVars())
+                        sources.push_back(source);
+                else if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(definition))
+                    sources.push_back(copy->getRHSVar());
+                for (const SVFVar* source : sources)
+                {
+                    const auto* value = source ? SVFUtil::dyn_cast<ValVar>(source) : nullptr;
+                    if (!value || value->isPointer())
+                        continue;
+                    values.insert(value);
+                    numeric.push_back(value);
+                }
+            }
+        }
+        std::set<Variable> demand;
+        for (const SVFVar* v : values)
+            if (const auto* value = SVFUtil::dyn_cast<ValVar>(v))
+                if (adapter_.contains(*value))
+                    demand.insert(adapter_.variable(*value));
+        valueCount = values.size();
+        return demand;
+    };
+    const std::set<Variable> demand = demandOf(queries, errorFunctions);
     RelationPacking kept;
     for (auto& pack : packs)
         if (std::any_of(pack.begin(), pack.end(), [&](Variable v)
@@ -290,9 +315,169 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
                         << " largest_after=" << largestAfter << '\n';
     }
     SVFUtil::outs() << "AE_RELATIONAL_DEMAND rows=" << rows << " may_queries=" << queries.size()
-                    << " unmatched=" << unmatched << " error_calls=" << errorCalls << " values=" << values.size() << " demand=" << demand.size()
+                    << " unmatched=" << unmatched << " error_calls=" << errorCalls << " values=" << valueCount << " demand=" << demand.size()
                     << " packs_before=" << packs.size() << " packs_kept=" << kept.size() << '\n';
+    if (std::getenv("AE_PACK_ATTRIB"))
+        packAttribution(demandedQueries_, [&](NodeID node, NodeID statement)
+    {
+        // An error call's relevant variables are those of the assertion: the
+        // conditions of the nearest conditional branches above it.
+        std::set<std::pair<NodeID, NodeID>> qs{{node, statement}};
+        const ICFGNode* start = icfg->getICFGNode(node);
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(start); call && isErrorCall(call))
+        {
+            std::vector<const ICFGNode*> pending{start};
+            std::set<const ICFGNode*> seen;
+            while (!pending.empty())
+            {
+                const ICFGNode* n = pending.back();
+                pending.pop_back();
+                if (!seen.insert(n).second)
+                    continue;
+                bool branched = false;
+                if (n != start)
+                    for (const SVFStmt* stmt : n->getSVFStmts())
+                        if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(stmt); branch && branch->isConditional())
+                        {
+                            qs.emplace(n->getId(), stmt->getEdgeID());
+                            branched = true;
+                        }
+                if (!branched)
+                    for (const auto* edge : n->getInEdges())
+                        if (SVFUtil::isa<IntraCFGEdge>(edge))
+                            pending.push_back(edge->getSrcNode());
+            }
+        }
+        return demandOf(qs, {});
+    });
     return kept;
+}
+
+void FullSparseRelationalAbstractInterpretation::packAttribution(
+    const std::set<std::pair<NodeID, NodeID>>& queries,
+    const std::function<std::set<Variable>(NodeID, NodeID)>& demandOf)
+{
+    // Both packings from scratch: uncapped DUET and eager Closure (all-ops when
+    // -ae-closure-all-ops is set), each with its event trace.
+    DuetPacking packer(*svfir, adapter_, *preAnalysis->getPointerAnalysis());
+    std::vector<DuetPacking::TraceEvent> duetTrace, closureTrace;
+    packer.setTrace(&duetTrace);
+    const RelationPacking duet = packer.pack(2000000000u, false);
+    packer.setTrace(&closureTrace);
+    const RelationPacking closure = packer.pack(0, true);
+    packer.setTrace(nullptr);
+    std::map<Variable, std::size_t> duetOf, closureOf;
+    for (std::size_t p = 0; p < duet.size(); ++p)
+        for (Variable v : duet[p])
+            duetOf[v] = p;
+    for (std::size_t p = 0; p < closure.size(); ++p)
+        for (Variable v : closure[p])
+            closureOf[v] = p;
+    // DUET class of a variable: its pack, or itself when DUET leaves it unpacked.
+    const auto duetClass = [&](Variable v) -> long long
+    {
+        auto it = duetOf.find(v);
+        return it != duetOf.end() ? static_cast<long long>(it->second) : -1 - static_cast<long long>(v.id());
+    };
+    std::map<const SVFStmt*, std::set<std::string>> duetReasons;
+    for (const auto& event : duetTrace)
+        duetReasons[event.statement].insert(*event.reason ? event.reason : "merged");
+    const auto name = [&](Variable v)
+    {
+        const ValVar* value = adapter_.value(v);
+        return "v" + std::to_string(v.id()) + (value ? ":" + value->getName() : std::string(":mem"));
+    };
+    std::size_t strict = 0, wide = 0, same = 0, unpacked = 0;
+    for (const auto& [node, statement] : queries)
+    {
+        const std::set<Variable> demand = demandOf(node, statement);
+        std::set<std::size_t> closurePacks;
+        std::set<long long> duetClasses;
+        for (Variable v : demand)
+            if (closureOf.count(v))
+            {
+                closurePacks.insert(closureOf[v]);
+                duetClasses.insert(duetClass(v));
+            }
+        std::set<Variable> closureVars, duetVars;
+        for (std::size_t p : closurePacks)
+            closureVars.insert(closure[p].begin(), closure[p].end());
+        for (long long c : duetClasses)
+            if (c >= 0)
+                duetVars.insert(duet[c].begin(), duet[c].end());
+        // strict: two demanded variables share a Closure pack but not a DUET pack;
+        // wide: Closure relates a demanded variable to more variables than DUET does.
+        bool split = false;
+        for (std::size_t p : closurePacks)
+        {
+            std::set<long long> classes;
+            for (Variable v : demand)
+                if (closureOf.count(v) && closureOf[v] == p)
+                    classes.insert(duetClass(v));
+            split |= classes.size() > 1;
+        }
+        const char* verdict = closurePacks.empty() ? "unpacked" : split ? "strict" :
+                              closureVars.size() > duetVars.size() ? "wide" : "same";
+        strict += split;
+        unpacked += closurePacks.empty();
+        wide += !split && !closurePacks.empty() && closureVars.size() > duetVars.size();
+        same += !split && !closurePacks.empty() && closureVars.size() <= duetVars.size();
+        SVFUtil::outs() << "AE_ATTRIB_QUERY node=" << node << " stmt=" << statement << " verdict=" << verdict
+                        << " demand=" << demand.size() << " closure_vars=" << closureVars.size()
+                        << " duet_vars=" << duetVars.size() << " duet_classes=" << duetClasses.size() << " vars=";
+        for (Variable v : demand)
+            if (closureOf.count(v))
+                SVFUtil::outs() << name(v) << "@C" << closureOf[v] << "/D" << duetClass(v) << ',';
+        SVFUtil::outs() << '\n';
+        if (std::string(verdict) == "same" || closurePacks.empty())
+            continue;
+        // Boundary statements: Closure events inside the query's Closure packs that
+        // connect a DUET class holding a demanded variable to another class.
+        std::size_t listed = 0, boundary = 0;
+        std::map<std::string, std::size_t> reasonCount;
+        for (const auto& event : closureTrace)
+        {
+            if (*event.reason || event.variables.empty() || !closureOf.count(event.variables.front()) ||
+                    !closurePacks.count(closureOf[event.variables.front()]))
+                continue;
+            std::set<long long> classes;
+            bool touches = false;
+            for (Variable v : event.variables)
+            {
+                classes.insert(duetClass(v));
+                touches |= duetClasses.count(duetClass(v)) > 0;
+            }
+            if (classes.size() < 2 || !touches)
+                continue;
+            ++boundary;
+            std::string reasons;
+            const auto found = duetReasons.find(event.statement);
+            if (found == duetReasons.end())
+                reasons = "no-duet-event";
+            else
+                for (const auto& r : found->second)
+                    reasons += (reasons.empty() ? "" : "+") + r;
+            ++reasonCount[reasons];
+            if (listed++ < 6)
+            {
+                SVFUtil::outs() << "AE_ATTRIB_SPLIT node=" << node << " stmt=" << statement << " by="
+                                << (event.statement ? std::to_string(event.statement->getEdgeID()) : std::string("assume"))
+                                << " kind=" << (event.statement ? std::to_string(event.statement->getEdgeKind()) : std::string("-"))
+                                << " duet=" << reasons << " vars=";
+                for (Variable v : event.variables)
+                    SVFUtil::outs() << name(v) << "/D" << duetClass(v) << ',';
+                SVFUtil::outs() << " at=" << (event.statement && event.statement->getICFGNode() ?
+                                               event.statement->getICFGNode()->getSourceLoc() : std::string("-")) << '\n';
+            }
+        }
+        SVFUtil::outs() << "AE_ATTRIB_BOUNDARY node=" << node << " stmt=" << statement << " count=" << boundary;
+        for (const auto& [r, n] : reasonCount)
+            SVFUtil::outs() << ' ' << r << '=' << n;
+        SVFUtil::outs() << '\n';
+    }
+    SVFUtil::outs() << "AE_ATTRIB_SUMMARY queries=" << queries.size() << " strict=" << strict << " wide=" << wide
+                    << " same=" << same << " unpacked=" << unpacked << " duet_packs=" << duet.size()
+                    << " closure_packs=" << closure.size() << '\n';
 }
 
 void FullSparseRelationalAbstractInterpretation::resetPackState()

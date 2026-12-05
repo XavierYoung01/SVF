@@ -11,12 +11,14 @@
 
 #include "AE/Core/RelationPacking.h"
 #include <cstddef>
+#include <vector>
 
 namespace SVF
 {
 class PAG;
 class SVFIRAdapter;
 class PointerAnalysis;
+class SVFStmt;
 
 class DuetPacking
 {
@@ -31,6 +33,18 @@ public:
     {
         std::size_t events = 0, eligible = 0, merges = 0, refusedByWidth = 0;
     };
+    /// Pack attribution (AE_PACK_ATTRIB): one record per event with at least two
+    /// variables; reason is empty when the event is eligible.
+    struct TraceEvent
+    {
+        const SVFStmt* statement = nullptr;
+        std::vector<Variable> variables;
+        const char* reason = "";
+    };
+    void setTrace(std::vector<TraceEvent>* trace) const
+    {
+        trace_ = trace;
+    }
     const Statistics& statistics() const
     {
         return statistics_;
@@ -41,6 +55,7 @@ private:
     const SVFIRAdapter& adapter_;
     PointerAnalysis& pointsTo_;
     mutable Statistics statistics_;
+    mutable std::vector<TraceEvent>* trace_ = nullptr;
 };
 }
 #endif

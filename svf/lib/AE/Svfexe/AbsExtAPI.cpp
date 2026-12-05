@@ -28,6 +28,8 @@
 //
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/QueryLedger.h"
+#include "AE/Svfexe/RelationalOptions.h"
+#include "AE/Svfexe/AEDetector.h"
 
 #include <cmath>
 #include "AE/Svfexe/AbstractInterpretation.h"
@@ -247,8 +249,17 @@ void AbsExtAPI::initExtFunMap()
     {
         assert(callNode->arg_size() >= 1 && "strlen expects one argument");
         const SVFVar* retVar = callNode->getRetICFGNode()->getActualRet();
-        ae->updateInterval(retVar, getStrlen(callNode->getArgument(0), callNode),
-                           callNode);
+        Interval length = getStrlen(callNode->getArgument(0), callNode);
+        // strlen prototype: on executions where this strlen reads inside its
+        // object (the call is itself checked), the length is at most the object
+        // size - offset - 1.
+        if (RelationalOptions::StrlenBound() && callNode->getCalledFunction()->getName() == "strlen")
+            for (const auto& detector : ae->getDetectors())
+                if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
+                    if (const auto cap = const_cast<BufOverflowDetector*>(overflow)->stringLengthCap(callNode->getArgument(0), callNode);
+                            cap && *cap >= 0)
+                        length.meetWith(Interval::closed(Rational(0), Rational(*cap)));
+        ae->updateInterval(retVar, length, callNode);
     };
     func_map["strlen"] = sse_strlen;
     func_map["wcslen"] = sse_strlen;

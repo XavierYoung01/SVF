@@ -26,6 +26,7 @@
 //      Author: Xiao Cheng, Jiawei Wang, Mingxiu Wang
 //
 #pragma once
+#include <optional>
 #include "AE/Svfexe/QueryLedger.h"
 #include <Graphs/PAG.h>
 #include "AE/Core/AddressDomain.h"
@@ -292,6 +293,10 @@ public:
      * @param node The ICFG node providing context.
      * @return True if the memory access is safe, false otherwise.
      */
+    /// strlen prototype: the largest length a NUL-terminated string at value can
+    /// have without strlen reading outside its object (size upper bound - offset
+    /// lower bound - 1, maximised over the targets); none when unknown.
+    std::optional<s64_t> stringLengthCap(const ValVar* value, const ICFGNode* node);
     bool canSafelyAccessMemory(const ValVar *value, const Interval &len,
                                const ICFGNode* node, BufferOverflowInfo* info = nullptr);
 
