@@ -323,6 +323,8 @@ protected:
                                     const SVF::Interval& input) const;
     bool collectSwitchRefinement(const IntraCFGEdge* edge,
                                  SVF::AbstractDomain& state);
+    bool isBackingLoadCurrent(const LoadStmt& load, const ObjVar& object,
+                              const ICFGNode* branch);
 
     /// Collect branch-induced interval refinement after a feasible edge has
     /// been selected for normal CFG-state merging.

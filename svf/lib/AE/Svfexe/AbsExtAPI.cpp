@@ -682,6 +682,31 @@ void AbsExtAPI::handleMemcpy(const ValVar* dst, const ValVar* src,
                              const SVF::Interval& len, u32_t start_idx,
                              const ICFGNode* node)
 {
+    // A full scalar copy accesses the same cells as ordinary loads and stores.
+    // A synthetic GEP at offset zero can name a different PAG object.
+    if (start_idx == 0 && len.isSingleton())
+    {
+        const AddressSet sources = ae->getAddressSet(src, node);
+        const AddressSet destinations = ae->getAddressSet(dst, node);
+        if (sources.isSingleton() && destinations.isSingleton() &&
+                !sources.begin()->isNull() && !destinations.begin()->isNull())
+        {
+            const Location source = *sources.begin();
+            const Location destination = *destinations.begin();
+            const auto* srcBase = SVFUtil::dyn_cast<BaseObjVar>(ae->objectAt(source));
+            const auto* dstBase = SVFUtil::dyn_cast<BaseObjVar>(ae->objectAt(destination));
+            if (srcBase && dstBase && srcBase->getType() == dstBase->getType() &&
+                    SVFUtil::isa<SVFIntegerType>(srcBase->getType()) &&
+                    len.singletonValue() == Rational(srcBase->getType()->getByteSize()) &&
+                    !ae->isFreedMemory(source, node) && !ae->isFreedMemory(destination, node))
+            {
+                ae->storeValue(dst, ae->getMemoryInterval(source, node),
+                               ae->getMemoryAddressSet(source, node), node);
+                return;
+            }
+        }
+    }
+
     const u32_t elemSize = getElementSize(dst);
     const u32_t size = len.isBottom() || !len.lower().isFinite() ? 0 :
                        static_cast<u32_t>(std::clamp<s64_t>(lowerInteger(len), 0, Options::MaxFieldLimit()));
