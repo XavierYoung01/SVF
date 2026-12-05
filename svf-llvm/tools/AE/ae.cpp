@@ -28,6 +28,7 @@
 #include "AETestDriver.h"
 
 #include "SVF-LLVM/PAGBuilder.h"
+#include "SVF-LLVM/PackingSourceBuilder.h"
 #include "WPA/WPAPass.h"
 #include "Util/CommandLine.h"
 #include "Util/Options.h"
@@ -79,6 +80,12 @@ int main(int argc, char** argv)
         ae.addDetector(std::make_unique<BufOverflowDetector>());
     if (Options::NullDerefCheck())
         ae.addDetector(std::make_unique<NullptrDerefDetector>());
+    PackingSource packingSource;
+    if (RelationalOptions::Enabled() && RelationalOptions::usesPublishedPacking())
+    {
+        packingSource = buildPackingSource(*LLVMModuleSet::getLLVMModuleSet(), *ander);
+        ae.setPackingSource(packingSource);
+    }
     ae.runOnModule();
     if (RelationalOptions::ReachErrorQueries())
     {

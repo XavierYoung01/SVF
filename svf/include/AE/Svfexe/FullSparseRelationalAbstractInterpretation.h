@@ -75,7 +75,7 @@ private:
     std::map<const ICFGNode*, PackSSA::PackSet> modifiedAtReturn_;
     std::set<const ICFGNode*> recursiveReturns_;
     /// Packed memory cells an external call may write (through its arguments).
-    std::map<const ICFGNode*, std::vector<Variable>> externalWrites_;
+    std::map<const ICFGNode*, std::map<std::size_t, std::vector<Variable>>> externalWrites_;
     std::optional<OctagonDomain> interfaceValue(const ICFGNode* node, std::size_t pack, PackSSA::VersionID version);
     std::size_t relational_ = 0, interval_ = 0, assumptions_ = 0, definedNodes_ = 0;
     /// Seconds spent in the relational parts (T-107 cost attribution).

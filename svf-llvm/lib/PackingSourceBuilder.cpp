@@ -1,0 +1,1225 @@
+//===- PackingSourceBuilder.cpp -- Recover source events from LLVM --------===//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include "SVF-LLVM/PackingSourceBuilder.h"
+#include "SVF-LLVM/LLVMModule.h"
+#include "AE/Svfexe/SVFIRAdapter.h"
+#include "AE/Svfexe/RelationalOptions.h"
+#include "Graphs/ICFG.h"
+#include "Graphs/PAG.h"
+#include "MemoryModel/PointerAnalysis.h"
+#include "Util/SVFUtil.h"
+#include "Util/Options.h"
+#include <llvm/ADT/MapVector.h>
+#include <llvm/IR/DebugInfo.h>
+#include <llvm/IR/Dominators.h>
+#include <llvm/Support/MD5.h>
+#include <llvm/Support/Path.h>
+#include <cctype>
+#include <llvm/Support/MemoryBuffer.h>
+#include <limits>
+#include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/DebugProgramInstruction.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Instructions.h>
+
+using namespace SVF;
+
+namespace
+{
+struct Expression
+{
+    std::set<Variable> variables;
+    std::optional<LinearExpression> linear;
+    bool recovered = true;
+};
+
+class PackingSourceBuilder
+{
+public:
+    PackingSourceBuilder(LLVMModuleSet& modules, PointerAnalysis& pointsTo)
+        : modules_(modules), pointsTo_(pointsTo), adapter_(*PAG::getPAG())
+    {
+        for (const auto& [id, object] : *PAG::getPAG())
+            nextSourceID_ = std::max(nextSourceID_, std::uint64_t(id) + 1);
+    }
+
+    PackingSource build()
+    {
+        for (u32_t i = 0; i < modules_.getModuleNum(); ++i)
+            for (auto& global : modules_.getModule(i)->globals())
+            {
+                llvm::SmallVector<llvm::DIGlobalVariableExpression*, 1> metadata;
+                global.getDebugInfo(metadata);
+                if (metadata.size() == 1 && metadata.front()->getExpression()->getNumElements() == 0 &&
+                        !metadata.front()->getVariable()->getName().empty())
+                {
+                    declare(global, metadata.front()->getVariable()->getName().str(),
+                            global.getValueType(), !global.isThreadLocal(),
+                            isUnsigned(metadata.front()->getVariable()->getType()));
+                    if (const auto target = object(global))
+                        if (const auto* value = llvm::dyn_cast_or_null<llvm::ConstantInt>(
+                                                    global.hasInitializer() ? global.getInitializer() : nullptr))
+                            source_.writes[PAG::getPAG()->getICFG()->getGlobalICFGNode()].push_back(
+                        {{*target}, {}, integer(*value)});
+                }
+            }
+
+        forEachInstruction([&](llvm::Instruction& instruction)
+        {
+            auto* object = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+            if (!object)
+                return;
+            const auto declarations = llvm::findDVRDeclares(object);
+            const auto intrinsics = llvm::findDbgDeclares(object);
+            if (declarations.size() + intrinsics.size() != 1)
+                return;
+            const auto* variable = declarations.empty() ? intrinsics.front()->getVariable()
+                                   : declarations.front()->getVariable();
+            const auto* expression = declarations.empty() ? intrinsics.front()->getExpression()
+                                     : declarations.front()->getExpression();
+            if (variable->isArtificial())
+                return;
+            const auto location = declarations.empty() ? intrinsics.front()->getDebugLoc()
+                                  : declarations.front()->getDebugLoc();
+            const auto* inlined = location ? location->getInlinedAt() : nullptr;
+            const auto* subprogram = variable->getScope()->getSubprogram();
+            if (inlined && subprogram && isAssertion(subprogram->getName()))
+                return;
+            if (expression->getNumElements() != 0)
+            {
+                rememberVariable(*variable, inlined, *object->getFunction(), object->getAllocatedType());
+                ++source_.omissions["fragmented_address_declaration"];
+                return;
+            }
+            const auto scope = subprogram ? subprogram->getName() : object->getFunction()->getName();
+            declare(*object, scope.str() + "::" + variable->getName().str(),
+                    object->getAllocatedType(), false, isUnsigned(variable->getType()));
+            if (const auto parameter = this->object(*object))
+            {
+                logicalNames_.emplace(DebugKey{variable, inlined}, *parameter);
+                if (variable->getArg() && !inlined)
+                {
+                    formals_.emplace(object, variable->getArg() - 1);
+                    const auto* entry = modules_.getFunEntryICFGNode(object->getFunction());
+                    parameters_[entry].emplace(variable->getArg() - 1, *parameter);
+                }
+            }
+        });
+
+        forEachInstruction([&](llvm::Instruction& anchor)
+        {
+            for (const auto& record : anchor.getDbgRecordRange())
+                if (const auto* value = llvm::dyn_cast<llvm::DbgVariableRecord>(&record))
+                    if (value->isDbgValue() && value->getNumVariableLocationOps() == 1)
+                        addDebugBinding(anchor, *value->getVariable(), *value->getExpression(),
+                                        value->getVariableLocationOp(0), value->getDebugLoc());
+            if (const auto* value = llvm::dyn_cast<llvm::DbgValueInst>(&anchor))
+                if (const auto* next = anchor.getNextNonDebugInstruction())
+                    if (value->getNumVariableLocationOps() == 1)
+                        addDebugBinding(*next, *value->getVariable(), *value->getExpression(),
+                                        value->getVariableLocationOp(0), value->getDebugLoc());
+        });
+
+        forEachInstruction([&](llvm::Instruction& instruction)
+        {
+            if (!modules_.hasICFGNode(&instruction))
+                return;
+            if (const auto* result = llvm::dyn_cast<llvm::ReturnInst>(&instruction))
+                recoverReturnStorage(*result);
+            if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction))
+                recoverCallBindings(*call);
+        });
+
+        for (const auto& [function, variables] : debugBindings_)
+            for (const auto& binding : variables)
+                debugAssignment(binding);
+
+        for (const auto& [callSite, recovered] : inlinedAssertions_)
+            assertion(*recovered.first, recovered.second);
+
+        forEachInstruction([&](llvm::Instruction& instruction)
+        {
+            if (!modules_.hasICFGNode(&instruction))
+                return;
+            if (RelationalOptions::Packing() == RelationalPackingPolicy::Impact && RelationalOptions::AllocSize())
+                recoverAllocationSize(instruction);
+            if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(&instruction))
+                assignment(*store);
+            else if (const auto* branch = llvm::dyn_cast<llvm::BranchInst>(&instruction))
+            {
+                if (branch->isConditional())
+                    assume(*branch, branch->getCondition());
+            }
+            else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction))
+                callEvent(*call);
+            else if (const auto* ret = llvm::dyn_cast<llvm::ReturnInst>(&instruction))
+                assignReturn(*ret);
+            else if (const auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction))
+                bufferQuery(*gep);
+            else if (const auto* phi = llvm::dyn_cast<llvm::PHINode>(&instruction); phi && !recoveredPhis_.count(phi))
+                ++source_.omissions["phi_without_source_assignment"];
+            else if (const auto* switchInst = llvm::dyn_cast<llvm::SwitchInst>(&instruction))
+                assume(*switchInst, switchInst->getCondition());
+        });
+        finishBranchAssumes();
+        return std::move(source_);
+    }
+
+private:
+    template <class Visit>
+    void forEachInstruction(Visit visit)
+    {
+        for (u32_t i = 0; i < modules_.getModuleNum(); ++i)
+        {
+            auto* module = modules_.getModule(i);
+            for (auto& function : *module)
+                for (auto& block : function)
+                    for (auto& instruction : block)
+                        visit(instruction);
+        }
+    }
+
+    using DebugKey = std::pair<const llvm::DILocalVariable*, const llvm::DILocation*>;
+
+    struct DebugBinding
+    {
+        const llvm::Instruction* anchor;
+        const llvm::Value* value;
+        Variable variable;
+        bool complete;
+        bool parameter;
+    };
+
+    static bool isAssertion(llvm::StringRef name)
+    {
+        return name == "svf_assert" || name == "__VERIFIER_assert";
+    }
+
+    Variable rememberVariable(const llvm::DILocalVariable& declaration, const llvm::DILocation* inlined,
+                              const llvm::Function& function, const llvm::Type* type)
+    {
+        const DebugKey key{&declaration, inlined};
+        const auto existing = logicalNames_.find(key);
+        if (existing != logicalNames_.end())
+            return existing->second;
+        assert(nextSourceID_ <= std::numeric_limits<NodeID>::max() && "source identity does not fit a NodeID");
+        const Variable variable(static_cast<NodeID>(nextSourceID_++));
+        logicalNames_.emplace(key, variable);
+        const auto* subprogram = declaration.getScope()->getSubprogram();
+        const auto scope = subprogram ? subprogram->getName() : function.getName();
+        source_.symbols.emplace(variable, PackingSource::Symbol
+        {
+            scope.str() + "::" + declaration.getName().str(), false,
+            type && type->isIntegerTy(), isUnsigned(declaration.getType())});
+        source_.promotedCoordinates[variable];
+        return variable;
+    }
+
+    void addDebugBinding(const llvm::Instruction& anchor, const llvm::DILocalVariable& declaration,
+                         const llvm::DIExpression& diExpression, const llvm::Value* value,
+                         const llvm::DebugLoc& location)
+    {
+        if (declaration.isArtificial() || !modules_.hasICFGNode(&anchor))
+            return;
+        const auto* inlined = location ? location->getInlinedAt() : nullptr;
+        const auto* subprogram = declaration.getScope()->getSubprogram();
+        if (inlined && subprogram && isAssertion(subprogram->getName()))
+        {
+            if (declaration.getArg() == 1 && value && diExpression.getNumElements() == 0 &&
+                    !llvm::isa<llvm::UndefValue>(value))
+                inlinedAssertions_.emplace(inlined, std::pair{&anchor, value});
+            return;
+        }
+        const Variable variable = rememberVariable(declaration, inlined, *anchor.getFunction(),
+            value ? value->getType() : nullptr);
+        const auto fragment = diExpression.getFragmentInfo();
+        const auto bits = declaration.getSizeInBits();
+        const bool wholeFragment = fragment && bits && fragment->OffsetInBits == 0 &&
+                                   fragment->SizeInBits == *bits;
+        const bool complete = value && !llvm::isa<llvm::UndefValue>(value) &&
+                              (diExpression.getNumElements() == 0 || wholeFragment);
+        const auto* argument = llvm::dyn_cast_or_null<llvm::Argument>(value);
+        const bool parameter = argument && declaration.getArg() == argument->getArgNo() + 1 &&
+                               anchor.getParent() == &anchor.getFunction()->getEntryBlock() && !inlined;
+        debugBindings_[anchor.getFunction()].push_back({&anchor, value, variable, complete, parameter});
+        if (!complete)
+            ++source_.omissions["partial_or_computed_debug_value"];
+        if (parameter)
+            parameters_[modules_.getFunEntryICFGNode(anchor.getFunction())].emplace(argument->getArgNo(), variable);
+        if (complete && modules_.hasValueNode(value))
+            if (const auto* native = PAG::getPAG()->getValVar(modules_.getValueNode(value)))
+                if (adapter_.contains(*native) && !native->isPointer())
+                    source_.promotedCoordinates[variable].insert(adapter_.variable(*native));
+    }
+
+    std::optional<Expression> promotedRead(const llvm::Value& value, const llvm::Instruction& event)
+    {
+        const auto entries = debugBindings_.find(event.getFunction());
+        if (entries == debugBindings_.end())
+            return std::nullopt;
+        auto& dom = modules_.getDomTree(event.getFunction());
+        std::map<Variable, const DebugBinding*> current;
+        for (const auto& binding : entries->second)
+        {
+            if ((activeAssignment_ && binding.anchor == activeAssignment_->anchor &&
+                    &binding >= activeAssignment_) ||
+                    (binding.anchor != &event && !dom.dominates(binding.anchor, &event)))
+                continue;
+            const auto previous = current.find(binding.variable);
+            if (previous == current.end() || previous->second->anchor == binding.anchor ||
+                    dom.dominates(previous->second->anchor, binding.anchor))
+                current[binding.variable] = &binding;
+        }
+        std::set<Variable> matching;
+        for (const auto& [variable, binding] : current)
+            if (binding->value == &value && binding->complete)
+                matching.insert(variable);
+        if (matching.empty())
+            return std::nullopt;
+        if (matching.size() > 1)
+        {
+            for (auto it = matching.begin(); it != matching.end();)
+            {
+                const auto& name = source_.symbols.at(*it).name;
+                if (&value == preferredOperand_ && !preferredSpelling_.empty() &&
+                        name.substr(name.rfind("::") + 2) == preferredSpelling_)
+                    ++it;
+                else
+                    it = matching.erase(it);
+            }
+        }
+        if (matching.size() == 1)
+            return Expression{matching, LinearExpression(*matching.begin()), true};
+        ++source_.omissions["ambiguous_promoted_operand"];
+        return Expression{{}, std::nullopt, false};
+    }
+
+    void debugAssignment(const DebugBinding& binding)
+    {
+        if (binding.parameter)
+            return;
+        const auto* node = modules_.getICFGNode(binding.anchor);
+        auto mayAlias = [](const llvm::Value* value)
+        {
+            return value && !llvm::isa<llvm::UndefValue>(value);
+        };
+        // A source value recorded at an internal phi is recovered through its
+        // entering edges. Its old value must not be forgotten at the location record.
+        if (binding.complete)
+            if (const auto* phi = llvm::dyn_cast_or_null<llvm::PHINode>(binding.value))
+                if (assignPhi(binding.variable, *phi))
+                    return;
+        expressions_.clear();
+        activeAssignment_ = &binding;
+        auto rhs = mayAlias(binding.value) ? expression(*binding.value, *binding.anchor) : Expression{};
+        activeAssignment_ = nullptr;
+        PackingSource::Assignment assignment{{binding.variable}, std::move(rhs.variables),
+            binding.complete ? std::move(rhs.linear) : std::nullopt};
+        if (binding.complete)
+            if (const auto* select = llvm::dyn_cast_or_null<llvm::SelectInst>(binding.value))
+                lowerSelect(*select, *binding.anchor, assignment);
+        source_.beforeWrites[node].push_back(assignment);
+        if (binding.complete && rhs.recovered)
+            source_.assignments.push_back(std::move(assignment));
+    }
+
+    bool assignPhi(Variable target, const llvm::PHINode& phi)
+    {
+        const auto& first = phi.getParent()->front();
+        if (!modules_.hasICFGNode(&first))
+            return false;
+        const auto* node = modules_.getICFGNode(&first);
+        bool found = false;
+        for (unsigned i = 0; i < phi.getNumIncomingValues(); ++i)
+        {
+            const auto* terminator = phi.getIncomingBlock(i)->getTerminator();
+            const auto* pred = modules_.hasICFGNode(terminator) ? modules_.getICFGNode(terminator) : nullptr;
+            if (!pred)
+                continue;
+            expressions_.clear();
+            // Read the source identity current at the predecessor, including
+            // self-updates whose destination is already named there.
+            auto rhs = expression(*phi.getIncomingValue(i), *terminator);
+            for (const auto* edge : node->getInEdges())
+                if (edge->getSrcNode() == pred)
+                {
+                    source_.edgeWrites[edge].push_back({{target}, rhs.variables, rhs.linear});
+                    found = true;
+                }
+        }
+        if (found)
+            recoveredPhis_.insert(&phi);
+        return found;
+    }
+
+    static bool isUnsigned(const llvm::DIType* type)
+    {
+        while (const auto* derived = llvm::dyn_cast_or_null<llvm::DIDerivedType>(type))
+            type = derived->getBaseType();
+        if (const auto* basic = llvm::dyn_cast_or_null<llvm::DIBasicType>(type))
+            return basic->getEncoding() == llvm::dwarf::DW_ATE_unsigned ||
+                   basic->getEncoding() == llvm::dwarf::DW_ATE_unsigned_char ||
+                   basic->getEncoding() == llvm::dwarf::DW_ATE_boolean;
+        return false;
+    }
+
+    void declare(llvm::Value& address, std::string name, llvm::Type* type, bool global, bool unsignedInteger)
+    {
+        const auto id = modules_.objSyms().find(&address);
+        if (id == modules_.objSyms().end())
+            return;
+        const auto* object = PAG::getPAG()->getObjVar(id->second);
+        if (!object)
+            return;
+        const auto variable = adapter_.contentVariable(*object);
+        objects_.emplace(&address, variable);
+        sourceObjects_.emplace(id->second, variable);
+        source_.symbols.emplace(variable, PackingSource::Symbol{std::move(name), global, type->isIntegerTy(), unsignedInteger});
+    }
+
+    std::optional<Variable> object(const llvm::Value& pointer) const
+    {
+        const auto it = objects_.find(pointer.stripPointerCasts());
+        return it == objects_.end() ? std::nullopt : std::optional<Variable>(it->second);
+    }
+
+    std::optional<std::set<Variable>> targets(const llvm::Value& pointer)
+    {
+        if (const auto direct = object(pointer))
+            return std::set<Variable> {*direct};
+        if (!modules_.hasValueNode(&pointer))
+            return std::nullopt;
+        const auto& aliases = pointsTo_.getPts(modules_.getValueNode(&pointer));
+        if (aliases.empty())
+            return std::nullopt;
+        std::set<Variable> result;
+        for (NodeID id : aliases)
+        {
+            const auto source = sourceObjects_.find(id);
+            if (source == sourceObjects_.end())
+                return std::nullopt;
+            result.insert(source->second);
+        }
+        return result;
+    }
+
+    static bool privateVolatileLoad(const llvm::LoadInst& read)
+    {
+        const auto* storage = llvm::dyn_cast<llvm::AllocaInst>(read.getPointerOperand());
+        if (!storage)
+            return false;
+        for (const auto* user : storage->users())
+        {
+            if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(user))
+                if (load->getPointerOperand() == storage)
+                    continue;
+            if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
+                if (store->getPointerOperand() == storage && store->getValueOperand() != storage)
+                    continue;
+            return false;
+        }
+        return true;
+    }
+
+    static bool unchanged(const llvm::Instruction& read, const llvm::Instruction& event)
+    {
+        if (read.getParent() != event.getParent() || !read.comesBefore(&event))
+            return false;
+        for (const auto* between = read.getNextNode(); between != &event; between = between->getNextNode())
+            if (between->mayWriteToMemory())
+                return false;
+        return true;
+    }
+
+    Expression expression(const llvm::Value& value, const llvm::Instruction& event)
+    {
+        const auto found = expressions_.find(&value);
+        if (found != expressions_.end())
+            return found->second;
+        auto result = expressionImpl(value, event);
+        expressions_.emplace(&value, result);
+        return result;
+    }
+
+    static LinearExpression integer(const llvm::ConstantInt& number)
+    {
+        llvm::SmallString<32> decimal;
+        number.getValue().toStringSigned(decimal);
+        return LinearExpression(Rational(decimal.str().str()));
+    }
+
+    Expression expressionImpl(const llvm::Value& value, const llvm::Instruction& event)
+    {
+        if (const auto* number = llvm::dyn_cast<llvm::ConstantInt>(&value))
+            return {{}, integer(*number), true};
+        if (llvm::isa<llvm::Constant>(value))
+            return {};
+        if (const auto promoted = promotedRead(value, event))
+            return *promoted;
+        if (const auto* comparison = llvm::dyn_cast<llvm::ICmpInst>(&value))
+        {
+            auto left = comparisonOperand(*comparison, 0, event);
+            auto right = comparisonOperand(*comparison, 1, event);
+            left.variables.insert(right.variables.begin(), right.variables.end());
+            return {std::move(left.variables), std::nullopt, left.recovered && right.recovered};
+        }
+        if (const auto* load = llvm::dyn_cast<llvm::LoadInst>(&value))
+        {
+            const auto result = returnStorage_.find(load->getPointerOperand()->stripPointerCasts());
+            if (result != returnStorage_.end())
+                return {{}, LinearExpression(result->second), true};
+            const auto variables = targets(*load->getPointerOperand());
+            if (!variables)
+                return {{}, std::nullopt, false};
+            const Variable first = *variables->begin();
+            return {*variables, variables->size() == 1 && source_.symbols.at(first).integer &&
+                    (!load->isVolatile() || privateVolatileLoad(*load)) && unchanged(*load, event)
+                    ? std::optional<LinearExpression>(first) : std::nullopt, true};
+        }
+        if (llvm::isa<llvm::Argument>(value))
+            return {{}, std::nullopt, false};
+        const auto* instruction = llvm::dyn_cast<llvm::Instruction>(&value);
+        if (!instruction || llvm::isa<llvm::PHINode>(instruction) || llvm::isa<llvm::SelectInst>(instruction))
+            return {{}, std::nullopt, false};
+        if (llvm::isa<llvm::CallBase>(instruction))
+        {
+            const auto result = returnValues_.find(instruction);
+            if (result != returnValues_.end())
+                return {{}, LinearExpression(result->second), true};
+            return {{}, std::nullopt, true};
+        }
+        Expression result;
+        std::vector<Expression> operands;
+        for (const llvm::Use& use : instruction->operands())
+        {
+            auto operand = expression(*use, event);
+            result.variables.insert(operand.variables.begin(), operand.variables.end());
+            result.recovered &= operand.recovered;
+            operands.push_back(std::move(operand));
+        }
+        if (instruction->getOpcode() == llvm::Instruction::SExt && operands[0].linear)
+            result.linear = operands[0].linear;
+        const auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(instruction);
+        if (!binary || !operands[0].linear || !operands[1].linear)
+            return result;
+        const auto& lhs = *operands[0].linear;
+        const auto& rhs = *operands[1].linear;
+        // Relations across wrapping LLVM operations require an overflow proof.
+        switch (binary->getOpcode())
+        {
+        case llvm::Instruction::Add:
+            if (binary->hasNoSignedWrap())
+                result.linear = lhs + rhs;
+            break;
+        case llvm::Instruction::Sub:
+            if (binary->hasNoSignedWrap())
+                result.linear = lhs - rhs;
+            break;
+        case llvm::Instruction::Mul:
+            if (binary->hasNoSignedWrap() && lhs.terms().empty())
+                result.linear = lhs.constant() * rhs;
+            else if (binary->hasNoSignedWrap() && rhs.terms().empty())
+                result.linear = rhs.constant() * lhs;
+            break;
+        default:
+            break;
+        }
+        return result;
+    }
+
+    void lowerSelect(const llvm::SelectInst& select, const llvm::Instruction& event,
+                     PackingSource::Assignment& assignment)
+    {
+        expressions_.clear();
+        auto condition = expression(*select.getCondition(), event);
+        if (condition.recovered)
+            source_.assumes.push_back({std::move(condition.variables), {}});
+        for (const auto* arm :
+                {
+                    select.getTrueValue(), select.getFalseValue()
+                })
+        {
+            auto expressionValue = expression(*arm, event);
+            assignment.alternatives.push_back(expressionValue.linear);
+            if (expressionValue.recovered)
+                source_.assignments.push_back({assignment.modified, std::move(expressionValue.variables),
+                                               expressionValue.linear, assignment.weak});
+        }
+    }
+
+    void assignment(const llvm::StoreInst& store)
+    {
+        const auto* pointer = store.getPointerOperand()->stripPointerCasts();
+        const auto result = returnStorage_.find(pointer);
+        if (result != returnStorage_.end())
+        {
+            expressions_.clear();
+            auto rhs = expression(*store.getValueOperand(), store);
+            source_.writes[modules_.getICFGNode(&store)].push_back(
+            {{result->second}, std::move(rhs.variables), std::move(rhs.linear)});
+            return;
+        }
+        const auto* argument = llvm::dyn_cast<llvm::Argument>(store.getValueOperand());
+        const auto formal = formals_.find(pointer);
+        if (argument && formal != formals_.end() && formal->second == argument->getArgNo() &&
+                store.getParent() == &store.getFunction()->getEntryBlock() && !store.getDebugLoc())
+        {
+            ++source_.omissions["formal_entry_spill"];
+            return;
+        }
+        const auto target = targets(*pointer);
+        const auto* node = modules_.getICFGNode(&store);
+        if (!store.getDebugLoc() || !target)
+        {
+            ++source_.omissions[target ? "store_without_location" : "store_without_source_target"];
+            source_.unknownWrites.insert(node);
+            return;
+        }
+        expressions_.clear();
+        auto rhs = expression(*store.getValueOperand(), store);
+        PackingSource::Assignment effect{*target, std::move(rhs.variables), std::move(rhs.linear),
+                                         !object(*pointer)};
+        if (const auto* select = llvm::dyn_cast<llvm::SelectInst>(store.getValueOperand()))
+            lowerSelect(*select, store, effect);
+        else if (rhs.recovered)
+            source_.assignments.push_back(effect);
+        else
+            ++source_.omissions["store_without_source_rhs"];
+        source_.writes[node].push_back(std::move(effect));
+    }
+
+    static std::optional<std::string> sourceText(const llvm::DIFile& file)
+    {
+        if (const auto embedded = file.getSource())
+            return embedded->str();
+        llvm::SmallString<256> filename(file.getFilename());
+        if (!llvm::sys::path::is_absolute(filename))
+        {
+            filename = file.getDirectory();
+            llvm::sys::path::append(filename, file.getFilename());
+        }
+        const auto buffer = llvm::MemoryBuffer::getFile(filename);
+        const auto checksum = file.getChecksum();
+        if (!buffer || !checksum || checksum->Kind != llvm::DIFile::CSK_MD5)
+            return std::nullopt;
+        llvm::MD5 digest;
+        digest.update((*buffer)->getBuffer());
+        llvm::MD5::MD5Result result;
+        digest.final(result);
+        llvm::SmallString<32> hex;
+        llvm::MD5::stringifyResult(result, hex);
+        if (hex != checksum->Value)
+            return std::nullopt;
+        return (*buffer)->getBuffer().str();
+    }
+
+    llvm::StringRef sourceLine(const llvm::DebugLoc& location)
+    {
+        if (!location || !location.getLine())
+            return {};
+        const auto* file = location->getFile();
+        if (!file)
+            return {};
+        auto cached = sourceTexts_.find(file);
+        if (cached == sourceTexts_.end())
+            cached = sourceTexts_.emplace(file, sourceText(*file)).first;
+        if (!cached->second)
+            return {};
+        llvm::StringRef line(*cached->second);
+        for (unsigned i = 1; i < location.getLine(); ++i)
+            line = line.split('\n').second;
+        return line.split('\n').first;
+    }
+
+    std::string comparisonOperandSpelling(const llvm::ICmpInst& cmp, unsigned operand)
+    {
+        const auto location = cmp.getDebugLoc();
+        const auto line = sourceLine(location);
+        if (line.empty() || !location.getCol())
+            return {};
+        const unsigned column = location.getCol() - 1;
+        if (column >= line.size() || llvm::StringRef("<>=!").find(line[column]) == llvm::StringRef::npos)
+            return {};
+        const auto comparison = line.drop_front(column);
+        char direction = 0;
+        switch (cmp.getPredicate())
+        {
+        case llvm::CmpInst::ICMP_SLT:
+        case llvm::CmpInst::ICMP_SLE:
+        case llvm::CmpInst::ICMP_ULT:
+        case llvm::CmpInst::ICMP_ULE:
+            direction = '<';
+            break;
+        case llvm::CmpInst::ICMP_SGT:
+        case llvm::CmpInst::ICMP_SGE:
+        case llvm::CmpInst::ICMP_UGT:
+        case llvm::CmpInst::ICMP_UGE:
+            direction = '>';
+            break;
+        case llvm::CmpInst::ICMP_EQ:
+            direction = '=';
+            break;
+        case llvm::CmpInst::ICMP_NE:
+            direction = '!';
+            break;
+        default:
+            return {};
+        }
+        if (comparison.front() != direction)
+            return {};
+        const auto identifier = [](char ch)
+        {
+            return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_';
+        };
+        if (operand == 0)
+        {
+            const auto left = line.take_front(column).rtrim();
+            auto boundary = left.size();
+            while (boundary && identifier(left[boundary - 1]))
+                --boundary;
+            // A bare identifier can be disambiguated at the comparison.
+            const auto before = left.take_front(boundary).rtrim();
+            if (!before.empty() && before.back() != '(' && before.back() != ';')
+                return {};
+            return left.drop_front(boundary).str();
+        }
+        const auto right = line.drop_front(column).ltrim("<>=!").ltrim();
+        std::size_t end = 0;
+        while (end < right.size() && identifier(right[end]))
+            ++end;
+        const auto after = right.drop_front(end).ltrim();
+        if (!after.empty() && after.front() != ')' && after.front() != ';')
+            return {};
+        return right.take_front(end).str();
+    }
+
+    Expression comparisonOperand(const llvm::ICmpInst& cmp, unsigned index,
+                                 const llvm::Instruction& event)
+    {
+        const auto* outer = preferredOperand_;
+        auto outerSpelling = std::move(preferredSpelling_);
+        preferredOperand_ = cmp.getOperand(index);
+        if (debugBindings_.count(event.getFunction()))
+            preferredSpelling_ = comparisonOperandSpelling(cmp, index);
+        expressions_.clear();
+        auto result = expression(*preferredOperand_, event);
+        preferredOperand_ = outer;
+        preferredSpelling_ = std::move(outerSpelling);
+        return result;
+    }
+
+    void comparisonBounds(const llvm::Value* condition, const llvm::Instruction& event, bool taken,
+                          PackingSource::Guard& out)
+    {
+        if (const auto* cast = llvm::dyn_cast<llvm::CastInst>(condition))
+        {
+            if (cast->getOperand(0)->getType()->isIntegerTy(1) && cast->isIntegerCast())
+                comparisonBounds(cast->getOperand(0), event, taken, out);
+            return;
+        }
+        if (const auto* binary = llvm::dyn_cast<llvm::BinaryOperator>(condition))
+        {
+            if (!binary->getType()->isIntegerTy(1))
+                return;
+            const auto opcode = binary->getOpcode();
+            if ((taken && opcode == llvm::Instruction::And) || (!taken && opcode == llvm::Instruction::Or))
+            {
+                comparisonBounds(binary->getOperand(0), event, taken, out);
+                comparisonBounds(binary->getOperand(1), event, taken, out);
+            }
+            if (opcode == llvm::Instruction::Xor)
+                if (const auto* bit = llvm::dyn_cast<llvm::ConstantInt>(binary->getOperand(1)))
+                    comparisonBounds(binary->getOperand(0), event, bit->isZero() == taken, out);
+            return;
+        }
+        const auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(condition);
+        if (!cmp)
+            return;
+        if (const auto* constant = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1)))
+            if (const auto* extended = llvm::dyn_cast<llvm::ZExtInst>(cmp->getOperand(0)))
+                if (constant->isZero() && extended->getOperand(0)->getType()->isIntegerTy(1) &&
+                        (cmp->getPredicate() == llvm::CmpInst::ICMP_NE ||
+                         cmp->getPredicate() == llvm::CmpInst::ICMP_EQ))
+                {
+                    comparisonBounds(extended->getOperand(0), event,
+                                     taken == (cmp->getPredicate() == llvm::CmpInst::ICMP_NE), out);
+                    return;
+                }
+        const auto lhs = comparisonOperand(*cmp, 0, event).linear;
+        const auto rhs = comparisonOperand(*cmp, 1, event).linear;
+        if (!lhs || !rhs)
+            return;
+        const LinearExpression one(Rational(1));
+        auto predicate = taken ? cmp->getPredicate() : cmp->getInversePredicate();
+        if (llvm::ICmpInst::isUnsigned(predicate))
+        {
+            const auto knownUnsigned = [&](const LinearExpression& expression)
+            {
+                return std::all_of(expression.terms().begin(), expression.terms().end(), [&](const auto& term)
+                {
+                    const auto found = source_.symbols.find(term.first);
+                    return found != source_.symbols.end() && found->second.unsignedInteger;
+                });
+            };
+            if (!knownUnsigned(*lhs) || !knownUnsigned(*rhs))
+                return;
+            switch (predicate)
+            {
+            case llvm::CmpInst::ICMP_ULT:
+                out.unsignedBounds.push_back(*lhs - *rhs + one);
+                break;
+            case llvm::CmpInst::ICMP_ULE:
+                out.unsignedBounds.push_back(*lhs - *rhs);
+                break;
+            case llvm::CmpInst::ICMP_UGT:
+                out.unsignedBounds.push_back(*rhs - *lhs + one);
+                break;
+            case llvm::CmpInst::ICMP_UGE:
+                out.unsignedBounds.push_back(*rhs - *lhs);
+                break;
+            default:
+                break;
+            }
+            return;
+        }
+        switch (predicate)
+        {
+        case llvm::CmpInst::ICMP_SLT:
+            out.bounds.push_back(*lhs - *rhs + one);
+            break;
+        case llvm::CmpInst::ICMP_SLE:
+            out.bounds.push_back(*lhs - *rhs);
+            break;
+        case llvm::CmpInst::ICMP_SGT:
+            out.bounds.push_back(*rhs - *lhs + one);
+            break;
+        case llvm::CmpInst::ICMP_SGE:
+            out.bounds.push_back(*rhs - *lhs);
+            break;
+        case llvm::CmpInst::ICMP_EQ:
+            out.bounds.push_back(*lhs - *rhs);
+            out.bounds.push_back(*rhs - *lhs);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void assume(const llvm::Instruction& instruction, const llvm::Value* condition)
+    {
+        expressions_.clear();
+        auto predicate = expression(*condition, instruction);
+        if (!predicate.recovered || !instruction.getDebugLoc())
+        {
+            ++source_.omissions["assume_without_source_predicate"];
+            return;
+        }
+        PackingSource::Guard guard{std::move(predicate.variables), {}};
+        const auto* node = modules_.getICFGNode(&instruction);
+        if (const auto* branch = llvm::dyn_cast<llvm::BranchInst>(&instruction))
+        {
+            const auto* location = instruction.getDebugLoc().get();
+            const auto* scope = location->getScope()->getSubprogram();
+            if (!location->getInlinedAt() || !scope || !isAssertion(scope->getName()))
+                branches_.emplace(branch, guard);
+            for (const auto* successor : node->getOutEdges())
+                if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(successor))
+                {
+                    if (!edge->getCondition())
+                        continue;
+                    auto edgeGuard = guard;
+                    comparisonBounds(branch->getCondition(), instruction, edge->getSuccessorCondValue() != 0,
+                                     edgeGuard);
+                    source_.edgeGuards.emplace(edge, std::move(edgeGuard));
+                }
+        }
+        else if (const auto* switchInst = llvm::dyn_cast<llvm::SwitchInst>(&instruction))
+        {
+            source_.assumes.push_back(guard);
+            if (!predicate.linear)
+                return;
+            std::map<const SVFBasicBlock*, const llvm::ConstantInt*> labels;
+            labels.emplace(modules_.getSVFBasicBlock(switchInst->getDefaultDest()), nullptr);
+            for (const auto& label : switchInst->cases())
+            {
+                const auto* block = modules_.getSVFBasicBlock(label.getCaseSuccessor());
+                const auto [pos, first] = labels.emplace(block, label.getCaseValue());
+                if (!first)
+                    pos->second = nullptr;
+            }
+            for (const auto* successor : node->getOutEdges())
+            {
+                const auto label = labels.find(successor->getDstNode()->getBB());
+                if (label == labels.end() || !label->second)
+                    continue;
+                auto edgeGuard = guard;
+                edgeGuard.bounds.push_back(*predicate.linear - integer(*label->second));
+                edgeGuard.bounds.push_back(integer(*label->second) - *predicate.linear);
+                source_.edgeGuards.emplace(successor, std::move(edgeGuard));
+            }
+        }
+        else
+        {
+            source_.assumes.push_back(guard);
+            comparisonBounds(condition, instruction, true, guard);
+            source_.nodeGuards.emplace(node, std::move(guard));
+        }
+    }
+
+    void finishBranchAssumes()
+    {
+        // Require a shared exit and a single incoming edge to the RHS. Clang
+        // either shares a location or locates the controlling branch at the
+        // connective and the terminal branch at the whole expression.
+        std::set<const llvm::BranchInst*> children;
+        std::map<const llvm::BranchInst*, const llvm::BranchInst*> next;
+        for (const auto& [branch, guard] : branches_)
+            for (unsigned edge = 0; edge < 2; ++edge)
+                if (const auto* child = llvm::dyn_cast<llvm::BranchInst>(branch->getSuccessor(edge)->getTerminator()))
+                    if (branches_.count(child) &&
+                            child->getParent()->getSinglePredecessor() == branch->getParent() &&
+                            (child->getSuccessor(0) == branch->getSuccessor(1 - edge) ||
+                             child->getSuccessor(1) == branch->getSuccessor(1 - edge)))
+                    {
+                        if (child->getDebugLoc() != branch->getDebugLoc())
+                        {
+                            const auto& lhs = branch->getDebugLoc();
+                            const auto& rhs = child->getDebugLoc();
+                            const auto line = sourceLine(lhs);
+                            const auto column = lhs.getCol();
+                            const auto connective = column && column <= line.size() ?
+                                                    line.drop_front(column - 1).take_front(2) : llvm::StringRef();
+                            if (lhs->getScope() != rhs->getScope() || lhs->getInlinedAt() != rhs->getInlinedAt() ||
+                                    (connective != "&&" && connective != "||"))
+                            {
+                                ++source_.omissions["short_circuit_event_without_provenance"];
+                                continue;
+                            }
+                        }
+                        next.emplace(branch, child);
+                        children.insert(child);
+                    }
+
+        for (const auto& [branch, guard] : branches_)
+            if (!children.count(branch))
+            {
+                auto recovered = guard;
+                auto current = next.find(branch);
+                std::set<const llvm::BranchInst*> seen{branch};
+                while (current != next.end() && seen.insert(current->second).second)
+                {
+                    const auto& child = branches_.at(current->second).referenced;
+                    recovered.referenced.insert(child.begin(), child.end());
+                    current = next.find(current->second);
+                }
+                source_.assumes.push_back(std::move(recovered));
+            }
+    }
+
+    std::optional<Variable> callValue(const SVFVar* value)
+    {
+        const auto* v = value ? SVFUtil::dyn_cast<ValVar>(value) : nullptr;
+        if (!v || (!SVFUtil::isa<SVFIntegerType>(v->getType()) && !SVFUtil::isa<RetValPN>(v)) || !adapter_.contains(*v))
+            return std::nullopt;
+        const Variable coordinate = adapter_.variable(*v);
+        source_.callValues.insert(coordinate);
+        return coordinate;
+    }
+
+    void recoverCallBindings(const llvm::CallBase& call)
+    {
+        const auto* node = SVFUtil::dyn_cast<CallICFGNode>(modules_.getICFGNode(&call));
+        if (!node)
+            return;
+        expressions_.clear();
+        for (const auto* edge : node->getOutEdges())
+            if (edge->isCallCFGEdge())
+            {
+                const auto* entry = SVFUtil::cast<FunEntryICFGNode>(edge->getDstNode());
+                const auto parameters = parameters_.find(entry);
+                if (parameters == parameters_.end())
+                    continue;
+                for (const auto& [index, parameter] : parameters->second)
+                    if (index < call.arg_size() && source_.symbols.at(parameter).integer)
+                    {
+                        auto actual = expression(*call.getArgOperand(index), call);
+                        source_.callBindings[edge].push_back(
+                        {{parameter}, std::move(actual.variables), std::move(actual.linear)});
+                    }
+            }
+
+        const auto* ret = node->getRetICFGNode();
+        if (!ret)
+            return;
+        for (const auto* incoming : ret->getInEdges())
+            if (incoming->isRetCFGEdge())
+            {
+                const auto* exit = SVFUtil::cast<FunExitICFGNode>(incoming->getSrcNode());
+                const auto formal = callValue(exit->getFormalRet());
+                const auto actual = callValue(ret->getActualRet());
+                if (actual && formal)
+                {
+                    returnValues_.emplace(&call, *actual);
+                    source_.callBindings[incoming].push_back({{*actual}, {}, LinearExpression(*formal)});
+                }
+            }
+    }
+
+    void recoverReturnStorage(const llvm::ReturnInst& ret)
+    {
+        const auto* load = llvm::dyn_cast_or_null<llvm::LoadInst>(ret.getReturnValue());
+        if (!load)
+            return;
+        const auto* slot = load->getPointerOperand()->stripPointerCasts();
+        if (!llvm::isa<llvm::AllocaInst>(slot) || object(*slot))
+            return;
+        const auto* exit = modules_.getFunExitICFGNode(ret.getFunction());
+        if (const auto result = callValue(exit->getFormalRet()))
+            returnStorage_.emplace(slot, *result);
+    }
+
+    void assignReturn(const llvm::ReturnInst& ret)
+    {
+        if (!ret.getReturnValue())
+            return;
+        const auto* exit = modules_.getFunExitICFGNode(ret.getFunction());
+        if (const auto result = callValue(exit->getFormalRet()))
+        {
+            expressions_.clear();
+            auto rhs = expression(*ret.getReturnValue(), ret);
+            source_.writes[modules_.getICFGNode(&ret)].push_back(
+            {{*result}, std::move(rhs.variables), std::move(rhs.linear)});
+        }
+    }
+
+    void callEvent(const llvm::CallBase& call)
+    {
+        const auto* node = SVFUtil::dyn_cast<CallICFGNode>(modules_.getICFGNode(&call));
+        const auto* target = node ? node->getCalledFunction() : nullptr;
+        const auto* llvmFunction = call.getCalledFunction();
+        if (node && call.mayWriteToMemory() && (!target || SVFUtil::isExtCall(target)) &&
+                (!llvmFunction || (llvmFunction->getName() != "__VERIFIER_assert" &&
+                                   llvmFunction->getName() != "__VERIFIER_assume" &&
+                                   !llvmFunction->getName().starts_with("__VERIFIER_nondet_"))))
+            source_.externalWrites.insert(node);
+        if (RelationalOptions::Packing() == RelationalPackingPolicy::Impact && RelationalOptions::AllocSize())
+            recoverCallCounts(call);
+        const auto* function = call.getCalledFunction();
+        if (!function || call.arg_size() != 1)
+            return;
+        const auto name = function->getName();
+        if (name == "__VERIFIER_assume" || name == "llvm.assume")
+            assume(call, call.getArgOperand(0));
+        else if (isAssertion(name))
+            assertion(call, call.getArgOperand(0));
+    }
+
+    void assertion(const llvm::Instruction& event, const llvm::Value* condition)
+    {
+        if (RelationalOptions::Packing() != RelationalPackingPolicy::Impact)
+            return;
+        expressions_.clear();
+        PackingSource::Guard predicate;
+        comparisonBounds(condition, event, true, predicate);
+        if (predicate.bounds.empty() && predicate.unsignedBounds.empty())
+            ++source_.omissions["assertion_without_octagonal_predicate"];
+        const auto* node = modules_.getICFGNode(&event);
+        for (auto& bound : predicate.bounds)
+            source_.queries.push_back({node, std::move(bound)});
+        for (auto& bound : predicate.unsignedBounds)
+            source_.queries.push_back({node, std::move(bound)});
+    }
+
+    void recoverCallCounts(const llvm::CallBase& call)
+    {
+        const auto* node = SVFUtil::dyn_cast<CallICFGNode>(modules_.getICFGNode(&call));
+        if (!node)
+            return;
+        expressions_.clear();
+        for (unsigned index = 0; index < call.arg_size() && index < node->arg_size(); ++index)
+        {
+            const auto* operand = call.getArgOperand(index);
+            if (operand->getType()->isIntegerTy())
+            {
+                if (const auto value = expression(*operand, call).linear)
+                    source_.callCounts[node].emplace(node->getArgument(index), *value);
+            }
+            else if (operand->getType()->isPointerTy())
+            {
+                std::set<const llvm::Value*> seen;
+                if (const auto offset = pointerOffset(*operand, call, seen))
+                    source_.baseOffsets[node].emplace(node->getArgument(index), *offset);
+            }
+        }
+    }
+
+    void recoverAllocationSize(const llvm::Instruction& instruction)
+    {
+        const auto* original = modules_.getICFGNode(&instruction);
+        std::vector<const ICFGNode*> nodes{original};
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(original))
+            if (call->getRetICFGNode())
+                nodes.push_back(call->getRetICFGNode());
+        for (const auto* node : nodes)
+            for (const auto* stmt : node->getSVFStmts())
+                if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt))
+                {
+                    const auto& factors = address->getArrSize();
+                    // The native Size(o) prototype uses the allocation's single
+                    // size operand. Multiple nonconstant factors are nonlinear.
+                    if (factors.size() != 1)
+                        continue;
+                    const auto* operand = SVFUtil::dyn_cast<ValVar>(factors.front());
+                    if (!operand || !adapter_.contains(*operand) || !modules_.hasLLVMValue(operand))
+                        continue;
+                    const auto* value = modules_.getLLVMValue(operand);
+                    if (!value->getType()->isIntegerTy())
+                        continue;
+                    expressions_.clear();
+                    const Variable size = adapter_.variable(*operand);
+                    const NodeID site = address->getRHSVar()->getId();
+                    source_.symbols.try_emplace(size, PackingSource::Symbol
+                    {
+                        "Size(o" + std::to_string(site) + ")", false, true});
+                    source_.extents.emplace(address, size);
+                    const auto rhs = expression(*value, instruction).linear;
+                    source_.writes[node].push_back({{size}, {}, rhs});
+                }
+    }
+
+    static Rational integer(const llvm::APInt& value)
+    {
+        llvm::SmallString<32> decimal;
+        value.toStringSigned(decimal);
+        return Rational(decimal.str().str());
+    }
+
+    std::optional<LinearExpression> gepByteOffset(const llvm::GetElementPtrInst& gep,
+            const llvm::Instruction& event)
+    {
+        const auto& layout = gep.getModule()->getDataLayout();
+        const auto width = layout.getIndexTypeSizeInBits(gep.getPointerOperandType());
+        llvm::SmallMapVector<llvm::Value*, llvm::APInt, 4> terms;
+        llvm::APInt constant(width, 0);
+        if (!gep.collectOffset(layout, width, terms, constant))
+            return std::nullopt;
+        expressions_.clear();
+        LinearExpression offset(integer(constant));
+        for (const auto& [operand, stride] : terms)
+        {
+            const auto value = expression(*operand, event).linear;
+            if (!value)
+                return std::nullopt;
+            offset += integer(stride) * *value;
+        }
+        return offset;
+    }
+
+    std::optional<LinearExpression> pointerOffset(const llvm::Value& value, const llvm::Instruction& event,
+            std::set<const llvm::Value*>& seen)
+    {
+        const auto* pointer = value.stripPointerCasts();
+        if (!seen.insert(pointer).second)
+            return std::nullopt;
+        if (modules_.objSyms().count(pointer))
+            return LinearExpression(Rational(0));
+        if (const auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(pointer))
+        {
+            const auto offset = gepByteOffset(*gep, event);
+            const auto base = pointerOffset(*gep->getPointerOperand(), event, seen);
+            if (base && offset)
+                return *base + *offset;
+        }
+        return std::nullopt;
+    }
+
+    void recoverByteOffset(const llvm::GetElementPtrInst& gep)
+    {
+        const auto offset = gepByteOffset(gep, gep);
+        std::set<const llvm::Value*> seen;
+        const auto base = pointerOffset(*gep.getPointerOperand(), gep, seen);
+        const auto* node = modules_.getICFGNode(&gep);
+        for (const auto* stmt : node->getSVFStmts())
+            if (const auto* indexed = SVFUtil::dyn_cast<GepStmt>(stmt))
+            {
+                if (offset)
+                    source_.byteOffsets.emplace(indexed, *offset);
+                if (base)
+                    source_.baseOffsets[node].emplace(indexed->getRHSVar(), *base);
+            }
+    }
+
+    void bufferQuery(const llvm::GetElementPtrInst& gep)
+    {
+        if (RelationalOptions::Packing() != RelationalPackingPolicy::Impact)
+            return;
+        if (!Options::BufferOverflowCheck())
+            return;
+        if (RelationalOptions::AllocSize())
+        {
+            recoverByteOffset(gep);
+            return;
+        }
+        if (!gep.getDebugLoc() || gep.getNumIndices() == 0)
+        {
+            ++source_.omissions["gep_without_scalar_source_bound"];
+            return;
+        }
+        expressions_.clear();
+        const auto* base = gep.getPointerOperand()->stripPointerCasts();
+        const auto* allocation = llvm::dyn_cast<llvm::AllocaInst>(base);
+        const auto* global = llvm::dyn_cast<llvm::GlobalVariable>(base);
+        std::optional<LinearExpression> length;
+        const llvm::Value* index = nullptr;
+        const auto indices = gep.idx_begin();
+        if (gep.getNumIndices() == 1 && allocation && allocation->getAllocatedType() == gep.getSourceElementType())
+        {
+            index = *indices;
+            length = expression(*allocation->getArraySize(), gep).linear;
+        }
+        else if ((allocation || global) && gep.getNumIndices() == 2)
+            if (const auto* array = llvm::dyn_cast<llvm::ArrayType>(gep.getSourceElementType()))
+                if (const auto* root = llvm::dyn_cast<llvm::ConstantInt>(*indices); root && root->isZero())
+                {
+                    index = *std::next(indices);
+                    std::uint64_t size = array->getNumElements();
+                    length = LinearExpression(Rational::fromIntegerBits(&size, 64, false));
+                }
+        const auto subscript = index ? expression(*index, gep).linear : std::nullopt;
+        if (!length || !subscript)
+        {
+            ++source_.omissions["gep_without_scalar_source_bound"];
+            return;
+        }
+        source_.queries.push_back(
+        {modules_.getICFGNode(&gep), *subscript - *length + LinearExpression(Rational(1))});
+    }
+
+    LLVMModuleSet& modules_;
+    PointerAnalysis& pointsTo_;
+    SVFIRAdapter adapter_;
+    PackingSource source_;
+    std::map<const llvm::Value*, Variable> objects_;
+    std::map<NodeID, Variable> sourceObjects_;
+    std::map<const llvm::Value*, unsigned> formals_;
+    std::map<const FunEntryICFGNode*, std::map<unsigned, Variable>> parameters_;
+    std::map<const llvm::Value*, Variable> returnValues_;
+    std::map<const llvm::Value*, Variable> returnStorage_;
+    std::map<DebugKey, Variable> logicalNames_;
+    std::map<const llvm::Function*, std::vector<DebugBinding>> debugBindings_;
+    std::set<const llvm::PHINode*> recoveredPhis_;
+    std::map<const llvm::DILocation*, std::pair<const llvm::Instruction*, const llvm::Value*>> inlinedAssertions_;
+    std::uint64_t nextSourceID_ = 0;
+    const DebugBinding* activeAssignment_ = nullptr;
+    const llvm::Value* preferredOperand_ = nullptr;
+    std::string preferredSpelling_;
+    std::map<const llvm::DIFile*, std::optional<std::string>> sourceTexts_;
+    std::map<const llvm::BranchInst*, PackingSource::Guard> branches_;
+    std::map<const llvm::Value*, Expression> expressions_;
+};
+}
+
+PackingSource SVF::buildPackingSource(LLVMModuleSet& modules, PointerAnalysis& pointsTo)
+{
+    return PackingSourceBuilder(modules, pointsTo).build();
+}

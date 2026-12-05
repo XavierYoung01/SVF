@@ -8,7 +8,7 @@ for p in probe probe2 probe3 ssa_loop_phi; do
   "$bin/clang" -S -emit-llvm -O0 -Xclang -disable-O0-optnone "$here/$p.c" -o "$out/$p.0.ll"
   "$bin/opt" -S -passes=mem2reg "$out/$p.0.ll" -o "$out/$p.ll"
   for arm in duet closure; do
-    flags="-ae-relational -ae-relational-post -ae-duet-pack-width=32"
+    flags="-ae-relational -ae-relational-post -ae-relational-packing=legacy-duet-capped -ae-duet-pack-width=32"
     [ $arm = closure ] && flags="-ae-relational -ae-relational-post -ae-closure-packing -ae-closure-all-ops"
     log=$(timeout 60 "$ae" -ae-sparsity=sparse -stat=false -extapi="$extapi" -overflow=false -null-deref=false \
           -ae-reach-error-queries $flags -ae-query-ledger="$out/$p-$arm.tsv" "$out/$p.ll" 2>&1) || { echo "FAIL $p $arm: exit/timeout"; fail=1; continue; }

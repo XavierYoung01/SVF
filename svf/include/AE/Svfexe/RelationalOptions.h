@@ -10,11 +10,14 @@
 
 namespace SVF
 {
+enum class RelationalPackingPolicy { Duet, Impact, LegacyDuetCapped };
 struct RelationalOptions
 {
     /// Run the packed Octagon overlay on top of the native interpreter.
     static const Option<bool> Enabled;
-    /// Maximum number of coordinates in one DUET pack.
+    static const OptionMap<RelationalPackingPolicy> Packing;
+    static bool usesPublishedPacking();
+    /// Maximum number of coordinates in one legacy DUET pack.
     static const Option<u32_t> DuetPackWidth;
     /// Closure packing (D-036): uncapped components of octagonal-form dependencies.
     static const Option<bool> ClosurePacking;

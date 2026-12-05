@@ -1,6 +1,8 @@
 //===- PackRules.cpp -- Relational transfer rules shared by the overlays --===//
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "AE/Svfexe/PackRules.h"
+#include "AE/Svfexe/PublishedPacking.h"
+#include <algorithm>
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "Graphs/ICFG.h"
 #include "SVFValues/SVFStatements.h"
@@ -15,15 +17,13 @@ void PackRules::setPacks(RelationPacking packs)
     owner_.clear();
     for (std::size_t p = 0; p < packs_.size(); ++p)
         for (Variable v : packs_[p])
-            owner_.emplace(v, p);
+            owner_[v].push_back(p);
 }
 
 std::optional<std::size_t> PackRules::packOf(Variable variable) const
 {
-    const auto it = owner_.find(variable);
-    if (it == owner_.end())
-        return std::nullopt;
-    return it->second;
+    const auto& packs = packsOf(variable);
+    return packs.empty() ? std::nullopt : std::optional<std::size_t>(packs.front());
 }
 
 std::optional<std::size_t> PackRules::packOf(const SVFVar* value) const
@@ -34,14 +34,83 @@ std::optional<std::size_t> PackRules::packOf(const SVFVar* value) const
     return packOf(adapter_.variable(*v));
 }
 
+const std::vector<std::size_t>& PackRules::packsOf(Variable variable) const
+{
+    static const std::vector<std::size_t> empty;
+    const auto members = owner_.find(variable);
+    return members == owner_.end() ? empty : members->second;
+}
+
+const std::vector<std::size_t>& PackRules::packsOf(const SVFVar* value) const
+{
+    static const std::vector<std::size_t> empty;
+    const auto* v = value ? SVFUtil::dyn_cast<ValVar>(value) : nullptr;
+    if (!v || v->isPointer() || !adapter_.contains(*v))
+        return empty;
+    return packsOf(adapter_.variable(*v));
+}
+
+bool PackRules::contains(Variable variable, std::size_t pack) const
+{
+    const auto& packs = packsOf(variable);
+    return std::binary_search(packs.begin(), packs.end(), pack);
+}
+
+std::optional<LinearExpression> PackRules::storeExpression(const SVFStmt* stmt, Variable target,
+        std::size_t pack) const
+{
+    if (source_)
+    {
+        const auto found = source_->writes.find(stmt->getICFGNode());
+        if (found != source_->writes.end())
+            for (const auto& assignment : found->second)
+                if (assignment.modified.count(target) && assignment.expression &&
+                        std::all_of(assignment.expression->terms().begin(), assignment.expression->terms().end(),
+                                    [&](const auto& term)
+            {
+                return contains(term.first, pack);
+                }))
+        return assignment.expression;
+    }
+    return operand(SVFUtil::cast<StoreStmt>(stmt)->getRHSVar(), pack);
+}
+
+PackRules::Assumptions PackRules::assumptions(const std::vector<LinearExpression>& bounds) const
+{
+    Assumptions result;
+    const LinearExpression zero(Rational(0));
+    for (const auto& bound : bounds)
+        if (!bound.terms().empty())
+            for (const auto pack : packsOf(bound.terms().begin()->first))
+                if (std::all_of(bound.terms().begin(), bound.terms().end(),
+                                [&](const auto& term)
+            {
+                return contains(term.first, pack);
+                }))
+    result.emplace(pack, lessEqual(bound, zero));
+    return result;
+}
+
+PackRules::Assumptions PackRules::nodeAssumptions(const ICFGNode* node) const
+{
+    if (source_)
+    {
+        const auto found = source_->nodeGuards.find(node);
+        if (found != source_->nodeGuards.end())
+            return assumptions(found->second.bounds);
+    }
+    return {};
+}
+
 std::optional<LinearExpression> PackRules::operand(const SVFVar* value, std::size_t pack) const
 {
     if (const auto* constant = value ? SVFUtil::dyn_cast<ConstIntValVar>(value) : nullptr)
         return LinearExpression(SVFIRAdapter::integerConstant(*constant));
-    const auto p = packOf(value);
-    if (!p || *p != pack)
+    const auto* v = value ? SVFUtil::dyn_cast<ValVar>(value) : nullptr;
+    if (!v || v->isPointer() || !adapter_.contains(*v))
         return std::nullopt;
-    return LinearExpression(adapter_.variable(*SVFUtil::cast<ValVar>(value)));
+    const auto variable = adapter_.variable(*v);
+    return contains(variable, pack) ? std::optional<LinearExpression>(variable) : std::nullopt;
 }
 
 std::optional<LinearExpression> PackRules::expression(const SVFStmt* stmt, std::size_t pack) const
@@ -87,11 +156,18 @@ std::optional<LinearExpression> PackRules::expression(const SVFStmt* stmt, std::
     return std::nullopt;
 }
 
-std::optional<std::pair<std::size_t, LinearConstraint>> PackRules::branch(const IntraCFGEdge* edge) const
+PackRules::Assumptions PackRules::branch(const IntraCFGEdge* edge) const
 {
+    Assumptions result;
+    if (source_)
+    {
+        const auto found = source_->edgeGuards.find(edge);
+        if (found != source_->edgeGuards.end())
+            result = assumptions(found->second.bounds);
+    }
     const SVFVar* condition = edge ? edge->getCondition() : nullptr;
     if (!condition)
-        return std::nullopt;
+        return result;
     const bool taken = edge->getSuccessorCondValue() != 0;
     for (const SVFStmt* definition : condition->getInEdges())
     {
@@ -100,33 +176,42 @@ std::optional<std::pair<std::size_t, LinearConstraint>> PackRules::branch(const 
             continue;
         const SVFVar* a = cmp->getOpVar(0);
         const SVFVar* b = cmp->getOpVar(1);
-        auto p = packOf(a);
-        if (!p)
-            p = packOf(b);
-        if (!p)
-            return std::nullopt;
-        const auto ea = operand(a, *p), eb = operand(b, *p);
-        if (!ea || !eb)
-            return std::nullopt;
-        switch (cmp->getPredicate())
+        const auto& first = packsOf(a);
+        const auto& candidates = first.empty() ? packsOf(b) : first;
+        for (const auto pack : candidates)
         {
-        case CmpStmt::ICMP_EQ:
-            return std::make_pair(*p, taken ? equal(*ea, *eb) : notEqual(*ea, *eb));
-        case CmpStmt::ICMP_NE:
-            return std::make_pair(*p, taken ? notEqual(*ea, *eb) : equal(*ea, *eb));
-        case CmpStmt::ICMP_SLT:
-            return std::make_pair(*p, taken ? lessThan(*ea, *eb) : greaterEqual(*ea, *eb));
-        case CmpStmt::ICMP_SLE:
-            return std::make_pair(*p, taken ? lessEqual(*ea, *eb) : greaterThan(*ea, *eb));
-        case CmpStmt::ICMP_SGT:
-            return std::make_pair(*p, taken ? greaterThan(*ea, *eb) : lessEqual(*ea, *eb));
-        case CmpStmt::ICMP_SGE:
-            return std::make_pair(*p, taken ? greaterEqual(*ea, *eb) : lessThan(*ea, *eb));
-        default:
-            return std::nullopt; // unsigned and floating comparisons
+            if (result.count(pack))
+                continue;
+            const auto ea = operand(a, pack), eb = operand(b, pack);
+            if (!ea || !eb)
+                continue;
+            switch (cmp->getPredicate())
+            {
+            case CmpStmt::ICMP_EQ:
+                result.emplace(pack, taken ? equal(*ea, *eb) : notEqual(*ea, *eb));
+                break;
+            case CmpStmt::ICMP_NE:
+                result.emplace(pack, taken ? notEqual(*ea, *eb) : equal(*ea, *eb));
+                break;
+            case CmpStmt::ICMP_SLT:
+                result.emplace(pack, taken ? lessThan(*ea, *eb) : greaterEqual(*ea, *eb));
+                break;
+            case CmpStmt::ICMP_SLE:
+                result.emplace(pack, taken ? lessEqual(*ea, *eb) : greaterThan(*ea, *eb));
+                break;
+            case CmpStmt::ICMP_SGT:
+                result.emplace(pack, taken ? greaterThan(*ea, *eb) : lessEqual(*ea, *eb));
+                break;
+            case CmpStmt::ICMP_SGE:
+                result.emplace(pack, taken ? greaterEqual(*ea, *eb) : lessThan(*ea, *eb));
+                break;
+            default:
+                break; // unsigned and floating comparisons
+            }
         }
+        break;
     }
-    return std::nullopt;
+    return result;
 }
 
 PackRules::EdgePhis PackRules::edgePhis(const ICFGEdge* edge, const ICFGNode* target) const
@@ -161,18 +246,19 @@ PackRules::EdgePhis PackRules::edgePhis(const ICFGEdge* edge, const ICFGNode* ta
         const auto* phi = SVFUtil::dyn_cast<PhiStmt>(stmt);
         if (!phi)
             continue;
-        const auto p = packOf(phi->getRes());
-        if (!p)
+        const auto& packs = packsOf(phi->getRes());
+        if (packs.empty())
             continue;
         const Variable variable = adapter_.variable(*SVFUtil::cast<ValVar>(phi->getRes()));
         for (u32_t i = 0; i < phi->getOpVarNum(); ++i)
         {
             if (phi->getOpICFGNode(i) != predecessor)
                 continue;
-            if (const auto value = operand(phi->getOpVar(i), *p))
-                result.relational[*p].push_back({variable, *value});
-            else
-                result.unary.emplace_back(variable, phi->getOpVar(i));
+            for (const auto pack : packs)
+                if (const auto value = operand(phi->getOpVar(i), pack))
+                    result.relational[pack].push_back({variable, *value});
+                else
+                    result.unary[pack].emplace_back(variable, phi->getOpVar(i));
             break;
         }
     }

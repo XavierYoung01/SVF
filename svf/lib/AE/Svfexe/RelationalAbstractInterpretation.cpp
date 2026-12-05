@@ -10,6 +10,7 @@
 #include "AE/Svfexe/FullSparseRelationalAbstractInterpretation.h"
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/DuetPacking.h"
+#include "AE/Svfexe/PublishedPacking.h"
 #include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/PAG.h"
 #include "Util/Options.h"
@@ -24,6 +25,23 @@ RelationalAbstractInterpretation::RelationalAbstractInterpretation() : rules_(ad
 
 AbstractInterpretation* SVF::makeRelationalInterpretation()
 {
+    const auto policy = RelationalOptions::Packing();
+    if (RelationalOptions::ClosurePacking() && !RelationalOptions::Packing.canSet())
+    {
+        SVFUtil::errs() << "ae: choose either -ae-closure-packing or -ae-relational-packing\n";
+        std::exit(2);
+    }
+    if (RelationalOptions::usesPublishedPacking() &&
+            (RelationalOptions::DuetPackWidth.isSet() || !RelationalOptions::Demand().empty()))
+    {
+        SVFUtil::errs() << "ae: width and external demand-ledger options require -ae-relational-packing=legacy-duet-capped\n";
+        std::exit(2);
+    }
+    if (policy == RelationalPackingPolicy::Impact && Options::AESparsity() != AbstractInterpretation::Sparse)
+    {
+        SVFUtil::errs() << "ae: Impact requires -ae-sparsity=sparse\n";
+        std::exit(2);
+    }
     switch (Options::AESparsity())
     {
     case AbstractInterpretation::Dense:
@@ -38,6 +56,12 @@ AbstractInterpretation* SVF::makeRelationalInterpretation()
 
 void RelationalAbstractInterpretation::computePacks()
 {
+    if (RelationalOptions::usesPublishedPacking())
+    {
+        rules_.setPackingSource(packingSource_);
+        rules_.setPacks(makePublishedPacks(packingSource_, *icfg));
+        return;
+    }
     DuetPacking duet(*svfir, adapter_, *preAnalysis->getPointerAnalysis());
     rules_.setPacks(duet.pack(RelationalOptions::DuetPackWidth(), RelationalOptions::ClosurePacking()));
     const auto& packs_ = rules_.packs();
@@ -49,7 +73,10 @@ void RelationalAbstractInterpretation::computePacks()
     }
     const auto& stats = duet.statistics();
     SVFUtil::outs() << "AE_RELATIONAL_PACKS packs=" << packs_.size() << " coordinates=" << coordinates
-                    << " largest=" << largest << " width=" << (RelationalOptions::ClosurePacking() ? std::string("closure") : std::to_string(RelationalOptions::DuetPackWidth()))
+                    << " largest=" << largest << " policy="
+                    << (RelationalOptions::ClosurePacking() ? "closure" : "legacy-duet-capped")
+                    << " width=" << (RelationalOptions::ClosurePacking() ? std::string("closure") :
+                                     std::to_string(RelationalOptions::DuetPackWidth()))
                     << " events=" << stats.events << " eligible=" << stats.eligible
                     << " merges=" << stats.merges << " refused_by_width=" << stats.refusedByWidth << '\n';
     if (RelationalOptions::DumpPacks())
@@ -183,7 +210,7 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
                 continue;
             const bool strong = count == 1 && canStrongStore(targets, *object, box);
             OctagonDomain written = packs[*p];
-            if (const auto value = rules_.operand(store->getRHSVar(), *p))
+            if (const auto value = rules_.storeExpression(stmt, content, *p))
             {
                 written.assign(content, *value);
                 ++relationalAssignments_;
@@ -267,9 +294,9 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
 
 void RelationalAbstractInterpretation::assumeEdge(const IntraCFGEdge* edge, PackState& packs)
 {
-    if (const auto assumption = rules_.branch(edge))
+    for (const auto& [pack, assumption] : rules_.branch(edge))
     {
-        packs[assumption->first].assume(assumption->second);
+        packs[pack].assume(assumption);
         ++assumptions_;
     }
 }
@@ -285,18 +312,19 @@ void RelationalAbstractInterpretation::applyEdgePhis(const ICFGEdge* edge, const
         packs[p].assignParallel(assignments);
         relationalAssignments_ += assignments.size();
     }
-    for (const auto& [variable, operandValue] : phis.unary)
-    {
-        const auto* op = SVFUtil::dyn_cast<ValVar>(operandValue);
-        const Interval value = op && !op->isPointer() && abstractTrace_.count(predecessor)
-                               ? Base::getInterval(op, predecessor) : Interval::top();
-        auto& pack = packs[*rules_.packOf(variable)];
-        if (value.isBottom() || value.isTop())
-            pack.forget(variable);
-        else
-            pack.assignInterval(variable, value);
-        ++intervalAssignments_;
-    }
+    for (const auto& [packIndex, assignments] : phis.unary)
+        for (const auto& [variable, operandValue] : assignments)
+        {
+            const auto* op = SVFUtil::dyn_cast<ValVar>(operandValue);
+            const Interval value = op && !op->isPointer() && abstractTrace_.count(predecessor)
+                                   ? Base::getInterval(op, predecessor) : Interval::top();
+            auto& pack = packs[packIndex];
+            if (value.isBottom() || value.isTop())
+                pack.forget(variable);
+            else
+                pack.assignInterval(variable, value);
+            ++intervalAssignments_;
+        }
 }
 
 bool RelationalAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)

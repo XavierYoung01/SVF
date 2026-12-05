@@ -71,9 +71,14 @@ Interval accessOffsetForObject(const BufOverflowDetector& detector, const SVFVar
  * @param as Reference to the abstract state.
  * @param node Pointer to the ICFG node.
  */
+AbstractInterpretation& BufOverflowDetector::analysis() const
+{
+    return analysis_ ? *analysis_ : AbstractInterpretation::getAEInstance();
+}
+
 void BufOverflowDetector::detect(const ICFGNode* node)
 {
-    auto& ae = AbstractInterpretation::getAEInstance();
+    auto& ae = analysis();
     if (!SVFUtil::isa<CallICFGNode>(node))
     {
         // Handle non-call nodes by analyzing GEP instructions
@@ -81,7 +86,8 @@ void BufOverflowDetector::detect(const ICFGNode* node)
         {
             if (const GepStmt* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
             {
-                QueryLedger::instance().visit(node, gep, "buffer-overflow");
+                if (!observer_)
+                    QueryLedger::instance().visit(node, gep, "buffer-overflow");
                 PAG* svfir = PAG::getPAG();
 
                 // Update the GEP object offset from its base
@@ -141,6 +147,15 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         hasUnknownSizeTarget = true;
                         continue;
                     }
+                    if (observer_)
+                    {
+                        const auto* field = SVFUtil::dyn_cast<GepObjVar>(object);
+                        const Interval base = field && !hasGepObjOffsetFromBase(field) ? Interval::top() :
+                                              accessOffsetForObject(*this, object, integerInterval(0));
+                        observer_({node, gep, gep->getRHSVar(), nullptr, svfir->getBaseObject(objId),
+                                   allocation, base, gepOffset});
+                        continue;
+                    }
                     // Calculate access offset and check for potential overflow
                     Interval accessOffset = accessOffsetForObject(*this, object, gepOffset);
                     if (std::getenv("AE_RELATIONAL_SIZE_DEBUG") && upperAtLeast(accessOffset, lower))
@@ -155,6 +170,9 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         {Interval::closed(Rational(lower), Rational(size)), accessOffset}, stmt);
                     }
                 }
+                if (observer_ && hasUnknownSizeTarget)
+                    observer_({node, gep, gep->getRHSVar(), nullptr, nullptr, nullptr,
+                               Interval::top(), gepOffset});
                 if (hasUnknownSizeTarget)
                     addBugToReporter(node,
                 {
@@ -170,7 +188,8 @@ void BufOverflowDetector::detect(const ICFGNode* node)
         const CallICFGNode* callNode = SVFUtil::cast<CallICFGNode>(node);
         if (SVFUtil::isExtCall(callNode->getCalledFunction()))
         {
-            QueryLedger::instance().visit(node, nullptr, "buffer-overflow");
+            if (!observer_)
+                QueryLedger::instance().visit(node, nullptr, "buffer-overflow");
             detectExtAPI(callNode);
         }
     }
@@ -185,9 +204,11 @@ void BufOverflowDetector::detect(const ICFGNode* node)
  */
 void BufOverflowDetector::handleStubFunctions(const SVF::CallICFGNode* callNode)
 {
+    if (observer_)
+        return;
     // get function name
     std::string funcName = callNode->getCalledFunction()->getName();
-    auto& ae = AbstractInterpretation::getAEInstance();
+    auto& ae = analysis();
     if (funcName == "SAFE_BUFACCESS")
     {
         ae.getUtils()->checkpoints.erase(callNode);
@@ -282,7 +303,7 @@ void BufOverflowDetector::initExtAPIBufOverflowCheckRules()
 void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
 {
     assert(call->getCalledFunction() && "FunObjVar* is nullptr");
-    auto& ae = AbstractInterpretation::getAEInstance();
+    auto& ae = analysis();
 
     AbsExtAPI::ExtAPIType extType = AbsExtAPI::UNCLASSIFIED;
 
@@ -299,44 +320,36 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
             extType = AbsExtAPI::STRCAT;
     }
 
-    // Apply buffer overflow checks based on the determined API type
-    BufferOverflowInfo info;
-    if (extType == AbsExtAPI::MEMCPY)
+    // The observer resolves the same rule for LLVM's intrinsic spelling.
+    // The existing alarm path keeps its original exact-name lookup.
+    const auto& name = call->getCalledFunction()->getName();
+    auto rule = extAPIBufOverflowCheckRules.find(name);
+    if (observer_ && rule == extAPIBufOverflowCheckRules.end())
     {
-        if (extAPIBufOverflowCheckRules.count(call->getCalledFunction()->getName()) == 0)
-        {
-            SVFUtil::errs() << "Warning: " << call->getCalledFunction()->getName() << " is not in the rules, please implement it\n";
-            return;
-        }
-        std::vector<std::pair<u32_t, u32_t>> args =
-            extAPIBufOverflowCheckRules.at(call->getCalledFunction()->getName());
-        for (auto arg : args)
-        {
-            Interval offset = subtract(ae.getInterval(call->getArgument(arg.second), call), integerInterval(1));
-            const ValVar* argVar = call->getArgument(arg.first);
-            if (!canSafelyAccessMemory(argVar, offset, call, &info))
-            {
-                addBugToReporter(call, info);
-            }
-        }
+        if (name.compare(0, 12, "llvm.memcpy.") == 0)
+            rule = extAPIBufOverflowCheckRules.find("llvm_memcpy");
+        else if (name.compare(0, 13, "llvm.memmove.") == 0)
+            rule = extAPIBufOverflowCheckRules.find("llvm_memmove");
+        else if (name.compare(0, 12, "llvm.memset.") == 0)
+            rule = extAPIBufOverflowCheckRules.find("llvm_memset");
     }
-    else if (extType == AbsExtAPI::MEMSET)
+    BufferOverflowInfo info;
+    if (extType == AbsExtAPI::MEMCPY || extType == AbsExtAPI::MEMSET)
     {
-        if (extAPIBufOverflowCheckRules.count(call->getCalledFunction()->getName()) == 0)
+        if (rule == extAPIBufOverflowCheckRules.end())
         {
-            SVFUtil::errs() << "Warning: " << call->getCalledFunction()->getName() << " is not in the rules, please implement it\n";
+            SVFUtil::errs() << "Warning: " << name << " is not in the rules, please implement it\n";
             return;
         }
-        std::vector<std::pair<u32_t, u32_t>> args =
-            extAPIBufOverflowCheckRules.at(call->getCalledFunction()->getName());
-        for (auto arg : args)
+        for (const auto& [buffer, size] : rule->second)
         {
-            Interval offset = subtract(ae.getInterval(call->getArgument(arg.second), call), integerInterval(1));
-            const ValVar* argVar = call->getArgument(arg.first);
-            if (!canSafelyAccessMemory(argVar, offset, call, &info))
-            {
+            if (observer_ && (buffer >= call->arg_size() || size >= call->arg_size()))
+                continue;
+            const auto* count = call->getArgument(size);
+            const Interval offset = subtract(ae.getInterval(count, call), integerInterval(1));
+            const auto* arg = call->getArgument(buffer);
+            if (!canSafelyAccessMemory(arg, offset, call, &info, count))
                 addBugToReporter(call, info);
-            }
         }
     }
     else if (extType == AbsExtAPI::STRCPY)
@@ -437,7 +450,7 @@ Interval BufOverflowDetector::getAccessOffset(SVF::NodeID objId, const SVF::GepS
     const auto* object = PAG::getPAG()->getSVFVar(objId);
     if (SVFUtil::isa<BaseObjVar>(object) || SVFUtil::isa<GepObjVar>(object))
         return accessOffsetForObject(*this, object,
-                                     AbstractInterpretation::getAEInstance().getGepByteOffset(gep));
+                                     analysis().getGepByteOffset(gep));
     assert(SVFUtil::isa<DummyObjVar>(object) && "Unknown object type");
     return Interval::top();
 }
@@ -457,7 +470,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         SVF::AddressSet objAddrs,
         SVF::Interval offset)
 {
-    auto& ae = AbstractInterpretation::getAEInstance();
+    auto& ae = analysis();
     (void)node;
 
     if (gepAddrs.hasUnknownObject() || objAddrs.hasUnknownObject())
@@ -507,7 +520,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
                             addToGepObjOffsetFromBase(
                                 gepObjVar, SVF::add(objOffsetFromBase, offset));
                     }
-                    else
+                    else if (!observer_)
                     {
                         assert(false && "GEP RHS object has no offset from base");
                     }
@@ -531,14 +544,14 @@ bool BufOverflowDetector::detectStrcpy(const CallICFGNode *call, BufferOverflowI
 {
     const ValVar* arg0Val = call->getArgument(0);
     const ValVar* arg1Val = call->getArgument(1);
-    auto& ae = AbstractInterpretation::getAEInstance();
+    auto& ae = analysis();
     Interval strLen = ae.getUtils()->getStrlen(arg1Val, call);
     return canSafelyAccessMemory(arg0Val, ae.getUtils()->getStringLastByte(call, strLen), call, &info);
 }
 
 bool BufOverflowDetector::detectStrcat(const CallICFGNode *call, BufferOverflowInfo& info)
 {
-    auto& ae = AbstractInterpretation::getAEInstance();
+    auto& ae = analysis();
     const std::vector<std::string> strcatGroup = {"__strcat_chk", "strcat", "__wcscat_chk", "wcscat"};
     const std::vector<std::string> strncatGroup = {"__strncat_chk", "strncat", "__wcsncat_chk", "wcsncat"};
 
@@ -570,32 +583,45 @@ bool BufOverflowDetector::detectStrcat(const CallICFGNode *call, BufferOverflowI
  * @return True if the memory access is safe, false otherwise.
  */
 bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Interval& len,
-        const ICFGNode* node, BufferOverflowInfo* info)
+        const ICFGNode* node, BufferOverflowInfo* info, const SVFVar* count)
 {
     if (info) *info = {};
     PAG* svfir = PAG::getPAG();
-    auto& ae = AbstractInterpretation::getAEInstance();
+    auto& ae = analysis();
 
     AddressSet addresses = ae.getAddressSet(value, node);
     if (addresses.isBottom())
     {
         addresses = ae.blackHoleAddressSet();
-        ae.updateValue(value, Interval::bottom(), addresses, node);
+        if (!observer_)
+            ae.updateValue(value, Interval::bottom(), addresses, node);
     }
     if (!addresses.isFinite())
+    {
+        if (observer_)
+            observer_({node, nullptr, value, count, nullptr, nullptr, Interval::top(), len});
         return false;
+    }
     for (Location location : addresses)
     {
         const ObjVar* object = ae.objectAt(location);
         if (location.isNull() || ae.isFreedMemory(location, node) || !object ||
                 svfir->getBaseObject(object->getId())->isBlackHoleObj())
-            return false;
+        {
+            if (!observer_)
+                return false;
+            observer_({node, nullptr, value, count, nullptr, nullptr, Interval::top(), len});
+        }
     }
 
     for (const auto& addr : addresses)
     {
         const ObjVar* object = ae.objectAt(addr);
         NodeID objId = object ? object->getId() : PAGBase::NullPtr;
+        if (observer_ && (!object || addr.isNull() || ae.isFreedMemory(addr, node) ||
+                          svfir->getBaseObject(objId)->isBlackHoleObj()))
+            continue;
+        const AddrStmt* allocation = nullptr;
         u32_t size = 0;
         u32_t lower = 0;
         // if the object is a constant size object, get the size directly
@@ -609,16 +635,30 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Inter
             // if the object is not a constant size object, get the size from the addrStmt
             const ICFGNode* addrNode = svfir->getBaseObject(objId)->getICFGNode();
             if (!addrNode)
+            {
+                if (observer_)
+                    continue;
                 return false;
+            }
             for (const SVFStmt* stmt2 : addrNode->getSVFStmts())
             {
                 if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
                 {
+                    allocation = addrStmt;
                     const auto bounds = ae.getAllocaInstByteSize(addrStmt);
                     size = bounds.upperBound;
                     lower = bounds.lowerBound;
                 }
             }
+        }
+
+        if (observer_)
+        {
+            const auto* field = SVFUtil::dyn_cast<GepObjVar>(object);
+            const Interval base = field && !hasGepObjOffsetFromBase(field) ? Interval::top() :
+                                  accessOffsetForObject(*this, object, integerInterval(0));
+            observer_({node, nullptr, value, count, svfir->getBaseObject(objId), allocation, base, len});
+            continue;
         }
 
         Interval offset = integerInterval(0);

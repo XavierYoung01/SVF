@@ -60,6 +60,8 @@ class AEStat;
 /// directly (no separate state-manager indirection).  Sparse modes are
 /// implemented as subclasses that override the virtual hooks below
 /// (cycle helpers, ValVar accessors, joinStates, def/use queries).
+struct PackingSource;
+
 class AbstractInterpretation
 {
     friend class AEStat;
@@ -110,6 +112,7 @@ public:
     };
 
     virtual void runOnModule();
+    void setPackingSource(const PackingSource& source) { packingSource_ = &source; }
 
     /// Destructor
     virtual ~AbstractInterpretation();
@@ -269,6 +272,7 @@ public:
 protected:
     /// Factory-only construction. External callers use getAEInstance().
     AbstractInterpretation();
+    const PackingSource* packingSource_ = nullptr;
 
     /// SVF's BlackHole is an explicit summary object in the current transfer
     /// policy, not AddressSet object-top. Keeping its Location concrete
