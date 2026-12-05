@@ -15,10 +15,15 @@ def pack_names(fields):
     return frozenset(field.rsplit("#", 1)[0] for field in fields)
 
 
-def run_input(ae, clang, extapi, work, source, policy, options=(), passes="", fragments=0):
+def run_input(ae, clang, extapi, work, source, policy, options=(), passes="", fragments=0,
+              without_location=None, without_source=False):
     label = f"{source}-{passes}" if passes else source
     if fragments:
         label += f"-fragments{fragments}"
+    if without_location:
+        label += "-without-location"
+    if without_source:
+        label += "-without-source"
     input_file = work / f"{label}.ll"
     subprocess.run([clang, "-g", "-O0", "-Xclang", "-disable-O0-optnone", "-S", "-emit-llvm",
                     str(HERE / f"{source}.c"), "-o", str(input_file)], check=True)
@@ -43,6 +48,19 @@ def run_input(ae, clang, extapi, work, source, policy, options=(), passes="", fr
     #dbg_value(i16 %b.high, !{variable}, !DIExpression(DW_OP_LLVM_fragment, 16, 16), \2)""", ir)
         assert changed, ir
         input_file.write_text(ir)
+    if without_source:
+        ir = input_file.read_text()
+        ir, changed = re.subn(r'(!DIFile\(filename: ")[^"]+', r'\1unavailable-source-fixture.c', ir)
+        assert changed, ir
+        input_file.write_text(ir)
+    if without_location:
+        ir = input_file.read_text()
+        variable = re.search(rf'^!(\d+) = !DILocalVariable\(name: "{without_location}",', ir, re.M)[1]
+        address = re.search(rf"#dbg_declare\(ptr (%[\w.]+), !{variable},", ir)[1]
+        ir, changed = re.subn(rf"(store [^\n]+, ptr {re.escape(address)}, align \d+), !dbg !\d+$",
+                              r"\1", ir, flags=re.M)
+        assert changed, ir
+        input_file.write_text(ir)
     run = subprocess.run([ae, "-stat=false", "-ae-sparsity=sparse", "-ae-relational",
                           f"-ae-relational-packing={policy}", "-ae-dump-packs",
                           "-ae-relational-post", f"-extapi={extapi}", *options, str(input_file)],
@@ -55,8 +73,8 @@ def run_input(ae, clang, extapi, work, source, policy, options=(), passes="", fr
     return run.stdout
 
 
-def check(ae, clang, extapi, work, source, policy, expected, expected_queries=(), passes="", fragments=0):
-    stdout = run_input(ae, clang, extapi, work, source, policy, passes=passes, fragments=fragments)
+def check(ae, clang, extapi, work, source, policy, expected, expected_queries=(), **ir_options):
+    stdout = run_input(ae, clang, extapi, work, source, policy, **ir_options)
     packs = set()
     queries = []
     for line in stdout.splitlines():
@@ -67,8 +85,8 @@ def check(ae, clang, extapi, work, source, policy, expected, expected_queries=()
             queries.append((finite, pack_names(names)))
     assert packs == {frozenset(pack) for pack in expected}, (source, packs)
     assert queries == [(kind, frozenset(pack)) for kind, pack in expected_queries], (source, queries)
-    print(f"PASS {source}{' (' + passes + ')' if passes else ''}"
-          f"{' fragments=' + str(fragments) if fragments else ''}")
+    suffix = " ".join(f"{name}={value}" for name, value in ir_options.items())
+    print(f"PASS {source}{' (' + suffix + ')' if suffix else ''}")
 
 
 def main():
@@ -86,8 +104,16 @@ def main():
               [("counter",), ("producer::batch",), ("main::batch",), ("main::argv",)])
         check(args.ae, args.clang, args.extapi, work, "duet-source-arity", "duet",
               [("main::x", "main::a"), ("main::y",), ("main::z",)])
+        check(args.ae, args.clang, args.extapi, work, "duet-source-arity", "duet",
+              [("main::x", "main::a"), ("main::y",), ("main::z",)], without_location="a")
         check(args.ae, args.clang, args.extapi, work, "duet-short-circuit", "duet",
               [("main::a", "main::b", "main::c", "main::d"), ("global",)])
+        check(args.ae, args.clang, args.extapi, work, "duet-fields", "duet",
+              [("main::obj.a", "main::x"), ("main::obj.b", "main::y"), ("main::obj",)])
+        check(args.ae, args.clang, args.extapi, work, "duet-disjunction", "duet",
+              [("main::x", "main::y", "main::z")])
+        check(args.ae, args.clang, args.extapi, work, "duet-disjunction", "duet",
+              [("main::x", "main::y", "main::z")], without_source=True)
         abi = ("main::a", "main::b", "main::i")
         check(args.ae, args.clang, args.extapi, work, "impact-a-b-i", "impact",
               [abi, ("main::c",)], [("F", abi), ("Top", ())])

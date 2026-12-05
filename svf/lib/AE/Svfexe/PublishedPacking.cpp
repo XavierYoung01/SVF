@@ -93,7 +93,8 @@ void addAccessQueries(PackingSource& source, const Accesses& accesses)
         {
             ++source.omissions["access_without_resolved_site"];
             if (RelationalOptions::DumpPacks())
-                SVFUtil::outs() << "AE_IMPACT_ACCESS_MISSING " << access.node->getId() << " site=unknown\n";
+                SVFUtil::outs() << "AE_IMPACT_ACCESS_MISSING " << access.node->getId() << " site=unknown"
+                                << " reason=" << (access.gep ? "other" : "library_pointer") << '\n';
             continue;
         }
         if (access.allocation->isConstantByteSize())
@@ -128,7 +129,8 @@ void addAccessQueries(PackingSource& source, const Accesses& accesses)
         {
             if (RelationalOptions::DumpPacks())
                 SVFUtil::outs() << "AE_IMPACT_ACCESS_MISSING " << access.node->getId()
-                                << " site=" << access.allocation->getId() << '\n';
+                                << " site=" << access.allocation->getId()
+                                << " reason=" << (!size ? "no_extent" : "no_offset_expression") << '\n';
             continue;
         }
         const auto& context = std::get<6>(key);
