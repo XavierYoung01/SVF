@@ -1471,6 +1471,30 @@ void FullSparseRelationalAbstractInterpretation::postCheck()
             continue;
         }
         current_ = nullptr;
+        // Re-execution overwrites this node's Box state and memory support;
+        // restore them after the check, so later nodes read fixpoint inputs.
+        struct Restore
+        {
+            FullSparseRelationalAbstractInterpretation& self;
+            const ICFGNode* node;
+            std::optional<State> trace;
+            std::optional<NodeBS> defined, support;
+            ~Restore()
+            {
+                if (trace) self.abstractTrace_.insert_or_assign(node, std::move(*trace));
+                else self.abstractTrace_.erase(node);
+                if (defined) self.definedValues_.insert_or_assign(node, std::move(*defined));
+                else self.definedValues_.erase(node);
+                if (support) self.memorySupport().insert_or_assign(node, std::move(*support));
+                else self.memorySupport().erase(node);
+            }
+        } restore{*this, node, {}, {}, {}};
+        if (const auto t = abstractTrace_.find(node); t != abstractTrace_.end())
+            restore.trace = t->second;
+        if (const auto d = definedValues_.find(node); d != definedValues_.end())
+            restore.defined = d->second;
+        if (const auto m = memorySupport().find(node); m != memorySupport().end())
+            restore.support = m->second;
         if (!mergeStatesFromPredecessors(node))
             continue;
         ++nodes;
