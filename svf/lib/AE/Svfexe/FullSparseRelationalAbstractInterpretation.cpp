@@ -774,6 +774,8 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
             addDetector(std::make_unique<BufOverflowDetector>());
         if (Options::NullDerefCheck())
             addDetector(std::make_unique<NullptrDerefDetector>());
+        for (auto& detector : detectors)
+            detector->silenceFindings();
     }
     const bool observeAccesses = RelationalOptions::AllocSize() && Options::BufferOverflowCheck();
     if (observeAccesses)

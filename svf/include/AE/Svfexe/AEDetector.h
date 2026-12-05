@@ -96,6 +96,9 @@ public:
      */
     virtual void reportBug() = 0;
 
+    /// Keep detector transfer effects in a preliminary solve without emitting alarms.
+    void silenceFindings() { reportFindings_ = false; }
+
     /**
      * @brief Get the kind of the detector.
      * @return The kind of the detector.
@@ -106,7 +109,8 @@ public:
     }
 
 protected:
-    DetectorKind kind; ///< The kind of the detector.
+    DetectorKind kind;
+    bool reportFindings_ = true; ///< The kind of the detector.
 };
 
 /**
@@ -250,7 +254,7 @@ public:
     void addBugToReporter(const ICFGNode* node, const BufferOverflowInfo& info,
                           const SVFStmt* stmt = nullptr)
     {
-        if (observer_)
+        if (observer_ || !reportFindings_)
             return;
         QueryLedger::instance().alarm(node, stmt, "buffer-overflow");
 
@@ -384,6 +388,8 @@ public:
     */
     void addBugToReporter(const ICFGNode* node, const SVFStmt* stmt = nullptr)
     {
+        if (!reportFindings_)
+            return;
         QueryLedger::instance().alarm(node, stmt, "null-dereference");
         GenericBug::EventStack eventStack;
         SVFBugEvent sourceInstEvent(SVFBugEvent::EventType::SourceInst, node);
