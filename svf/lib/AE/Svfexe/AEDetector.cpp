@@ -126,7 +126,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                             if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
                             {
                                 const auto bounds = ae.getAllocaInstByteSize(addrStmt);
-                                size = bounds.lowerBound; // T-112: a run-time size can be as small as the lower bound
+                                size = bounds.upperBound;
                                 lower = bounds.lowerBound;
                                 knownSize = true;
                                 allocation = addrStmt;
@@ -141,11 +141,11 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     }
                     // Calculate access offset and check for potential overflow
                     Interval accessOffset = accessOffsetForObject(*this, object, gepOffset);
-                    if (std::getenv("AE_RELATIONAL_SIZE_DEBUG") && upperAtLeast(accessOffset, size))
+                    if (std::getenv("AE_RELATIONAL_SIZE_DEBUG") && upperAtLeast(accessOffset, lower))
                         SVFUtil::errs() << "AE_SIZE_CAND gep=" << gep->getEdgeID() << " node=" << node->getId()
                                         << " alloc=" << (allocation ? 1 : 0) << " base=" << SVFUtil::isa<BaseObjVar>(object)
                                         << " size=" << size << " off=" << accessOffset.toString() << '\n';
-                    if (upperAtLeast(accessOffset, size) &&
+                    if (upperAtLeast(accessOffset, lower) &&
                             !(allocation && SVFUtil::isa<BaseObjVar>(object) &&
                               ae.relationalOffsetBelowSize(gep, allocation, node)))
                     {
@@ -550,7 +550,7 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Inter
                 if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
                 {
                     const auto bounds = ae.getAllocaInstByteSize(addrStmt);
-                    size = bounds.lowerBound; // T-112: a run-time size can be as small as the lower bound
+                    size = bounds.upperBound;
                     lower = bounds.lowerBound;
                 }
             }
@@ -569,7 +569,7 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Inter
         }
 
         // if the offset is greater than the size, return false
-        if (upperAtLeast(offset, size))
+        if (upperAtLeast(offset, lower))
         {
             if (info) *info = {Interval::closed(Rational(lower), Rational(size)), offset};
             return false;
