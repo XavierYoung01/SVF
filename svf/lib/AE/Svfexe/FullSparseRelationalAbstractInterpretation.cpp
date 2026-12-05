@@ -394,14 +394,6 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
         }
         return demandOf(qs, {});
     });
-    if (RelationalOptions::IntegratedReuse() && kept.empty())
-    {
-        // Reuse: with no kept pack, pass 2 would repeat the Box pass exactly,
-        // so nothing is forced and every query keeps its pass-1 outcome.
-        SVFUtil::outs() << "AE_RELATIONAL_REUSE_NO_PACKS queries=" << demandedQueries_.size() << '\n';
-        demandedQueries_.clear();
-        demandedKeys_.clear();
-    }
     return kept;
 }
 
@@ -793,108 +785,115 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
             resetPackState();
             buildPackSSA();
         }
-        // Functions holding a demanded query, and their transitive callers,
-        // re-run in every context in pass 2, so each demanded query is seen
-        // again in all its contexts before its pass-1 outcome may be replaced.
-        std::vector<const FunObjVar*> pending;
-        for (const auto& [nodeId, statementId] : demandedQueries_)
-            if (const FunObjVar* fun = icfg->getICFGNode(nodeId)->getFun())
-                pending.push_back(fun);
-        while (!pending.empty())
-        {
-            const FunObjVar* fun = pending.back();
-            pending.pop_back();
-            if (!forcedFunctions_.insert(fun).second)
-                continue;
-            if (const ICFGNode* entry = icfg->getFunEntryICFGNode(fun))
-                for (const ICFGEdge* edge : entry->getInEdges())
-                    if (const FunObjVar* caller = edge->getSrcNode()->getFun())
-                        pending.push_back(caller);
-        }
-        QueryLedger::instance().beginPass(demandedKeys_);
-        // Forced functions restart from bottom, as in the eager run: a cycle
-        // whose head already holds the pass-1 fixpoint would otherwise count
-        // as converged before the packs (and the Box values they reduce) grow.
-        // Without reuse, pass 2 memoizes nothing from pass 1 (T-113). With
-        // reuse, the pass-1 inputs stay: they are keyed by call context.
-        if (!RelationalOptions::IntegratedReuse())
-        {
-            preIterationInputs_.clear();
-            lastExecutedContexts_.clear();
-        }
-        std::size_t forgotten = 0;
-        if (RelationalOptions::IntegratedReuse())
-        {
-            // Component node sets of the forced functions (a cycle: all its
-            // nodes, nested cycles included), and the demanded query nodes.
-            for (const auto& [nodeId, statementId] : demandedQueries_)
-                demandNodes_.insert(icfg->getICFGNode(nodeId));
-            std::function<void(const ICFGWTOComp*, std::vector<const ICFGNode*>&)> collect =
-                [&](const ICFGWTOComp* comp, std::vector<const ICFGNode*>& into)
-            {
-                if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
-                {
-                    into.push_back(single->getICFGNode());
-                    componentNodes_[single->getICFGNode()] = {single->getICFGNode()};
-                    return;
-                }
-                const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(comp);
-                std::vector<const ICFGNode*> nodes{cycle->head()->getICFGNode()};
-                for (const ICFGWTOComp* child : cycle->getWTOComponents())
-                    collect(child, nodes);
-                into.insert(into.end(), nodes.begin(), nodes.end());
-                componentNodes_[cycle->head()->getICFGNode()] = std::move(nodes);
-            };
-            for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
-                if (forcedFunctions_.count(fun))
-                {
-                    std::vector<const ICFGNode*> all;
-                    for (const ICFGWTOComp* comp : wto->getWTOComponents())
-                        collect(comp, all);
-                }
-            // Set the pass-1 states aside: a node pass 2 never reaches must not
-            // keep its pass-1 state (as in the eager run); the pass-1 memoization
-            // inputs stay, so covered components are skipped and restored.
-            for (const auto& [id, node] : *icfg)
-            {
-                if (!node->getFun() || !forcedFunctions_.count(node->getFun()))
-                    continue;
-                Pass1State saved;
-                if (const auto t = abstractTrace_.find(node); t != abstractTrace_.end())
-                {
-                    saved.trace = std::move(t->second);
-                    abstractTrace_.erase(t);
-                    ++forgotten;
-                }
-                if (const auto d = definedValues_.find(node); d != definedValues_.end())
-                {
-                    saved.defined = std::move(d->second);
-                    definedValues_.erase(d);
-                }
-                if (const auto m = memorySupport().find(node); m != memorySupport().end())
-                {
-                    saved.support = std::move(m->second);
-                    memorySupport().erase(m);
-                }
-                if (saved.trace || saved.defined || saved.support)
-                    pass1States_.emplace(node, std::move(saved));
-            }
-        }
+        // With no kept pack, pass 2 would repeat the Box pass exactly: skip it,
+        // and every query keeps its pass-1 outcome.
+        if (rules_.packs().empty())
+            SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED no_kept_packs=1 pass2_skipped=1 pass1_s=" << pass1 << '\n';
         else
-            for (const auto& [id, node] : *icfg)
+        {
+            // Functions holding a demanded query, and their transitive callers,
+            // re-run in every context in pass 2, so each demanded query is seen
+            // again in all its contexts before its pass-1 outcome may be replaced.
+            std::vector<const FunObjVar*> pending;
+            for (const auto& [nodeId, statementId] : demandedQueries_)
+                if (const FunObjVar* fun = icfg->getICFGNode(nodeId)->getFun())
+                    pending.push_back(fun);
+            while (!pending.empty())
             {
-                if (!node->getFun() || !forcedFunctions_.count(node->getFun()))
+                const FunObjVar* fun = pending.back();
+                pending.pop_back();
+                if (!forcedFunctions_.insert(fun).second)
                     continue;
-                if (abstractTrace_.count(node))
-                    ++forgotten;
-                forgetNode(node);
+                if (const ICFGNode* entry = icfg->getFunEntryICFGNode(fun))
+                    for (const ICFGEdge* edge : entry->getInEdges())
+                        if (const FunObjVar* caller = edge->getSrcNode()->getFun())
+                            pending.push_back(caller);
             }
-        SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED forced_functions=" << forcedFunctions_.size()
-                        << " forgotten_nodes=" << forgotten << '\n';
-        integratedPass2_ = true;
-        Base::runOnModule();
-        SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED pass1_s=" << pass1 << " reuse_cycle_resets=" << reuseResets_
-                        << " reuse_restored_nodes=" << reuseRestored_ << '\n';
+            QueryLedger::instance().beginPass(demandedKeys_);
+            // Forced functions restart from bottom, as in the eager run: a cycle
+            // whose head already holds the pass-1 fixpoint would otherwise count
+            // as converged before the packs (and the Box values they reduce) grow.
+            // Without reuse, pass 2 memoizes nothing from pass 1 (T-113). With
+            // reuse, the pass-1 inputs stay: they are keyed by call context.
+            if (!RelationalOptions::IntegratedReuse())
+            {
+                preIterationInputs_.clear();
+                lastExecutedContexts_.clear();
+            }
+            std::size_t forgotten = 0;
+            if (RelationalOptions::IntegratedReuse())
+            {
+                // Component node sets of the forced functions (a cycle: all its
+                // nodes, nested cycles included), and the demanded query nodes.
+                for (const auto& [nodeId, statementId] : demandedQueries_)
+                    demandNodes_.insert(icfg->getICFGNode(nodeId));
+                std::function<void(const ICFGWTOComp*, std::vector<const ICFGNode*>&)> collect =
+                    [&](const ICFGWTOComp* comp, std::vector<const ICFGNode*>& into)
+                {
+                    if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
+                    {
+                        into.push_back(single->getICFGNode());
+                        componentNodes_[single->getICFGNode()] = {single->getICFGNode()};
+                        return;
+                    }
+                    const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(comp);
+                    std::vector<const ICFGNode*> nodes{cycle->head()->getICFGNode()};
+                    for (const ICFGWTOComp* child : cycle->getWTOComponents())
+                        collect(child, nodes);
+                    into.insert(into.end(), nodes.begin(), nodes.end());
+                    componentNodes_[cycle->head()->getICFGNode()] = std::move(nodes);
+                };
+                for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+                    if (forcedFunctions_.count(fun))
+                    {
+                        std::vector<const ICFGNode*> all;
+                        for (const ICFGWTOComp* comp : wto->getWTOComponents())
+                            collect(comp, all);
+                    }
+                // Set the pass-1 states aside: a node pass 2 never reaches must not
+                // keep its pass-1 state (as in the eager run); the pass-1 memoization
+                // inputs stay, so covered components are skipped and restored.
+                for (const auto& [id, node] : *icfg)
+                {
+                    if (!node->getFun() || !forcedFunctions_.count(node->getFun()))
+                        continue;
+                    Pass1State saved;
+                    if (const auto t = abstractTrace_.find(node); t != abstractTrace_.end())
+                    {
+                        saved.trace = std::move(t->second);
+                        abstractTrace_.erase(t);
+                        ++forgotten;
+                    }
+                    if (const auto d = definedValues_.find(node); d != definedValues_.end())
+                    {
+                        saved.defined = std::move(d->second);
+                        definedValues_.erase(d);
+                    }
+                    if (const auto m = memorySupport().find(node); m != memorySupport().end())
+                    {
+                        saved.support = std::move(m->second);
+                        memorySupport().erase(m);
+                    }
+                    if (saved.trace || saved.defined || saved.support)
+                        pass1States_.emplace(node, std::move(saved));
+                }
+            }
+            else
+                for (const auto& [id, node] : *icfg)
+                {
+                    if (!node->getFun() || !forcedFunctions_.count(node->getFun()))
+                        continue;
+                    if (abstractTrace_.count(node))
+                        ++forgotten;
+                    forgetNode(node);
+                }
+            SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED forced_functions=" << forcedFunctions_.size()
+                            << " forgotten_nodes=" << forgotten << '\n';
+            integratedPass2_ = true;
+            Base::runOnModule();
+            SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED pass1_s=" << pass1 << " reuse_cycle_resets=" << reuseResets_
+                            << " reuse_restored_nodes=" << reuseRestored_ << '\n';
+        }
     }
     else
     {
