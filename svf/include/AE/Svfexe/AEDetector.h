@@ -27,6 +27,7 @@
 //
 #pragma once
 #include "AE/Svfexe/QueryLedger.h"
+#include <functional>
 #include <Graphs/PAG.h>
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/NumericalDomain.h"
@@ -120,6 +121,25 @@ public:
         Interval bufferSize = Interval::singleton(Rational(0));
         Interval accessOffset = Interval::singleton(Rational(0));
     };
+
+    struct RangeObservation
+    {
+        const ICFGNode* node;
+        const GepStmt* gep;
+        const SVFVar* pointer;
+        const SVFVar* count;
+        const BaseObjVar* allocation;
+        const AddrStmt* address;
+        Interval baseOffset;
+        Interval relativeLastByte;
+    };
+    using RangeObserver = std::function<void(const RangeObservation&)>;
+    BufOverflowDetector(AbstractInterpretation& analysis, RangeObserver observer)
+        : BufOverflowDetector()
+    {
+        analysis_ = &analysis;
+        observer_ = std::move(observer);
+    }
 
     /**
      * @brief Constructor initializes the detector kind to BUF_OVERFLOW and sets up external API buffer overflow rules.
@@ -228,6 +248,8 @@ public:
     void addBugToReporter(const ICFGNode* node, const BufferOverflowInfo& info,
                           const SVFStmt* stmt = nullptr)
     {
+        if (observer_)
+            return;
         QueryLedger::instance().alarm(node, stmt, "buffer-overflow");
 
         GenericBug::EventStack eventStack;
@@ -293,7 +315,8 @@ public:
      * @return True if the memory access is safe, false otherwise.
      */
     bool canSafelyAccessMemory(const ValVar *value, const Interval &len,
-                               const ICFGNode* node, BufferOverflowInfo* info = nullptr);
+                               const ICFGNode* node, BufferOverflowInfo* info = nullptr,
+                               const SVFVar* count = nullptr);
 
 private:
     /**
@@ -311,6 +334,9 @@ private:
     bool detectStrcpy(const CallICFGNode *call, BufferOverflowInfo& info);
 
 private:
+    AbstractInterpretation& analysis() const;
+    AbstractInterpretation* analysis_ = nullptr;
+    RangeObserver observer_;
     Map<const GepObjVar*, Interval> gepObjOffsetFromBase; ///< Maps GEP objects to their offsets from the base.
     Map<std::string, std::vector<std::pair<u32_t, u32_t>>> extAPIBufOverflowCheckRules; ///< Rules for checking buffer overflows in external APIs.
     Set<std::string> bugLoc; ///< Set of locations where bugs have been reported.

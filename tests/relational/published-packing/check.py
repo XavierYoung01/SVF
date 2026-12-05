@@ -15,21 +15,42 @@ def pack_names(fields):
     return frozenset(field.rsplit("#", 1)[0] for field in fields)
 
 
-def check(ae, clang, extapi, work, source, policy, expected, expected_queries=()):
-    input_file = work / f"{source}.bc"
-    subprocess.run([clang, "-g", "-O0", "-S", "-emit-llvm", str(HERE / f"{source}.c"),
-                    "-o", str(input_file)], check=True)
+def run_input(ae, clang, extapi, work, source, policy, options=(), passes="", fragment_bits=None):
+    label = f"{source}-{passes}" if passes else source
+    if fragment_bits:
+        label += f"-fragment{fragment_bits}"
+    input_file = work / f"{label}.ll"
+    subprocess.run([clang, "-g", "-O0", "-Xclang", "-disable-O0-optnone", "-S", "-emit-llvm",
+                    str(HERE / f"{source}.c"), "-o", str(input_file)], check=True)
+    if passes:
+        optimized = work / f"{label}-opt.ll"
+        subprocess.run([str(Path(clang).with_name("opt")), "-S", f"-passes={passes}", str(input_file),
+                        "-o", str(optimized)], check=True)
+        input_file = optimized
+    if fragment_bits:
+        ir = input_file.read_text()
+        variable = re.search(r'^!(\d+) = !DILocalVariable\(name: "b",', ir, re.M)[1]
+        ir, changed = re.subn(rf"(#dbg_value\([^\n]*, !{variable}, )!DIExpression\(\)",
+                              rf"\g<1>!DIExpression(DW_OP_LLVM_fragment, 0, {fragment_bits})", ir)
+        assert changed, ir
+        input_file.write_text(ir)
     run = subprocess.run([ae, "-stat=false", "-ae-sparsity=sparse", "-ae-relational",
                           f"-ae-relational-packing={policy}", "-ae-dump-packs",
-                          "-ae-relational-post", f"-extapi={extapi}", str(input_file)],
+                          "-ae-relational-post", f"-extapi={extapi}", *options, str(input_file)],
                          capture_output=True, text=True)
-    (work / f"{source}.out").write_text(run.stdout)
-    (work / f"{source}.err").write_text(run.stderr)
+    (work / f"{label}.out").write_text(run.stdout)
+    (work / f"{label}.err").write_text(run.stderr)
     if run.returncode:
         raise RuntimeError(f"{source} exited {run.returncode}\n{run.stderr}\n{run.stdout}")
+    assert re.search(r"^AE_RELATIONAL_POST .*\bfailed=0\b", run.stdout, re.M), (source, run.stdout)
+    return run.stdout
+
+
+def check(ae, clang, extapi, work, source, policy, expected, expected_queries=(), passes="", fragment_bits=None):
+    stdout = run_input(ae, clang, extapi, work, source, policy, passes=passes, fragment_bits=fragment_bits)
     packs = set()
     queries = []
-    for line in run.stdout.splitlines():
+    for line in stdout.splitlines():
         if line.startswith("AE_RELATIONAL_SOURCE_PACK "):
             packs.add(pack_names(line.split(": ", 1)[1].split()))
         if line.startswith("AE_IMPACT_QUERY "):
@@ -37,8 +58,8 @@ def check(ae, clang, extapi, work, source, policy, expected, expected_queries=()
             queries.append((finite, pack_names(names)))
     assert packs == {frozenset(pack) for pack in expected}, (source, packs)
     assert queries == [(kind, frozenset(pack)) for kind, pack in expected_queries], (source, queries)
-    assert re.search(r"^AE_RELATIONAL_POST .*\bfailed=0\b", run.stdout, re.M), (source, run.stdout)
-    print(f"PASS {source}")
+    print(f"PASS {source}{' (' + passes + ')' if passes else ''}"
+          f"{' fragment=' + str(fragment_bits) if fragment_bits else ''}")
 
 
 def main():
@@ -61,10 +82,42 @@ def main():
         abi = ("main::a", "main::b", "main::i")
         check(args.ae, args.clang, args.extapi, work, "impact-a-b-i", "impact",
               [abi, ("main::c",)], [("F", abi), ("Top", ())])
+        check(args.ae, args.clang, args.extapi, work, "impact-a-b-i", "impact",
+              [abi, ("main::c",)], [("F", abi), ("Top", ())], passes="mem2reg")
+        partial = run_input(args.ae, args.clang, args.extapi, work, "impact-a-b-i", "impact",
+                            passes="mem2reg", fragment_bits=16)
+        assert re.search(r"^AE_PACKING_SOURCE_OMISSION partial_or_computed_debug_value=1$", partial, re.M), partial
+        assert re.search(r"^AE_RELATIONAL_SOURCE_PACK \d+: main::b#\d+$", partial, re.M), partial
+        print("PASS impact-a-b-i (partial fragment preserves b's identity and havocs its value)")
+        check(args.ae, args.clang, args.extapi, work, "impact-unsigned", "impact",
+              [abi], [("F", abi)], passes="mem2reg")
+        check(args.ae, args.clang, args.extapi, work, "impact-havoc", "impact",
+              [abi], [("F", abi), ("Top", ()), ("F", abi), ("Top", ())])
+        conditional = ("main::b", "main::x", "main::w", "main::y")
+        check(args.ae, args.clang, args.extapi, work, "impact-conditional", "impact",
+              [conditional, ("main::z",)], [("F", conditional), ("Top", ())], passes="mem2reg,simplifycfg")
         ab = ("main::a", "main::b")
         bc = ("main::b", "main::c")
         check(args.ae, args.clang, args.extapi, work, "impact-overlap", "impact",
               [ab, bc], [("F", ab), ("F", bc)])
+        xy = ("main::x", "main::y", "successor::value")
+        uv = ("main::u", "main::v", "successor::value")
+        check(args.ae, args.clang, args.extapi, work, "impact-calls", "impact",
+              [xy, uv], [("F", xy), ("F", uv)])
+        inline_xy = ("main::x", "main::y", "main::value1")
+        inline_uv = ("main::u", "main::v", "main::value2")
+        check(args.ae, args.clang, args.extapi, work, "impact-calls-inlined", "impact",
+              [inline_xy, inline_uv], [("F", inline_xy), ("F", inline_uv)])
+        stdout = run_input(args.ae, args.clang, args.extapi, work, "impact-heap", "impact",
+                           ["-ae-alloc-size", "-overflow=true"])
+        sizes = {}
+        for node, site, kind in re.findall(r"^AE_IMPACT_ACCESS (\d+) site=(\d+) kind=(\w+)$", stdout, re.M):
+            sizes.setdefault((node, kind), set()).add(site)
+        assert any(kind == "gep" and len(sites) == 2 for (_, kind), sites in sizes.items()), sizes
+        assert any(kind == "count" and len(sites) == 2 for (_, kind), sites in sizes.items()), sizes
+        assert any(kind == "string" and len(sites) == 2 for (_, kind), sites in sizes.items()), sizes
+        assert len(re.findall(r"^AE_RELATIONAL_SOURCE_PACK .* Size\(o\d+\)", stdout, re.M)) == 2, stdout
+        print("PASS impact-heap")
 
 
 if __name__ == "__main__":

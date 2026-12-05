@@ -233,6 +233,8 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
     }
     // A numeric operand that is a comparison result or a cast (svf_assert(x == y)
     // reads the comparison) demands the values compared or cast.
+    std::set<Variable> demand;
+    auto* pointerAnalysis = preAnalysis->getPointerAnalysis();
     std::vector<const SVFVar*> numeric(values.begin(), values.end());
     std::set<const SVFVar*> walked;
     while (!numeric.empty())
@@ -249,6 +251,30 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
                     sources.push_back(source);
             else if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(definition))
                 sources.push_back(copy->getRHSVar());
+            else if (RelationalOptions::usesPublishedPacking())
+            {
+                if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(definition))
+                {
+                    const auto& targets = pointerAnalysis->getPts(load->getRHSVar()->getId());
+                    if (targets.empty() || targets.test(PAG::BlackHole))
+                    {
+                        for (const auto& pack : packs)
+                            for (Variable coordinate : pack)
+                                if (!adapter_.value(coordinate))
+                                    demand.insert(coordinate);
+                    }
+                    else
+                        for (NodeID target : targets)
+                            if (const auto* object = svfir->getObjVar(target))
+                                demand.insert(adapter_.contentVariable(*object));
+                }
+                else if (const auto* expr = SVFUtil::dyn_cast<MultiOpndStmt>(definition))
+                    sources.insert(sources.end(), expr->getOpndVars().begin(), expr->getOpndVars().end());
+                else if (const auto* unary = SVFUtil::dyn_cast<UnaryOPStmt>(definition))
+                    sources.push_back(unary->getOpVar());
+                else if (const auto* ret = SVFUtil::dyn_cast<RetPE>(definition))
+                    sources.push_back(ret->getRHSVar());
+            }
             for (const SVFVar* source : sources)
             {
                 const auto* value = source ? SVFUtil::dyn_cast<ValVar>(source) : nullptr;
@@ -259,7 +285,6 @@ RelationPacking FullSparseRelationalAbstractInterpretation::demandedPacks(Relati
             }
         }
     }
-    std::set<Variable> demand;
     for (const SVFVar* v : values)
         if (const auto* value = SVFUtil::dyn_cast<ValVar>(v))
             if (adapter_.contains(*value))
@@ -1527,29 +1552,45 @@ bool FullSparseRelationalAbstractInterpretation::relationalOffsetBelowSize(const
         return reject("sizevar");
     if (onCycle(address->getICFGNode()))
         return reject("cycle");
-    const auto& pairs = gep->getOffsetVarAndGepTypePairVec();
-    if (pairs.size() != 1 || !SVFUtil::isa<SVFPointerType>(pairs.front().second))
-        return reject("pairs");
-    const ValVar* index = pairs.front().first;
-    if (!index || !adapter_.contains(*index) ||
-            gep->getAccessPath().gepSrcPointeeType()->getByteSize() != 1)
-        return reject("index/elem");
-    const Variable i = adapter_.variable(*index);
     const Variable n = adapter_.variable(*size);
-    const auto p = rules_.packOf(i);
-    if (!p || rules_.packOf(n) != p)
-        return reject(!p ? "index-unpacked" : "different-packs");
-    const OctagonDomain* pack = readPack(node, *p);
-    if (!pack || pack->isBottom())
-        return reject("nopack");
-    LinearExpression difference(i);
-    difference = difference - LinearExpression(n);
-    const Interval bound = pack->bound(difference);
-    const bool proved = bound.upper().isFinite() && bound.upper().value() <= Rational(-1);
-    if (std::getenv("AE_RELATIONAL_SIZE_DEBUG"))
-        SVFUtil::errs() << "AE_SIZE gep=" << gep->getEdgeID() << " node=" << node->getId() << " index=" << index->getId()
-                        << " size=" << size->getId() << " bound=" << bound.toString() << " proved=" << proved << '\n';
-    return proved;
+    std::vector<LinearExpression> offsets;
+    if (packingSource_)
+    {
+        const auto found = packingSource_->byteOffsets.find(gep);
+        if (found != packingSource_->byteOffsets.end())
+            offsets.push_back(found->second);
+    }
+    const auto& pairs = gep->getOffsetVarAndGepTypePairVec();
+    if (pairs.size() == 1 && SVFUtil::isa<SVFPointerType>(pairs.front().second) &&
+            gep->getAccessPath().gepSrcPointeeType()->getByteSize() == 1)
+    {
+        const ValVar* index = pairs.front().first;
+        if (index && adapter_.contains(*index))
+            offsets.emplace_back(adapter_.variable(*index));
+    }
+    for (const auto member : rules_.packsOf(n))
+    {
+        const OctagonDomain* pack = readPack(node, member);
+        if (!pack || pack->isBottom())
+            continue;
+        for (const auto& offset : offsets)
+        {
+            if (!std::all_of(offset.terms().begin(), offset.terms().end(), [&](const auto& term)
+            {
+                return rules_.contains(term.first, member);
+            }))
+                continue;
+            const Interval bound = pack->bound(offset - LinearExpression(n));
+            const bool proved = bound.upper().isFinite() && bound.upper().value() <= Rational(-1);
+            if (dbg)
+                SVFUtil::errs() << "AE_SIZE gep=" << gep->getEdgeID() << " node=" << node->getId()
+                                << " size=" << size->getId() << " bound=" << bound.toString()
+                                << " proved=" << proved << '\n';
+            if (proved)
+                return true;
+        }
+    }
+    return reject("no-pack-bound");
 }
 
 bool FullSparseRelationalAbstractInterpretation::onCycle(const ICFGNode* start)

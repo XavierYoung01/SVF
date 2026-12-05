@@ -32,10 +32,9 @@ AbstractInterpretation* SVF::makeRelationalInterpretation()
         std::exit(2);
     }
     if (RelationalOptions::usesPublishedPacking() &&
-            (RelationalOptions::DuetPackWidth.isSet() || RelationalOptions::Integrated() ||
-             !RelationalOptions::Demand().empty()))
+            (RelationalOptions::DuetPackWidth.isSet() || !RelationalOptions::Demand().empty()))
     {
-        SVFUtil::errs() << "ae: width and demand options require -ae-relational-packing=legacy-duet-capped\n";
+        SVFUtil::errs() << "ae: width and external demand-ledger options require -ae-relational-packing=legacy-duet-capped\n";
         std::exit(2);
     }
     if (policy == RelationalPackingPolicy::Impact && Options::AESparsity() != AbstractInterpretation::Sparse)

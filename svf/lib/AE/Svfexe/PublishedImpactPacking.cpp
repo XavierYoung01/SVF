@@ -4,10 +4,13 @@
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/ICFG.h"
+#include "Graphs/PAG.h"
 #include "SVFValues/SVFStatements.h"
 #include "Util/SVFUtil.h"
+#include <algorithm>
 #include <deque>
 #include <tuple>
+#include <limits>
 
 using namespace SVF;
 
@@ -51,13 +54,18 @@ public:
 
     void assume(const PackingSource::Guard& guard)
     {
-        for (const auto& inequality : guard.bounds)
-            if (const auto edge = bound(inequality))
-            {
-                const Dependencies endpoints{edge->first.first, edge->second.first};
-                add(*edge, endpoints);
-                add({opposite(edge->second), opposite(edge->first)}, endpoints);
-            }
+        const auto transfer = [&](const auto& bounds)
+        {
+            for (const auto& inequality : bounds)
+                if (const auto edge = bound(inequality))
+                {
+                    const Dependencies endpoints{edge->first.first, edge->second.first};
+                    add(*edge, endpoints);
+                    add({opposite(edge->second), opposite(edge->first)}, endpoints);
+                }
+        };
+        transfer(guard.bounds);
+        transfer(guard.unsignedBounds);
     }
 
     void assign(Variable target, const std::optional<LinearExpression>& expression)
@@ -193,99 +201,257 @@ RelationPacking SVF::publishedImpactPacking(const PackingSource& source, ICFG& c
     for (const auto& [variable, symbol] : source.symbols)
         if (symbol.integer && variable.role() == Variable::Role::ObjectContent)
             objectVariables.emplace(variable.id(), variable);
-    std::map<const ICFGNode*, FiniteBounds> input;
-    std::deque<const ICFGNode*> pending;
-    std::set<const ICFGNode*> queued;
-    const auto propagate = [&](const ICFGNode* node, const FiniteBounds& value)
+    using Callers = std::vector<const CallICFGNode*>;
+    using Point = std::pair<const ICFGNode*, Callers>;
+    std::map<Point, FiniteBounds> input;
+    std::deque<Point> pending;
+    std::set<Point> queued;
+    const auto propagate = [&](Point point, const FiniteBounds& value)
     {
-        const auto [state, first] = input.emplace(node, value);
-        if ((first || state->second.join(value)) && queued.insert(node).second)
-            pending.push_back(node);
+        const auto [state, first] = input.emplace(point, value);
+        if ((first || state->second.join(value)) && queued.insert(point).second)
+            pending.push_back(std::move(point));
     };
     const auto* global = cfg.getGlobalICFGNode();
-    propagate(global, FiniteBounds{});
+    propagate({global, {}}, FiniteBounds{});
     auto roots = intervals.collectProgEntryFuns();
     std::vector<const ICFGNode*> entryNodes;
     while (!roots.empty())
         entryNodes.push_back(cfg.getFunEntryICFGNode(roots.pop()));
 
+    const auto numeric = [&](Variable v)
+    {
+        const auto found = source.symbols.find(v);
+        return found == source.symbols.end() ? source.callValues.count(v) != 0 : found->second.integer;
+    };
+    const auto apply = [&](FiniteBounds& state, const std::vector<PackingSource::Assignment>& assignments)
+    {
+        for (const auto& assignment : assignments)
+        {
+            if (!assignment.alternatives.empty())
+            {
+                const auto previous = state;
+                std::optional<FiniteBounds> joined;
+                for (const auto& expression : assignment.alternatives)
+                {
+                    auto alternative = previous;
+                    for (const auto target : assignment.modified)
+                        if (numeric(target))
+                            alternative.assign(target, expression);
+                    if (joined)
+                        joined->join(alternative);
+                    else
+                        joined = std::move(alternative);
+                }
+                if (assignment.weak)
+                    joined->join(previous);
+                state = std::move(*joined);
+                continue;
+            }
+            if (!assignment.weak)
+            {
+                for (Variable target : assignment.modified)
+                    if (numeric(target))
+                        state.assign(target, assignment.expression);
+                continue;
+            }
+            // Join each possible single-target store, including identity for
+            // targets whose concrete abstract location was not updated.
+            const FiniteBounds previous = state;
+            for (Variable target : assignment.modified)
+                if (numeric(target))
+                {
+                    FiniteBounds alternative = previous;
+                    alternative.assign(target, assignment.expression);
+                    state.join(alternative);
+                }
+        }
+    };
+
+    const auto applyPhis = [&](FiniteBounds& state, const std::vector<PackingSource::Assignment>& assignments)
+    {
+        if (assignments.size() == 1)
+        {
+            apply(state, assignments);
+            return;
+        }
+        std::uint64_t scratch = 1;
+        for (const auto& [variable, symbol] : source.symbols)
+            scratch = std::max(scratch, std::uint64_t(variable.id()) + 1);
+        for (const Variable variable : source.callValues)
+            scratch = std::max(scratch, std::uint64_t(variable.id()) + 1);
+        std::vector<std::pair<Variable, Variable>> copies;
+        for (const auto& assignment : assignments)
+            for (const Variable target : assignment.modified)
+                if (numeric(target))
+                {
+                    assert(scratch <= std::numeric_limits<NodeID>::max() && "phi coordinate overflow");
+                    const Variable before(static_cast<NodeID>(scratch++));
+                    state.assign(before, assignment.expression);
+                    copies.emplace_back(target, before);
+                }
+        for (const auto& [target, before] : copies)
+            state.assign(target, LinearExpression(before));
+        for (const auto& [target, before] : copies)
+            state.assign(before, std::nullopt);
+    };
+
+    const auto havocTargets = [&](FiniteBounds& output, const AddressSet& targets)
+    {
+        const auto* pag = PAG::getPAG();
+        bool unknown = targets.hasUnknownObject() || !targets.isFinite() || targets.isBottom();
+        for (Location target : targets)
+            if (!target.isNull() && pag->isNullOrBlkObj(target.id()))
+                unknown = true;
+        if (unknown)
+        {
+            for (const auto& [variable, symbol] : source.symbols)
+                if (symbol.integer)
+                    output.assign(variable, std::nullopt);
+            for (Variable transport : source.callValues)
+                output.assign(transport, std::nullopt);
+            return;
+        }
+        for (Location target : targets)
+        {
+            const auto found = objectVariables.find(target.id());
+            if (!target.isNull() && found != objectVariables.end())
+                output.assign(found->second, std::nullopt);
+        }
+    };
+
     while (!pending.empty())
     {
-        const ICFGNode* node = pending.front();
+        Point point = std::move(pending.front());
         pending.pop_front();
-        queued.erase(node);
-        FiniteBounds output = input.at(node);
+        queued.erase(point);
+        const auto& [node, context] = point;
+        FiniteBounds output = input.at(point);
+        if (const auto* assignments = find(source.beforeWrites, node))
+            apply(output, *assignments);
         if (const auto* assignments = find(source.writes, node))
-            for (const auto& assignment : *assignments)
-            {
-                if (!assignment.weak)
-                {
-                    for (Variable target : assignment.modified)
-                        if (source.symbols.at(target).integer)
-                            output.assign(target, assignment.expression);
-                    continue;
-                }
-                // The write can affect one of the possible targets. Joining
-                // the simultaneous update with identity misses single writes.
-                const FiniteBounds previous = output;
-                for (Variable target : assignment.modified)
-                    if (source.symbols.at(target).integer)
-                    {
-                        FiniteBounds alternative = previous;
-                        alternative.assign(target, assignment.expression);
-                        output.join(alternative);
-                    }
-            }
+            apply(output, *assignments);
         if (source.unknownWrites.count(node) && intervals.hasAbsState(node))
             for (const auto* stmt : node->getSVFStmts())
                 if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
                 {
-                    const auto targets = intervals.getAddressSet(store->getLHSVar(), node);
-                    if (targets.hasUnknownObject() || !targets.isFinite())
-                    {
-                        for (const auto& [variable, symbol] : source.symbols)
-                            if (symbol.integer)
-                                output.assign(variable, std::nullopt);
-                    }
-                    else
-                        for (const Location target : targets)
-                        {
-                            const auto found = objectVariables.find(target.id());
-                            if (!target.isNull() && found != objectVariables.end())
-                                output.assign(found->second, std::nullopt);
-                        }
+                    havocTargets(output, intervals.getAddressSet(store->getLHSVar(), node));
                 }
+        if (source.externalWrites.count(node) && intervals.hasAbsState(node))
+        {
+            const auto* call = SVFUtil::cast<CallICFGNode>(node);
+            for (const auto& [variable, symbol] : source.symbols)
+                if (symbol.integer && symbol.global)
+                    output.assign(variable, std::nullopt);
+            for (const auto* parameter : call->getActualParms())
+                if (parameter->isPointer())
+                    havocTargets(output, intervals.getAddressSet(parameter, node));
+        }
         if (const auto* guard = find(source.nodeGuards, node))
             output.assume(*guard);
         if (node == global)
             for (const auto* entry : entryNodes)
-                propagate(entry, output);
+                propagate({entry, {}}, output);
 
+        const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+        bool entersCallee = false;
+        bool recursiveCall = false;
+        if (call)
+            for (const ICFGEdge* edge : node->getOutEdges())
+                if (edge->isCallCFGEdge() && intervals.getAnalyzedNodes().count(edge->getDstNode()))
+                {
+                    const auto* callee = edge->getDstNode()->getFun();
+                    const auto inContext = std::any_of(context.begin(), context.end(), [&](const auto* caller)
+                    {
+                        return caller->getFun() == callee;
+                    });
+                    if (node->getFun() == callee || inContext)
+                    {
+                        recursiveCall = true;
+                        continue;
+                    }
+                    entersCallee = true;
+                    Callers calleeContext = context;
+                    calleeContext.push_back(call);
+                    FiniteBounds arguments = output;
+                    if (const auto* binding = find(source.callBindings, edge))
+                        apply(arguments, *binding);
+                    propagate({edge->getDstNode(), std::move(calleeContext)}, arguments);
+                }
         for (const ICFGEdge* edge : node->getOutEdges())
         {
             const auto* successor = edge->getDstNode();
-            if (successor != global && !intervals.getAnalyzedNodes().count(successor))
+            if (edge->isCallCFGEdge() || (successor != global && !intervals.getAnalyzedNodes().count(successor)))
                 continue;
-            if (const auto* guard = find(source.edgeGuards, edge))
+            Callers successorContext = context;
+            FiniteBounds next = output;
+            if (const auto* ret = SVFUtil::dyn_cast<RetCFGEdge>(edge))
             {
-                FiniteBounds refined = output;
-                refined.assume(*guard);
-                propagate(successor, refined);
+                if (context.empty() || ret->getCallSite() != context.back())
+                    continue;
+                successorContext.pop_back();
+                if (const auto* binding = find(source.callBindings, edge))
+                    apply(next, *binding);
             }
-            else
-                propagate(successor, output);
+            if (call && successor == call->getRetICFGNode())
+            {
+                if (recursiveCall)
+                {
+                    // The paper inlines the relevant acyclic calls. A
+                    // recursive call without such an expansion has Top effects.
+                    next = FiniteBounds{};
+                }
+                else if (entersCallee)
+                    continue;
+            }
+            if (const auto* guard = find(source.edgeGuards, edge))
+                next.assume(*guard);
+            if (const auto* assignments = find(source.edgeWrites, edge))
+                applyPhis(next, *assignments);
+            propagate({successor, std::move(successorContext)}, next);
         }
     }
 
+    std::set<const ICFGNode*> queried;
+    for (const auto& query : source.queries)
+        queried.insert(query.node);
+    std::map<const ICFGNode*, FiniteBounds> queryValues;
+    for (const auto& [point, state] : input)
+        if (queried.count(point.first))
+        {
+            const auto [found, fresh] = queryValues.emplace(point.first, state);
+            if (!fresh)
+                found->second.join(state);
+        }
+    for (auto& [node, value] : queryValues)
+        if (const auto* assignments = find(source.beforeWrites, node))
+            apply(value, *assignments);
     std::set<std::vector<Variable>> packs;
     std::set<Variable> selected;
     for (const auto& query : source.queries)
     {
-        const auto* state = find(input, query.node);
+        auto local = query.context ? input.find({query.node, *query.context}) : input.end();
+        std::optional<FiniteBounds> contextual;
+        if (local != input.end())
+        {
+            contextual = local->second;
+            if (const auto* assignments = find(source.beforeWrites, query.node))
+                apply(*contextual, *assignments);
+        }
+        const auto* state = query.context ? (contextual ? &*contextual : nullptr)
+                            : find(queryValues, query.node);
         const auto arc = bound(query.expression);
         if (!state || !arc)
             continue;
-        const auto dependencies = state->finite(*arc);
+        auto dependencies = state->finite(*arc);
+        if (dependencies)
+        {
+            for (auto it = dependencies->begin(); it != dependencies->end();)
+                if (!source.symbols.count(*it))
+                    it = dependencies->erase(it);
+                else
+                    ++it;
+        }
         if (RelationalOptions::DumpPacks())
         {
             SVFUtil::outs() << "AE_IMPACT_QUERY " << query.node->getId() << " " << (dependencies ? "F" : "Top");
@@ -294,7 +460,7 @@ RelationPacking SVF::publishedImpactPacking(const PackingSource& source, ICFG& c
                     SVFUtil::outs() << " " << source.symbols.at(variable).name << "#" << variable.id();
             SVFUtil::outs() << '\n';
         }
-        if (dependencies)
+        if (dependencies && !dependencies->empty())
         {
             packs.emplace(dependencies->begin(), dependencies->end());
             selected.insert(dependencies->begin(), dependencies->end());

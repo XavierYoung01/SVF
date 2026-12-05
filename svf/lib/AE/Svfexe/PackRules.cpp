@@ -59,16 +59,20 @@ bool PackRules::contains(Variable variable, std::size_t pack) const
 std::optional<LinearExpression> PackRules::storeExpression(const SVFStmt* stmt, Variable target,
         std::size_t pack) const
 {
-    if (!source_)
-        return operand(SVFUtil::cast<StoreStmt>(stmt)->getRHSVar(), pack);
-    const auto found = source_->writes.find(stmt->getICFGNode());
-    if (found != source_->writes.end())
-        for (const auto& assignment : found->second)
-            if (assignment.modified.count(target) && assignment.expression &&
-                    std::all_of(assignment.expression->terms().begin(), assignment.expression->terms().end(),
-                                [&](const auto& term) { return contains(term.first, pack); }))
-                return assignment.expression;
-    return std::nullopt;
+    if (source_)
+    {
+        const auto found = source_->writes.find(stmt->getICFGNode());
+        if (found != source_->writes.end())
+            for (const auto& assignment : found->second)
+                if (assignment.modified.count(target) && assignment.expression &&
+                        std::all_of(assignment.expression->terms().begin(), assignment.expression->terms().end(),
+                                    [&](const auto& term)
+            {
+                return contains(term.first, pack);
+                }))
+        return assignment.expression;
+    }
+    return operand(SVFUtil::cast<StoreStmt>(stmt)->getRHSVar(), pack);
 }
 
 PackRules::Assumptions PackRules::assumptions(const std::vector<LinearExpression>& bounds) const
@@ -79,8 +83,11 @@ PackRules::Assumptions PackRules::assumptions(const std::vector<LinearExpression
         if (!bound.terms().empty())
             for (const auto pack : packsOf(bound.terms().begin()->first))
                 if (std::all_of(bound.terms().begin(), bound.terms().end(),
-                                [&](const auto& term) { return contains(term.first, pack); }))
-                    result.emplace(pack, lessEqual(bound, zero));
+                                [&](const auto& term)
+            {
+                return contains(term.first, pack);
+                }))
+    result.emplace(pack, lessEqual(bound, zero));
     return result;
 }
 
@@ -151,14 +158,16 @@ std::optional<LinearExpression> PackRules::expression(const SVFStmt* stmt, std::
 
 PackRules::Assumptions PackRules::branch(const IntraCFGEdge* edge) const
 {
+    Assumptions result;
     if (source_)
     {
         const auto found = source_->edgeGuards.find(edge);
-        return found == source_->edgeGuards.end() ? Assumptions{} : assumptions(found->second.bounds);
+        if (found != source_->edgeGuards.end())
+            result = assumptions(found->second.bounds);
     }
     const SVFVar* condition = edge ? edge->getCondition() : nullptr;
     if (!condition)
-        return {};
+        return result;
     const bool taken = edge->getSuccessorCondValue() != 0;
     for (const SVFStmt* definition : condition->getInEdges())
     {
@@ -167,33 +176,42 @@ PackRules::Assumptions PackRules::branch(const IntraCFGEdge* edge) const
             continue;
         const SVFVar* a = cmp->getOpVar(0);
         const SVFVar* b = cmp->getOpVar(1);
-        auto p = packOf(a);
-        if (!p)
-            p = packOf(b);
-        if (!p)
-            return {};
-        const auto ea = operand(a, *p), eb = operand(b, *p);
-        if (!ea || !eb)
-            return {};
-        switch (cmp->getPredicate())
+        const auto& first = packsOf(a);
+        const auto& candidates = first.empty() ? packsOf(b) : first;
+        for (const auto pack : candidates)
         {
-        case CmpStmt::ICMP_EQ:
-            return {{*p, taken ? equal(*ea, *eb) : notEqual(*ea, *eb)}};
-        case CmpStmt::ICMP_NE:
-            return {{*p, taken ? notEqual(*ea, *eb) : equal(*ea, *eb)}};
-        case CmpStmt::ICMP_SLT:
-            return {{*p, taken ? lessThan(*ea, *eb) : greaterEqual(*ea, *eb)}};
-        case CmpStmt::ICMP_SLE:
-            return {{*p, taken ? lessEqual(*ea, *eb) : greaterThan(*ea, *eb)}};
-        case CmpStmt::ICMP_SGT:
-            return {{*p, taken ? greaterThan(*ea, *eb) : lessEqual(*ea, *eb)}};
-        case CmpStmt::ICMP_SGE:
-            return {{*p, taken ? greaterEqual(*ea, *eb) : lessThan(*ea, *eb)}};
-        default:
-            return {}; // unsigned and floating comparisons
+            if (result.count(pack))
+                continue;
+            const auto ea = operand(a, pack), eb = operand(b, pack);
+            if (!ea || !eb)
+                continue;
+            switch (cmp->getPredicate())
+            {
+            case CmpStmt::ICMP_EQ:
+                result.emplace(pack, taken ? equal(*ea, *eb) : notEqual(*ea, *eb));
+                break;
+            case CmpStmt::ICMP_NE:
+                result.emplace(pack, taken ? notEqual(*ea, *eb) : equal(*ea, *eb));
+                break;
+            case CmpStmt::ICMP_SLT:
+                result.emplace(pack, taken ? lessThan(*ea, *eb) : greaterEqual(*ea, *eb));
+                break;
+            case CmpStmt::ICMP_SLE:
+                result.emplace(pack, taken ? lessEqual(*ea, *eb) : greaterThan(*ea, *eb));
+                break;
+            case CmpStmt::ICMP_SGT:
+                result.emplace(pack, taken ? greaterThan(*ea, *eb) : lessEqual(*ea, *eb));
+                break;
+            case CmpStmt::ICMP_SGE:
+                result.emplace(pack, taken ? greaterEqual(*ea, *eb) : lessThan(*ea, *eb));
+                break;
+            default:
+                break; // unsigned and floating comparisons
+            }
         }
+        break;
     }
-    return {};
+    return result;
 }
 
 PackRules::EdgePhis PackRules::edgePhis(const ICFGEdge* edge, const ICFGNode* target) const
