@@ -1124,7 +1124,7 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
     // The same holds whenever there are no packs at all (the integrated Box pass).
     if (!covered && (integratedPass2_ || rules_.packs().empty()) && keys.empty() && !componentDefines(node) &&
             !(integratedPass2_ && forcedFunctions_.count(node->getFun()) &&
-              (!RelationalOptions::IntegratedReuse() || holdsDemand(node))))
+              !RelationalOptions::IntegratedReuse()))
         return input;
     if (covered)
         for (const auto version : keys)
