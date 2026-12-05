@@ -788,7 +788,8 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
         // With no kept pack, pass 2 would repeat the Box pass exactly: skip it,
         // and every query keeps its pass-1 outcome.
         if (rules_.packs().empty())
-            SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED no_kept_packs=1 pass2_skipped=1 pass1_s=" << pass1 << '\n';
+            SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED no_kept_packs=1 pass2_skipped=1 pass1_s=" << pass1
+                            << " traced_nodes=" << abstractTrace_.size() << " icfg_nodes=" << icfg->nodeNum << '\n';
         else
         {
             // Functions holding a demanded query, and their transitive callers,
@@ -820,6 +821,7 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
                 preIterationInputs_.clear();
                 lastExecutedContexts_.clear();
             }
+            const std::size_t tracedNodes = abstractTrace_.size();
             std::size_t forgotten = 0;
             if (RelationalOptions::IntegratedReuse())
             {
@@ -888,7 +890,8 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
                     forgetNode(node);
                 }
             SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED forced_functions=" << forcedFunctions_.size()
-                            << " forgotten_nodes=" << forgotten << '\n';
+                            << " forgotten_nodes=" << forgotten << " traced_nodes=" << tracedNodes
+                            << " icfg_nodes=" << icfg->nodeNum << '\n';
             integratedPass2_ = true;
             Base::runOnModule();
             SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED pass1_s=" << pass1 << " reuse_cycle_resets=" << reuseResets_
