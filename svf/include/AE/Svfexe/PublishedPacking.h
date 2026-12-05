@@ -51,6 +51,20 @@ struct PackingSource
         const ICFGNode* node;
         LinearExpression expression;
         std::optional<std::vector<const CallICFGNode*>> context = std::nullopt;
+        const SVFVar* accessPointer = nullptr;
+        const GepStmt* accessGep = nullptr;
+        std::optional<std::uint32_t> allocation = std::nullopt;
+    };
+    struct ExternalWrite
+    {
+        std::vector<const SVFVar*> pointers;
+        bool unknown = false;
+        bool followPointees = false;
+    };
+    struct OffsetAlternative
+    {
+        std::uint32_t allocation;
+        LinearExpression offset;
     };
 
     std::map<Variable, Symbol> symbols;
@@ -62,15 +76,16 @@ struct PackingSource
     std::map<const ICFGNode*, std::vector<Assignment>> beforeWrites;
     std::map<const ICFGEdge*, std::vector<Assignment>> edgeWrites;
     std::set<const ICFGNode*> unknownWrites;
-    std::set<const ICFGNode*> externalWrites;
+    std::map<const ICFGNode*, ExternalWrite> externalWrites;
     std::map<const ICFGEdge*, std::vector<Assignment>> callBindings;
     std::map<const ICFGNode*, Guard> nodeGuards;
     std::map<const ICFGEdge*, Guard> edgeGuards;
     std::vector<Query> queries;
     std::map<const GepStmt*, LinearExpression> byteOffsets;
     std::map<const ICFGNode*, std::map<const SVFVar*, LinearExpression>> callCounts;
-    std::map<const ICFGNode*, std::map<const SVFVar*, LinearExpression>> baseOffsets;
+    std::map<const ICFGNode*, std::map<const SVFVar*, std::vector<OffsetAlternative>>> baseOffsets;
     std::map<const AddrStmt*, Variable> extents;
+    std::size_t recoveredFragments = 0;
     std::map<std::string, std::size_t> omissions;
 };
 

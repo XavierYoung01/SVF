@@ -1,4 +1,4 @@
-extern int input(void);
+extern int __VERIFIER_nondet_int(void);
 extern void __VERIFIER_assert(int);
 
 static int successor(int value)
@@ -8,10 +8,10 @@ static int successor(int value)
 
 int main(void)
 {
-    int x = input();
+    int x = __VERIFIER_nondet_int();
     int y = successor(x);
     __VERIFIER_assert(y > x);
-    int u = input();
+    int u = __VERIFIER_nondet_int();
     int v = successor(u);
     __VERIFIER_assert(v > u);
     return 0;

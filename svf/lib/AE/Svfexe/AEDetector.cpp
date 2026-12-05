@@ -153,7 +153,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         const Interval base = field && !hasGepObjOffsetFromBase(field) ? Interval::top() :
                                               accessOffsetForObject(*this, object, integerInterval(0));
                         observer_({node, gep, gep->getRHSVar(), nullptr, svfir->getBaseObject(objId),
-                                   allocation, base, gepOffset});
+                                   allocation, base, gepOffset, object});
                         continue;
                     }
                     // Calculate access offset and check for potential overflow
@@ -657,7 +657,7 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Inter
             const auto* field = SVFUtil::dyn_cast<GepObjVar>(object);
             const Interval base = field && !hasGepObjOffsetFromBase(field) ? Interval::top() :
                                   accessOffsetForObject(*this, object, integerInterval(0));
-            observer_({node, nullptr, value, count, svfir->getBaseObject(objId), allocation, base, len});
+            observer_({node, nullptr, value, count, svfir->getBaseObject(objId), allocation, base, len, object});
             continue;
         }
 
