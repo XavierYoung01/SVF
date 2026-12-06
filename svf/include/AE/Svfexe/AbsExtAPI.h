@@ -89,11 +89,12 @@ public:
      */
     std::string strRead(const ValVar* rhs, const ICFGNode* node);
 
+    std::optional<SVF::AddressSet> hostedArgvContents(const LoadStmt* load);
+
     /**
      * @brief Handles an external API call.
      * @param call Pointer to the call ICFG node.
      */
-    std::optional<SVF::AddressSet> hostedArgvContents(const LoadStmt* load);
     void handleExtAPI(const CallICFGNode* call);
 
     // --- Shared primitives used by string/memory handlers ---

@@ -401,8 +401,7 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
             addBugToReporter(call, info);
         }
     }
-    else if (RelationalOptions::StrlenBound() &&
-             (call->getCalledFunction()->getName() == "strlen") && call->arg_size() >= 1)
+    else if (call->getCalledFunction()->getName() == "strlen" && call->arg_size() >= 1)
     {
         // strlen reads bytes 0..len (len = the terminator index).
         const ValVar* string = call->getArgument(0);

@@ -453,6 +453,11 @@ protected:
     allAnalyzedNodes; // All nodes ever analyzed (across all entry points)
 
     std::vector<std::unique_ptr<AEDetector>> detectors;
+    const AddrStmt* hostedArgvAllocation(const ObjVar* object) const;
+    const SVF::AddressSet& hostedArgvStrings() const;
+    SVF::AddressSet hostedArgvStartupContents() const;
+    mutable std::optional<SVF::AddressSet> hostedArgumentStrings;
+
     AbsExtAPI* utils = nullptr;
 
 protected:

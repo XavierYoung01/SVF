@@ -404,12 +404,9 @@ std::optional<SVF::AddressSet> AbsExtAPI::hostedArgvContents(const LoadStmt* loa
     const auto* vector = object ? SVFUtil::dyn_cast<BaseObjVar>(object) : nullptr;
     if (!vector || !vector->getICFGNode())
         return std::nullopt;
-    const AddrStmt* startup = nullptr;
-    for (const auto* stmt : vector->getICFGNode()->getSVFStmts())
-        if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt))
-            if (address->hostedArgvFirstUntouched() && address->getRHSVar() == vector)
-                startup = address;
-    if (!startup || startup->getICFGNode()->getFun() != node->getFun())
+    const auto* startup = ae->hostedArgvAllocation(vector);
+    if (!startup || !startup->hostedArgvFirstUntouched() ||
+            startup->getICFGNode()->getFun() != node->getFun())
         return std::nullopt;
     const auto slotWidth = startup->getLHSVar()->getType()->getByteSize();
     if (load->getLHSVar()->getType()->getByteSize() != slotWidth)
@@ -445,15 +442,7 @@ std::optional<SVF::AddressSet> AbsExtAPI::hostedArgvContents(const LoadStmt* loa
             return std::nullopt;
     }
 
-    SVF::AddressSet strings = SVF::AddressSet::bottom();
-    for (const auto* stmt : icfg->getGlobalICFGNode()->getSVFStmts())
-        if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt))
-        {
-            const auto* storage = address->getRHSVar();
-            if (storage->getName() == "__svf_hosted_arg_a" || storage->getName() == "__svf_hosted_arg_b")
-                strings.insert(ae->locationOf(storage));
-        }
-    return strings.size() == 2 ? std::optional(strings) : std::nullopt;
+    return ae->hostedArgvStrings();
 }
 
 void AbsExtAPI::handleExtAPI(const CallICFGNode* call)

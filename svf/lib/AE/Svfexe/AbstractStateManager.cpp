@@ -766,12 +766,57 @@ SVF::Interval AbstractInterpretation::getMemoryInterval(
     return getInterval(&adapter_.object(location), node);
 }
 
+const AddrStmt* AbstractInterpretation::hostedArgvAllocation(const ObjVar* object) const
+{
+    if (!RelationalOptions::HostedArgv() || !object)
+        return nullptr;
+    const auto* base = svfir->getBaseObject(object->getId());
+    if (!base || !base->getICFGNode())
+        return nullptr;
+    for (const auto* stmt : base->getICFGNode()->getSVFStmts())
+        if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt);
+                address && address->isHostedArgv() && address->getRHSVar() == base)
+            return address;
+    return nullptr;
+}
+
+const SVF::AddressSet& AbstractInterpretation::hostedArgvStrings() const
+{
+    if (!hostedArgumentStrings)
+    {
+        SVF::AddressSet strings = SVF::AddressSet::bottom();
+        for (const auto* stmt : icfg->getGlobalICFGNode()->getSVFStmts())
+            if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt))
+            {
+                const auto* storage = address->getRHSVar();
+                if (storage->getName() == "__svf_hosted_arg_a" ||
+                        storage->getName() == "__svf_hosted_arg_b")
+                    strings.insert(locationOf(storage));
+            }
+        hostedArgumentStrings = strings.size() == 2 ? strings : SVF::AddressSet::top();
+    }
+    return *hostedArgumentStrings;
+}
+
+SVF::AddressSet AbstractInterpretation::hostedArgvStartupContents() const
+{
+    SVF::AddressSet contents = hostedArgvStrings();
+    contents.insert(SVF::Location::null());
+    return contents;
+}
+
 SVF::AddressSet AbstractInterpretation::getMemoryAddressSet(
     SVF::Location location, const ICFGNode* node)
 {
     if (location.isNull())
         return SVF::AddressSet::bottom();
-    return getAddressSet(&adapter_.object(location), node);
+    const auto& object = adapter_.object(location);
+    SVF::AddressSet contents = getAddressSet(&object, node);
+    // A sparse route can start at a later write, and subobjects may use
+    // separate cells. The vector summary still includes its startup values.
+    if (hostedArgvAllocation(&object))
+        contents.joinWith(hostedArgvStartupContents());
+    return contents;
 }
 
 bool AbstractInterpretation::hasMemoryValue(SVF::Location location,
@@ -859,13 +904,14 @@ void AbstractInterpretation::loadValue(const ValVar* pointer,
     addresses = SVF::AddressSet::bottom();
     for (SVF::Location location : pointees.locations())
     {
-        // getInterval/getAddressSet implement Original's freed-cell routing;
-        // lifetime alone must not inject Top into value propagation.
+        const ObjVar* object = objectAt(location);
+        if (!object || svfir->isNullOrBlkObj(object->getId()))
+            continue;
+        // A sparse route need not include the allocation's memory cell.
+        if (hostedArgvAllocation(object))
+            addresses.joinWith(hostedArgvStartupContents());
         if (denseState.memoryLayout().contains(location))
         {
-            const ObjVar* object = objectAt(location);
-            if (!object || svfir->isNullOrBlkObj(object->getId()))
-                continue;
             const SVF::Variable content = memoryVariable(*object, denseState);
             numericalMayBeUninitialized |=
                 denseState.numericalMayBeUninitialized(content);
@@ -884,6 +930,7 @@ bool AbstractInterpretation::canStrongStore(
         const auto* pta = preAnalysis->getPointerAnalysis();
         return pointees.isSingleton() && base && !svfir->isNullOrBlkObj(id) &&
                !pta->isHeapMemObj(id) && !base->isFieldInsensitive() &&
+               !hostedArgvAllocation(base) &&
                !pta->isLocalVarInRecursiveFun(id) &&
                (!pta->isArrayMemObj(id) || svfir->isGepObjVar(id)) &&
                base->getType()->getTypeInfo()->getNumOfFlattenElements() <=

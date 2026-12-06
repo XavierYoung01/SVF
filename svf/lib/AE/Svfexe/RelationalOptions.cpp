@@ -33,7 +33,7 @@ const Option<bool> RelationalOptions::HostedArgv(
 const Option<bool> RelationalOptions::GetoptBounds(
     "ae-getopt-bounds", "Model optind for a hosted GNU getopt sequence", false);
 const Option<bool> RelationalOptions::StrlenBound(
-    "ae-strlen-bound", "Check strlen reads and bound results on proved in-object reads", false);
+    "ae-strlen-bound", "Bound strlen results on proved in-object reads", false);
 const Option<bool> RelationalOptions::IntegratedReuse(
     "ae-integrated-reuse", "Integrated mode: forced functions reuse pass-1 Box states; only affected components re-run", false);
 const Option<bool> RelationalOptions::DumpPacks(

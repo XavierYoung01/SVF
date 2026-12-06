@@ -460,7 +460,9 @@ void installHostedArgv(llvm::Module& module)
             main->isVarArg() || main->arg_size() < 2 || main->arg_size() > 3 ||
             !main->getReturnType()->isIntegerTy(32) ||
             !main->getArg(0)->getType()->isIntegerTy(32) ||
-            !main->getArg(1)->getType()->isPointerTy())
+            !main->getArg(1)->getType()->isPointerTy() ||
+            module.getNamedValue("__svf_hosted_arg_a") ||
+            module.getNamedValue("__svf_hosted_arg_b"))
         return;
 
     auto* argc = main->getArg(0);
@@ -505,15 +507,12 @@ void installHostedArgv(llvm::Module& module)
     // Keep argc as the symbolic extent operand. AE interprets this allocation
     // as argc + 1 pointer slots, including the sentinel.
     vector->setMetadata("svf.hosted.argv", llvm::MDNode::get(module.getContext(), {}));
-    if (writesKnown && !module.getNamedValue("__svf_hosted_arg_a") &&
-            !module.getNamedValue("__svf_hosted_arg_b"))
-    {
+    if (writesKnown)
         vector->setMetadata("svf.hosted.argv.first_untouched", llvm::MDNode::get(
             module.getContext(), llvm::ConstantAsMetadata::get(builder.getInt32(firstUntouched))));
-        auto* unknownString = llvm::ArrayType::get(builder.getInt8Ty(), 0);
-        externalStorage(module, unknownString, "__svf_hosted_arg_a");
-        externalStorage(module, unknownString, "__svf_hosted_arg_b");
-    }
+    auto* unknownString = llvm::ArrayType::get(builder.getInt8Ty(), 0);
+    externalStorage(module, unknownString, "__svf_hosted_arg_a");
+    externalStorage(module, unknownString, "__svf_hosted_arg_b");
     argv->replaceAllUsesWith(vector);
     if (RelationalOptions::GetoptBounds())
         installGetoptBounds(module, *main, argc, vector);

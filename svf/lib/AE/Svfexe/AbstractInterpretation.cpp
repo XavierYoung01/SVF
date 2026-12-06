@@ -1322,6 +1322,8 @@ void AbstractInterpretation::updateStateOnAddr(const AddrStmt* addr)
         interval.meetWith(
             utils->getRangeLimitFromType(addr->getRHSVar()->getType()));
     updateValue(addr->getLHSVar(), interval, addresses, node);
+    if (addr->isHostedArgv())
+        updateMemoryValue(locationOf(object), Interval::bottom(), hostedArgvStartupContents(), node);
 }
 
 static Interval unsignedWrappingOperation(const BinaryOPStmt& binary, const Interval& lhs,
