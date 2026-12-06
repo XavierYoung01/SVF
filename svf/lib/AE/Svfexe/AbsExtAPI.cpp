@@ -411,6 +411,9 @@ std::optional<SVF::AddressSet> AbsExtAPI::hostedArgvContents(const LoadStmt* loa
                 startup = address;
     if (!startup || startup->getICFGNode()->getFun() != node->getFun())
         return std::nullopt;
+    const auto slotWidth = startup->getLHSVar()->getType()->getByteSize();
+    if (load->getLHSVar()->getType()->getByteSize() != slotWidth)
+        return std::nullopt;
 
     const auto* argc = startup->getArrSize().front();
     const auto firstUntouched = *startup->hostedArgvFirstUntouched();
@@ -420,7 +423,8 @@ std::optional<SVF::AddressSet> AbsExtAPI::hostedArgvContents(const LoadStmt* loa
         const auto& indices = gep->getOffsetVarAndGepTypePairVec();
         if (indices.size() != 1 || !indices.front().first ||
                 !SVFUtil::isa<SVFPointerType>(indices.front().second) ||
-                !path.gepSrcPointeeType()->isPointerTy())
+                !path.gepSrcPointeeType()->isPointerTy() ||
+                path.gepSrcPointeeType()->getByteSize() != slotWidth)
             return std::nullopt;
         const auto* index = indices.front().first;
         const auto* copy = index->getInEdges().size() == 1 ?

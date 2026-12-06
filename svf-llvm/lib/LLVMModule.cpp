@@ -467,6 +467,7 @@ void installHostedArgv(llvm::Module& module)
     auto* argv = main->getArg(1);
     // Canonicalize the two entry arguments when an unoptimized input spills
     // them exactly once into a local. Preserve other local variables and guards.
+    llvm::DominatorTree dominators(*main);
     llvm::SmallVector<llvm::AllocaInst*, 2> spills;
     for (auto& instruction : main->getEntryBlock())
     {
@@ -481,15 +482,20 @@ void installHostedArgv(llvm::Module& module)
                 multipleStores |= initializer != nullptr;
                 initializer = store;
             }
-        if (!multipleStores && initializer &&
-                (initializer->getValueOperand() == argc || initializer->getValueOperand() == argv))
+        if (multipleStores || !initializer || initializer->getParent() != &main->getEntryBlock() ||
+                (initializer->getValueOperand() != argc && initializer->getValueOperand() != argv))
+            continue;
+        const bool initializedBeforeEveryRead = std::all_of(slot->user_begin(), slot->user_end(),
+            [&](const llvm::User* user)
+            {
+                const auto* load = llvm::dyn_cast<llvm::LoadInst>(user);
+                return !load || dominators.dominates(initializer, load);
+            });
+        if (initializedBeforeEveryRead)
             spills.push_back(slot);
     }
     if (!spills.empty())
-    {
-        llvm::DominatorTree dom(*main);
-        llvm::PromoteMemToReg(spills, dom);
-    }
+        llvm::PromoteMemToReg(spills, dominators);
 
     llvm::SmallPtrSet<llvm::Value*, 16> seen;
     uint32_t firstUntouched = 0;

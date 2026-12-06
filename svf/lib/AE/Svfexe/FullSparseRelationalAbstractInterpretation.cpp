@@ -2097,6 +2097,8 @@ bool FullSparseRelationalAbstractInterpretation::hostedArgvIndexBelowArgc(
             !SVFUtil::isa<SVFPointerType>(indices.front().second) ||
             !gep->getAccessPath().gepSrcPointeeType()->isPointerTy() ||
             gep->getAccessPath().getIndexBitWidth() < 32 ||
+            gep->getAccessPath().gepSrcPointeeType()->getByteSize() !=
+                address->getLHSVar()->getType()->getByteSize() ||
             node->getFun() != address->getICFGNode()->getFun())
         return false;
 

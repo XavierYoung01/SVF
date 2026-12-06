@@ -378,7 +378,8 @@ bool AbstractInterpretation::hostedArgvIndexBelowArgc(
     const auto& indices = gep->getOffsetVarAndGepTypePairVec();
     if (indices.size() != 1 || !indices.front().first ||
             !SVFUtil::isa<SVFPointerType>(indices.front().second) ||
-            !path.gepSrcPointeeType()->isPointerTy() || path.getIndexBitWidth() < 32)
+            !path.gepSrcPointeeType()->isPointerTy() || path.getIndexBitWidth() < 32 ||
+            path.gepSrcPointeeType()->getByteSize() != address->getLHSVar()->getType()->getByteSize())
         return false;
 
     const auto* index = indices.front().first;
