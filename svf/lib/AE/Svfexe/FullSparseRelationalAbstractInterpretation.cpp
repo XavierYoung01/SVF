@@ -1124,6 +1124,7 @@ void FullSparseRelationalAbstractInterpretation::beginVisit(const ICFGNode* node
     const auto& before = ssa_->before(node);
     for (const auto& [pack, version] : ssa_->outputDefinitions(node))
     {
+        partrace::UnitScope traceUnit(version);
         const auto it = before.find(pack);
         const OctagonDomain* source = it == before.end() ? nullptr : value(it->second);
         values_.insert_or_assign(version, source ? *source : emptyPack());
@@ -1537,6 +1538,9 @@ void FullSparseRelationalAbstractInterpretation::installComponentInput(const ICF
 void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node)
 {
     Timer timer(tMerge_);
+    // Units: one pack version. Edge versions, input versions and output
+    // versions are three phases: each may read versions of the one before.
+    partrace::RegionScope traceRegion(partrace::PackMerge);
     // Edge versions: branch assumption, then the block's phi assignments.
     for (const ICFGEdge* incoming : node->getInEdges())
     {
@@ -1551,6 +1555,7 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
         const auto phis = rules_.edgePhis(edge, node);
         for (const auto& [pack, version] : defined)
         {
+            partrace::UnitScope traceUnit(version);
             const auto source = after.find(pack);
             const OctagonDomain* from = source == after.end() ? nullptr : value(source->second);
             OctagonDomain result = from ? *from : emptyPack();
@@ -1593,9 +1598,11 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
     }
     // Input versions: phis join their feasible operands; call interfaces take
     // their values from call sites, callee exits or the call node.
+    partrace::phase();
     const auto& versions = ssa_->versions();
     for (const auto& [pack, version] : ssa_->inputDefinitions(node))
     {
+        partrace::UnitScope traceUnit(version);
         std::optional<OctagonDomain> joined;
         const auto kind = versions.at(version).kind;
         if (kind == PackSSA::Kind::FormalIn || kind == PackSSA::Kind::ActualOut)
@@ -1624,6 +1631,7 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
         else
             values_.erase(version);
     }
+    partrace::phase();
     beginVisit(node);
 }
 
@@ -1824,11 +1832,14 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
         return;
     Base::handleSVFStatement(stmt);
     Timer timer(tStatement_);
+    // Units: one pack (a statement's packs are written independently).
+    partrace::RegionScope traceRegion(partrace::PackStmt);
     const ICFGNode* node = stmt->getICFGNode();
     if (!node || !hasAbsState(node))
         return;
     if (node != current_)
         beginVisit(node);
+    partrace::phase();
 
     if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
     {
@@ -1841,7 +1852,7 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
             for (const auto& [variable, packs] : rules_.owners())
                 if (!adapter_.value(variable))
                     for (const auto pack : packs)
-                        if (OctagonDomain* written = writePack(node, pack))
+                        if (partrace::UnitScope traceUnit(pack); OctagonDomain* written = writePack(node, pack))
                         {
                             const ObjVar* object = svfir->getObjVar(variable.id());
                             if (object && SVFIRAdapter::isCompatibleIntegerAccess(*store->getRHSVar(), *object))
@@ -1870,7 +1881,7 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
                     {
                         const Variable content = adapter_.contentVariable(*affected);
                         for (const auto pack : rules_.packsOf(content))
-                            if (OctagonDomain* written = writePack(node, pack))
+                            if (partrace::UnitScope traceUnit(pack); OctagonDomain* written = writePack(node, pack))
                             {
                                 written->forget(content);
                                 ++interval_;
@@ -1882,7 +1893,7 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
             const bool compatible = SVFIRAdapter::isCompatibleIntegerAccess(*store->getRHSVar(), *object);
             const bool strong = count == 1 && canStrongStore(targets, *object, ensureState(node));
             for (const auto pack : rules_.packsOf(content))
-                if (OctagonDomain* current = writePack(node, pack))
+                if (partrace::UnitScope traceUnit(pack); OctagonDomain* current = writePack(node, pack))
                 {
                     // Box also models a cell as one value. Its bound for a
                     // partial or reinterpreted write cannot seed the pack.
@@ -1917,6 +1928,7 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
         target = unary->getRes();
     for (const auto packIndex : rules_.packsOf(target))
     {
+        partrace::UnitScope traceUnit(packIndex);
         OctagonDomain* pack = writePack(node, packIndex);
         if (!pack)
             continue;
@@ -2012,6 +2024,7 @@ FullSparseRelationalAbstractInterpretation::Values FullSparseRelationalAbstractI
     for (const auto& [pack, version] : ssa_->after(head))
     {
         (void)pack;
+        partrace::UnitScope traceUnit(version);
         if (const auto* v = value(version))
             snapshot.emplace(version, *v);
     }
@@ -2035,6 +2048,7 @@ std::unique_ptr<SVF::AbstractDomain> FullSparseRelationalAbstractInterpretation:
     const ICFGCycleWTO* cycle)
 {
     auto clone = Base::cloneCycleHeadState(cycle);
+    partrace::RegionScope traceRegion(partrace::PackCycle);
     snapshots_[clone.get()] = snapshotHead(cycle->head()->getICFGNode());
     return clone;
 }
@@ -2064,19 +2078,27 @@ bool FullSparseRelationalAbstractInterpretation::widenCycleState(const SVF::Abst
 {
     const bool boxFixpoint = Base::widenCycleState(previous, current, cycle);
     Timer timer(tCycle_);
+    // Units: one pack version, widened, then written back.
+    partrace::RegionScope traceRegion(partrace::PackCycle);
     const ICFGNode* head = cycle->head()->getICFGNode();
     const Values before = snapshots_.count(&previous) ? snapshots_.at(&previous) : snapshotHead(head);
     const Values after = snapshots_.count(&current) ? snapshots_.at(&current) : snapshotHead(head);
+    partrace::phase();
     Values widened;
     for (const auto& [version, pack] : after)
     {
+        partrace::UnitScope traceUnit(version);
         const auto it = before.find(version);
         widened.emplace(version, it == before.end() ? pack : it->second.widen(pack));
     }
+    partrace::phase();
     const bool packFixpoint = equalValues(widened, before);
     cycleDebug("widen", head, boxFixpoint, packFixpoint, before, after, widened);
     for (auto& [version, pack] : widened)
+    {
+        partrace::UnitScope traceUnit(version);
         values_.insert_or_assign(version, pack);
+    }
     snapshots_.erase(&previous);
     snapshots_.erase(&current);
     return boxFixpoint && packFixpoint;
@@ -2087,13 +2109,16 @@ bool FullSparseRelationalAbstractInterpretation::narrowCycleState(const SVF::Abs
 {
     const bool boxFixpoint = Base::narrowCycleState(previous, current, cycle);
     Timer timer(tCycle_);
+    partrace::RegionScope traceRegion(partrace::PackCycle);
     const ICFGNode* head = cycle->head()->getICFGNode();
     const Values before = snapshots_.count(&previous) ? snapshots_.at(&previous) : snapshotHead(head);
     const Values after = snapshots_.count(&current) ? snapshots_.at(&current) : snapshotHead(head);
+    partrace::phase();
     Values narrowed;
     bool decreasing = true;
     for (const auto& [version, pack] : after)
     {
+        partrace::UnitScope traceUnit(version);
         const auto it = before.find(version);
         if (it == before.end())
             narrowed.emplace(version, pack);
@@ -2118,8 +2143,12 @@ bool FullSparseRelationalAbstractInterpretation::narrowCycleState(const SVF::Abs
     if (packFixpoint && boxFixpoint)
         widenOnly_.erase(cycle);
     cycleDebug("narrow", head, boxFixpoint, packFixpoint, before, after, narrowed);
+    partrace::phase();
     for (auto& [version, pack] : narrowed)
+    {
+        partrace::UnitScope traceUnit(version);
         values_.insert_or_assign(version, pack);
+    }
     snapshots_.erase(&previous);
     snapshots_.erase(&current);
     return boxFixpoint && packFixpoint;

@@ -41,11 +41,115 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <algorithm>
+#include <optional>
+#include <map>
 #include <set>
 #include <utility>
 
 using namespace SVF;
 using namespace SVFUtil;
+
+namespace
+{
+/// Measurement only (AE_PAR_REPEAT): how often an activation repeats the
+/// entry state, and the entry and exit states, of an earlier activation of
+/// the same function, in the same call context or in any context.
+struct TraceRepeatStat
+{
+    std::size_t activations = 0, entrySameContext = 0, ioSameContext = 0, entryAnyContext = 0, ioAnyContext = 0;
+};
+struct TraceRepeatSeen
+{
+    BoxAddressDomain entry;
+    std::optional<BoxAddressDomain> exit;
+};
+std::map<const FunObjVar*, TraceRepeatStat>& traceRepeatStats()
+{
+    static std::map<const FunObjVar*, TraceRepeatStat> stats;
+    return stats;
+}
+std::map<std::pair<const FunObjVar*, std::vector<const CallICFGNode*>>, std::vector<TraceRepeatSeen>>&
+traceRepeatByContext()
+{
+    static std::map<std::pair<const FunObjVar*, std::vector<const CallICFGNode*>>, std::vector<TraceRepeatSeen>> seen;
+    return seen;
+}
+std::map<const FunObjVar*, std::vector<TraceRepeatSeen>>& traceRepeatByFunction()
+{
+    static std::map<const FunObjVar*, std::vector<TraceRepeatSeen>> seen;
+    return seen;
+}
+bool traceRepeatOn()
+{
+    static const bool on = std::getenv("AE_PAR_REPEAT") != nullptr;
+    return on;
+}
+
+/// Measurement only (AE_PAR_INTRA): the order constraints among one node's
+/// statements, from the values they define and read in this node.
+struct TraceStatementStep
+{
+    std::uint32_t group;
+    bool barrier;
+};
+
+const std::vector<TraceStatementStep>& traceStatementPlan(const ICFGNode* node)
+{
+    static Map<const ICFGNode*, std::vector<TraceStatementStep>> plans;
+    auto it = plans.find(node);
+    if (it != plans.end())
+        return it->second;
+    std::vector<TraceStatementStep> plan;
+    Map<NodeID, std::uint32_t> definedGroup;
+    bool afterStore = false;
+    std::uint32_t index = 0;
+    for (const SVFStmt* stmt : node->getSVFStmts())
+    {
+        std::vector<const SVFVar*> operands;
+        const SVFVar* defined = nullptr;
+        const bool store = SVFUtil::isa<StoreStmt>(stmt);
+        if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(stmt))
+        {
+            for (u32_t k = 0; k < multi->getOpVarNum(); ++k)
+                operands.push_back(multi->getOpVar(k));
+            defined = multi->getRes();
+        }
+        else if (const auto* unary = SVFUtil::dyn_cast<UnaryOPStmt>(stmt))
+        {
+            operands.push_back(unary->getOpVar());
+            defined = unary->getRes();
+        }
+        else if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(stmt))
+            operands.push_back(branch->getCondition());
+        else
+        {
+            operands.push_back(stmt->getSrcNode());
+            if (store)
+                operands.push_back(stmt->getDstNode());
+            else
+                defined = stmt->getDstNode();
+        }
+        if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
+            for (const auto& offset : gep->getOffsetVarAndGepTypePairVec())
+                operands.push_back(offset.first);
+        std::set<std::uint32_t> used;
+        for (const SVFVar* operand : operands)
+            if (operand)
+                if (auto found = definedGroup.find(operand->getId()); found != definedGroup.end())
+                    used.insert(found->second);
+        const std::uint32_t group = used.empty() ? index : *used.begin();
+        const bool barrier = store || afterStore || used.size() > 1;
+        afterStore = store;
+        if (defined)
+            definedGroup[defined->getId()] = group;
+        plan.push_back({group, barrier});
+        ++index;
+    }
+    return plans.emplace(node, std::move(plan)).first->second;
+}
+} // namespace
+
 
 SVF::AddressSet AbstractInterpretation::blackHoleAddressSet() const
 {
@@ -349,6 +453,26 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         handleFunction(funEntry, nullptr);
     }
     partrace::endFixpoint();
+    if (traceRepeatOn())
+    {
+        std::vector<std::pair<std::size_t, const FunObjVar*>> order;
+        for (const auto& [fun, stat] : traceRepeatStats())
+            order.emplace_back(stat.activations, fun);
+        std::sort(order.rbegin(), order.rend());
+        std::map<const FunObjVar*, std::size_t> contexts;
+        for (const auto& [key, seen] : traceRepeatByContext())
+            ++contexts[key.first];
+        for (std::size_t i = 0; i < order.size() && i < 8; ++i)
+        {
+            const TraceRepeatStat& stat = traceRepeatStats()[order[i].second];
+            SVFUtil::outs() << "AE_PAR_REPEAT fun=" << order[i].second->getName() << " activations=" << stat.activations
+                            << " contexts=" << contexts[order[i].second]
+                            << " entry_same_context=" << stat.entrySameContext
+                            << " entry_and_exit_same_context=" << stat.ioSameContext
+                            << " entry_any_context=" << stat.entryAnyContext
+                            << " entry_and_exit_any_context=" << stat.ioAnyContext << '\n';
+        }
+    }
     if (partrace::enabled())
     {
         // Static WTO structure of every function (E-150).
@@ -844,6 +968,7 @@ bool AbstractInterpretation::recordBranchRefinement(
     return !value.isBottom();
 }
 
+
 /**
  * Handle an ICFG node: execute statements on the current abstract state.
  * The node's pre-state must already be installed by
@@ -880,8 +1005,26 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     stat->getBlockTrace()++;
     stat->getICFGNodeTrace()++;
 
-    for (const SVFStmt* stmt : node->getSVFStmts())
-        handleSVFStatement(stmt);
+    const auto& statements = node->getSVFStmts();
+    if (partrace::intraEnabled() && statements.size() >= 2)
+    {
+        // Units: one statement. Statements joined by a value defined in this
+        // node share a group; stores and joins of two groups are barriers.
+        const auto& plan = traceStatementPlan(node);
+        partrace::RegionScope traceRegion(partrace::NodeStmts);
+        std::size_t index = 0;
+        for (const SVFStmt* stmt : statements)
+        {
+            if (plan[index].barrier)
+                partrace::phase();
+            partrace::UnitScope traceUnit(plan[index].group);
+            handleSVFStatement(stmt);
+            ++index;
+        }
+    }
+    else
+        for (const SVFStmt* stmt : statements)
+            handleSVFStatement(stmt);
 
     // Handle call sites
     if (const CallICFGNode* callNode = SVFUtil::dyn_cast<CallICFGNode>(node))
@@ -938,7 +1081,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
 
     // A replayed activation above has no events; its replay is part of the
     // call node's event.
-    partrace::enterFunction();
+    partrace::enterFunction(fun);
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
 
@@ -965,6 +1108,22 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                                        : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode(),
                                        partrace::Probe);
             componentCovered(comp);
+            if (partrace::enabled())
+            {
+                // The covered component keeps its earlier states in this activation.
+                std::function<void(const ICFGWTOComp*)> adoptAll = [&](const ICFGWTOComp* c)
+                {
+                    if (const auto* s = SVFUtil::dyn_cast<ICFGSingletonWTO>(c))
+                        partrace::adopt(s->getICFGNode());
+                    else if (const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(c))
+                    {
+                        partrace::adopt(cycle->head()->getICFGNode());
+                        for (const ICFGWTOComp* sub : cycle->getWTOComponents())
+                            adoptAll(sub);
+                    }
+                };
+                adoptAll(comp);
+            }
         }
     }
     if (record)
@@ -983,6 +1142,37 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             else
                 cache.store(*key, std::move(entry));
         }
+    }
+    if (traceRepeatOn() && hasAbsState(funEntry))
+    {
+        const ICFGNode* exit = icfg->getFunExitICFGNode(fun);
+        std::optional<State> exitState;
+        if (hasAbsState(exit))
+            exitState = state(exit);
+        const State& entryState = state(funEntry);
+        TraceRepeatStat& stat = traceRepeatStats()[fun];
+        ++stat.activations;
+        const auto recordRepeat = [&](std::vector<TraceRepeatSeen>& seen, std::size_t& entries, std::size_t& both,
+                                std::size_t cap)
+        {
+            bool entry = false, io = false;
+            for (const auto& earlier : seen)
+                if (earlier.entry.hasSameValues(entryState))
+                {
+                    entry = true;
+                    if (exitState && earlier.exit && earlier.exit->hasSameValues(*exitState))
+                    {
+                        io = true;
+                        break;
+                    }
+                }
+            entries += entry;
+            both += io;
+            if (!io && seen.size() < cap)
+                seen.push_back({entryState, exitState});
+        };
+        recordRepeat(traceRepeatByContext()[{fun, activeCallContext_}], stat.entrySameContext, stat.ioSameContext, 16);
+        recordRepeat(traceRepeatByFunction()[fun], stat.entryAnyContext, stat.ioAnyContext, 64);
     }
     partrace::leaveFunction();
     activeCallContext_.pop_back();

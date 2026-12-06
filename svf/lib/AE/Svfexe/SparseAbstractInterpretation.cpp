@@ -328,6 +328,8 @@ void FullSparseAbstractInterpretation::installComponentInput(const ICFGNode* nod
 bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
+    // Units: one memory object, joined over its route edges in order.
+    partrace::RegionScope traceRegion(partrace::MemMerge);
     std::optional<State> previous;
     NodeBS previousSupport;
     const auto& edges = objRoutes_->getInputs(node);
@@ -386,6 +388,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             const bool batch = canImportFresh && fields.count() >= 16;
             for (NodeID id : fields)
             {
+                partrace::UnitScope traceUnit(id);
                 const auto* object =
                     SVFUtil::dyn_cast<ObjVar>(svfir->getSVFVar(id));
                 if (!object)
