@@ -29,6 +29,7 @@ struct Event
 {
     std::map<Variable, Scope> variables;
     bool resolved = true;
+    bool predicateTemporary = false;
 };
 
 bool isBoolean(const SVFVar* value)
@@ -55,9 +56,9 @@ const SVFVar* extendedBoolean(const SVFVar* value)
 
 // Recover DUET's predicate uses (inferFrames.ml:287–299) from LLVM's
 // integer encoding, including a zero test after inlining an assertion.
-const SVFVar* predicate(const SVFVar* value)
+const SVFVar* predicate(const PAG& ir, const SVFVar* value)
 {
-    while (value)
+    while (value && !ir.isSourceBoundValue(value->getId()))
     {
         if (const auto* operand = extendedBoolean(value))
         {
@@ -92,6 +93,8 @@ const SVFVar* predicate(const SVFVar* value)
             if (!zero || !zero->getIntegerLiteral().fitsSigned64 || zero->getSExtValue() != 0)
                 continue;
             const auto* other = cmp->getOpVar(1 - index);
+            if (ir.isSourceBoundValue(other->getId()))
+                return value;
             boolean = isBoolean(other) ? other : extendedBoolean(other);
             if (boolean)
                 break;
@@ -248,6 +251,50 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
             event.variables.emplace(adapter_.contentVariable(*object), it->second);
         }
     };
+    const auto addGuardValue = [&](Event& event, const SVFVar* operand)
+    {
+        if (closure)
+        {
+            addValue(event, operand);
+            return;
+        }
+        const auto* definition = uniqueDefinition(operand);
+        const auto* load = definition ? SVFUtil::dyn_cast<LoadStmt>(definition) : nullptr;
+        if (!load)
+        {
+            addValue(event, operand);
+            if (definition && SVFUtil::isa<BinaryOPStmt>(definition) &&
+                    !isBoolean(operand) && !ir_.isSourceBoundValue(operand->getId()))
+                event.predicateTemporary = true;
+            return;
+        }
+
+        // Keep the loaded SSA coordinate, using the target objects for its
+        // visibility and points-to eligibility (inferFrames.ml:263–280).
+        Event contents;
+        addContents(contents, SVFUtil::cast<ValVar>(load->getRHSVar()));
+        if (!contents.resolved || contents.variables.empty())
+        {
+            event.resolved = false;
+            return;
+        }
+        const auto scope = contents.variables.begin()->second;
+        if (!std::all_of(contents.variables.begin(), contents.variables.end(), [&](const auto& member)
+        {
+            return member.second == scope;
+        }))
+        {
+            event.resolved = false;
+            return;
+        }
+        const auto* value = SVFUtil::cast<ValVar>(operand);
+        if (value->isPointer() || !adapter_.contains(*value))
+        {
+            event.resolved = false;
+            return;
+        }
+        event.variables.emplace(adapter_.variable(*value), scope);
+    };
     const auto submit = [&](const Event& event)
     {
         ++statistics_.events;
@@ -276,35 +323,48 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
         if (!eligible)
             return;
         ++statistics_.eligible;
+        if (event.predicateTemporary)
+            ++statistics_.predicateTemporaryEvents;
         bool refused = false;
         for (auto it = std::next(variables.begin()); it != variables.end(); ++it)
-            statistics_.merges += packs.merge(variables.begin()->first, it->first, refused);
+        {
+            const bool merged = packs.merge(variables.begin()->first, it->first, refused);
+            statistics_.merges += merged;
+            if (event.predicateTemporary && merged)
+                ++statistics_.predicateTemporaryMerges;
+        }
         statistics_.refusedByWidth += refused;
     };
-    const auto collectGuard = [&](const SVFVar* guard)
+    const auto collectGuard = [&](const SVFVar* guard, bool directPredicate)
     {
         Event event;
         std::set<const SVFVar*> seen;
         std::vector<const SVFVar*> pending{guard};
         while (!pending.empty())
         {
-            const SVFVar* value = closure ? pending.back() : predicate(pending.back());
+            const SVFVar* value = directPredicate ? predicate(ir_, pending.back()) : pending.back();
             pending.pop_back();
             if (!value || !seen.insert(value).second)
                 continue;
+            if (!closure && ir_.isSourceBoundValue(value->getId()))
+            {
+                addGuardValue(event, value);
+                continue;
+            }
             bool expanded = false;
             for (const auto* definition : value->getInEdges())
             {
                 if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(definition))
                 {
                     for (const auto* operand : cmp->getOpndVars())
-                        addValue(event, operand);
+                        addGuardValue(event, operand);
                     expanded = true;
                 }
                 if (const auto* binary = SVFUtil::dyn_cast<BinaryOPStmt>(definition))
                     if (isBoolean(value) && (binary->getOpcode() == BinaryOPStmt::And ||
                                              binary->getOpcode() == BinaryOPStmt::Or ||
-                                             binary->getOpcode() == BinaryOPStmt::Xor))
+                                             ((closure || directPredicate) &&
+                                              binary->getOpcode() == BinaryOPStmt::Xor)))
                     {
                         for (const auto* operand : binary->getOpndVars())
                             pending.push_back(operand);
@@ -312,22 +372,23 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
                     }
             }
             if (!expanded)
-                addValue(event, value);
+                addGuardValue(event, value);
         }
         return event;
     };
 
-    const auto submitGuard = [&](const SVFVar* guard)
+    const auto submitGuard = [&](const SVFVar* guard, bool directPredicate)
     {
         std::vector<const SVFVar*> pending{guard};
         std::set<const SVFVar*> seen;
         while (!pending.empty())
         {
-            const auto* value = closure ? pending.back() : predicate(pending.back());
+            const auto* value = directPredicate ? predicate(ir_, pending.back()) : pending.back();
             pending.pop_back();
             if (!seen.insert(value).second)
                 continue;
-            const auto event = collectGuard(value);
+            auto event = collectGuard(value, directPredicate);
+            event.predicateTemporary &= directPredicate;
             // inferFrames.ml:287–295 first tries the whole predicate, then
             // descends into And/Or only when it exceeds the two-variable limit.
             if (!closure && event.variables.size() > 2 && isBoolean(value))
@@ -367,7 +428,7 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
         if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
         {
             if (branch->isConditional())
-                submitGuard(branch->getCondition());
+                submitGuard(branch->getCondition(), false);
             continue;
         }
         if (const auto* call = SVFUtil::dyn_cast<CallPE>(statement))
@@ -458,9 +519,11 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
                 // translateCil.ml:427–439 maps these one-argument calls to
                 // Assume/Assert, both handled by inferFrames.ml:297–299.
                 if (name == "llvm.assume" || name == "__VERIFIER_assume" ||
-                        (!closure && (name == "assume" || name == "assume_abort_if_not" ||
-                                      name == "assert" || name == "__VERIFIER_assert")))
-                    submitGuard(call->getArgument(0));
+                        (!closure && isDuetPredicateFunction(name)))
+                    submitGuard(call->getArgument(0), !closure);
             }
+    if (!closure)
+        for (const auto id : ir_.getInlinedPredicateArguments())
+            submitGuard(ir_.getValVar(id), true);
     return packs.packs();
 }

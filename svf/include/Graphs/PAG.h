@@ -85,6 +85,8 @@ private:
     TypeLocSetsMap typeLocSetsMap;	///< Map an arg to its base SVFType* and all its field location sets
     OffsetToGepVarMap GepObjVarMap;	///< Map a pair<base,off> to a gep obj node id
     MemObjToFieldsMap memToFieldsMap;	///< Map a mem object id to all its fields
+    NodeSet sourceBoundValues; ///< Values already bound to a source variable.
+    OrderedNodeSet inlinedPredicateArguments; ///< Debug bindings for inlined assert/assume arguments.
     NodeSet constantObjs;	///< Constant objects and their fields, recorded when each object node is added
     SVFStmtSet globSVFStmtSet;	///< Global PAGEdges without control flow information
     PHINodeMap phiNodeMap;	///< A set of phi copy edges
@@ -225,6 +227,16 @@ public:
     //@}
 
     /// Set/Get ICFG
+    bool isSourceBoundValue(NodeID id) const
+    {
+        return sourceBoundValues.find(id) != sourceBoundValues.end();
+    }
+
+    const OrderedNodeSet& getInlinedPredicateArguments() const
+    {
+        return inlinedPredicateArguments;
+    }
+
     inline void setICFG(ICFG* i)
     {
         icfg = i;

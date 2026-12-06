@@ -38,6 +38,10 @@
 #include "SVF-LLVM/ObjTypeInference.h"
 #include "SVF-LLVM/SymbolTableBuilder.h"
 #include "Graphs/PAGBuilderFromFile.h"
+#include "AE/Svfexe/DuetPacking.h"
+#include "AE/Svfexe/RelationalOptions.h"
+#include "llvm/IR/DebugProgramInstruction.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "Util/CallGraphBuilder.h"
 #include "Graphs/CallGraph.h"
 #include "Util/Options.h"
@@ -94,6 +98,34 @@ PAG* PAGBuilder::build()
     chgbuilder.buildCHG();
     pag->setCHG(chg);
 
+    const bool collectDuetOrigins = RelationalOptions::Enabled() &&
+                                    !RelationalOptions::usesPublishedPacking() &&
+                                    !RelationalOptions::ClosurePacking();
+    const auto recordDuetOrigin = [&](const auto& marker)
+    {
+        const auto* variable = marker.getVariable();
+        if (variable->isArtificial() || variable->getName().empty())
+            return;
+        const auto& location = marker.getDebugLoc();
+        const auto* function = variable->getScope()->getSubprogram();
+        const bool inlinedPredicate = location && location->getInlinedAt() &&
+                                      function && variable->getArg() == 1 &&
+                                      isDuetPredicateFunction(std::string_view(function->getName().data(), function->getName().size()));
+        for (unsigned index = 0; index < marker.getNumVariableLocationOps(); ++index)
+        {
+            const auto* operand = marker.getVariableLocationOp(index);
+            if (!operand || !operand->getType()->isIntegerTy() ||
+                    !llvmModuleSet()->hasValueNode(operand))
+                continue;
+            const NodeID id = llvmModuleSet()->getValueNode(operand);
+            if (!inlinedPredicate)
+                pag->sourceBoundValues.insert(id);
+            else if (marker.getNumVariableLocationOps() == 1 &&
+                     marker.getExpression()->getNumElements() == 0)
+                pag->inlinedPredicateArguments.insert(id);
+        }
+    };
+
     /// handle functions
     for (Module& M : llvmModuleSet()->getLLVMModules())
     {
@@ -147,6 +179,14 @@ PAG* PAGBuilder::build()
                     const Instruction& inst = *it;
                     setCurrentLocation(&inst,&bb);
                     visit(const_cast<Instruction&>(inst));
+                    if (collectDuetOrigins)
+                    {
+                        if (const auto* marker = llvm::dyn_cast<llvm::DbgVariableIntrinsic>(&inst))
+                            recordDuetOrigin(*marker);
+                        for (const auto& record : inst.getDbgRecordRange())
+                            if (const auto* marker = llvm::dyn_cast<llvm::DbgVariableRecord>(&record))
+                                recordDuetOrigin(*marker);
+                    }
                 }
             }
         }

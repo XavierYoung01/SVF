@@ -82,7 +82,9 @@ void FullSparseRelationalAbstractInterpretation::computePacks()
                     << " width=" << (RelationalOptions::ClosurePacking() ? std::string("closure") :
                                      std::to_string(RelationalOptions::DuetPackWidth()))
                     << " events=" << stats.events << " eligible=" << stats.eligible
-                    << " merges=" << stats.merges << " refused_by_width=" << stats.refusedByWidth << '\n';
+                    << " merges=" << stats.merges << " refused_by_width=" << stats.refusedByWidth
+                    << " predicate_temporary_events=" << stats.predicateTemporaryEvents
+                    << " predicate_temporary_merges=" << stats.predicateTemporaryMerges << '\n';
     if (RelationalOptions::DumpPacks())
     {
         std::size_t over32 = 0;
