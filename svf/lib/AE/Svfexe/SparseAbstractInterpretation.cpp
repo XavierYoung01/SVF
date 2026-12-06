@@ -266,10 +266,8 @@ void FullSparseAbstractInterpretation::storeValue(const ValVar* pointer,
     Base::storeValue(pointer, interval, addresses, node, accessType);
     auto record = [&](Location location)
     {
-        const ObjVar* object = objectAt(location);
-        if (object && memoryVariable(*object, state(node)) ==
-                adapter_.contentVariable(*object))
-            memoryDefinitionSupport_[node].set(object->getId());
+        if (const ObjVar* object = objectAt(location))
+            recordMemoryDefinition(*object, node);
     };
     if (targets.hasUnknownObject())
         for (const auto& [location, variable] : adapter_.memoryLayout().cells())
@@ -280,6 +278,13 @@ void FullSparseAbstractInterpretation::storeValue(const ValVar* pointer,
     else
         for (Location location : targets)
             record(location);
+}
+
+void FullSparseAbstractInterpretation::recordMemoryDefinition(
+    const ObjVar& object, const ICFGNode* node)
+{
+    if (memoryVariable(object, state(node)) == adapter_.contentVariable(object))
+        memoryDefinitionSupport_[node].set(object.getId());
 }
 
 std::optional<FullSparseAbstractInterpretation::ComponentInput>

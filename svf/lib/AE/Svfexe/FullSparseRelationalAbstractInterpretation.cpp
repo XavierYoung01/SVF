@@ -629,9 +629,17 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
                     continue;
                 }
                 for (NodeID id : targets)
-                    if (const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(id)))
-                        for (const auto pack : rules_.packsOf(adapter_.contentVariable(*object)))
-                            defs.insert(pack);
+                    if (!svfir->isNullOrBlkObj(id))
+                        if (const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(id)))
+                        {
+                            const auto* access = store->getRHSVar()->getType();
+                            NodeBS cells = overlappingStoreCells(access, *object);
+                            cells.set(id);
+                            for (NodeID cell : cells)
+                                if (const auto* affected = svfir->getObjVar(cell))
+                                    for (const auto pack : rules_.packsOf(adapter_.contentVariable(*affected)))
+                                        defs.insert(pack);
+                        }
                 continue;
             }
             const SVFVar* target = nullptr;
@@ -1815,6 +1823,22 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
             const ObjVar* object = location.isNull() ? nullptr : objectAt(location);
             if (!object)
                 continue;
+            const NodeBS overlapping = overlappingStoreCells(store->getRHSVar()->getType(), *object);
+            if (!overlapping.empty())
+            {
+                for (NodeID id : overlapping)
+                    if (const auto* affected = svfir->getObjVar(id))
+                    {
+                        const Variable content = adapter_.contentVariable(*affected);
+                        for (const auto pack : rules_.packsOf(content))
+                            if (OctagonDomain* written = writePack(node, pack))
+                            {
+                                written->forget(content);
+                                ++interval_;
+                            }
+                    }
+                continue;
+            }
             const Variable content = adapter_.contentVariable(*object);
             const bool compatible = SVFIRAdapter::isCompatibleIntegerAccess(*store->getRHSVar(), *object);
             const bool strong = count == 1 && canStrongStore(targets, *object, ensureState(node));

@@ -99,15 +99,10 @@ public:
 
     // --- Shared primitives used by string/memory handlers ---
 
-    /// Get the byte size of each element for a pointer/array variable.
-    u32_t getElementSize(const ValVar* var);
-
-    /// Check if an interval length is usable (not bottom, not unbounded).
-    static bool isValidLength(const SVF::Interval& len);
-
     /// Return a capacity bound after checking the entire read.
     std::optional<s64_t> checkedStrlenCap(const ValVar* value, const ICFGNode* node,
                                          const SVF::Interval& scannedLength);
+
     /// Calculate the length of a null-terminated string in abstract state.
     SVF::Interval getStrlen(const ValVar* strValue,
                             const ICFGNode* node);

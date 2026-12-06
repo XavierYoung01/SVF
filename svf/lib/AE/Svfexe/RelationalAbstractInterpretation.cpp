@@ -212,6 +212,21 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
             const ObjVar* object = location.isNull() ? nullptr : objectAt(location);
             if (!object)
                 continue;
+            const NodeBS overlapping = overlappingStoreCells(store->getRHSVar()->getType(), *object);
+            if (!overlapping.empty())
+            {
+                for (NodeID id : overlapping)
+                    if (const auto* affected = svfir->getObjVar(id))
+                    {
+                        const Variable content = adapter_.contentVariable(*affected);
+                        if (const auto p = rules_.packOf(content))
+                        {
+                            packs[*p].forget(content);
+                            ++intervalAssignments_;
+                        }
+                    }
+                continue;
+            }
             const Variable content = adapter_.contentVariable(*object);
             const auto p = rules_.packOf(content);
             if (!p)

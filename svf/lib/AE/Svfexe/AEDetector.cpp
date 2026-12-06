@@ -109,7 +109,8 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                 const Interval gepOffset = ae.getGepByteOffset(gep, ctypeTable);
                 updateGepObjOffsetFromBase(node, lhsVal, objAddrs, gepOffset);
                 bool hasUnknownSizeTarget = objAddrs.hasUnknownObject();
-                for (const auto& addr : objAddrs)
+                const AddressSet targets = hasUnknownSizeTarget ? AddressSet::bottom() : objAddrs;
+                for (const auto& addr : targets)
                 {
                     const ObjVar* object = ae.objectAt(addr);
                     NodeID objId = object ? object->getId() : PAGBase::NullPtr;

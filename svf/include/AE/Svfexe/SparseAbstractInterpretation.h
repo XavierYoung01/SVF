@@ -87,6 +87,7 @@ protected:
     void storeValue(const ValVar* pointer, const Interval& interval,
                     const AddressSet& addresses, const ICFGNode* node,
                     const SVFType* accessType = nullptr) override;
+    void recordMemoryDefinition(const ObjVar& object, const ICFGNode* node) override;
     /// Memory-definition support per node (integrated reuse moves it aside).
     Map<const ICFGNode*, NodeBS>& memorySupport()
     {

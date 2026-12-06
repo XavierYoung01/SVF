@@ -872,37 +872,37 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
     numericalMayBeUninitialized = false;
     auto joinCell = [&](const ObjVar* object, const Interval& contents, const AddressSet& storedAddresses)
     {
-        const auto* cell = object ? SVFIRAdapter::mismatchedIntegerCell(accessType, *object) : nullptr;
-        if (!cell)
+        // A new view changes the range of initialized bits. It does not
+        // supply an initialized value for a cell with neither value facet.
+        if (contents.isBottom() && storedAddresses.isBottom())
+            return;
+        const SVFType* cellType = object ? SVFIRAdapter::memoryCellType(*object) : nullptr;
+        if (SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType))
         {
             interval.joinWith(contents);
             addresses.joinWith(storedAddresses);
             return;
         }
 
-        const unsigned width = SVFUtil::cast<SVFIntegerType>(accessType)->getBitWidth();
-        const unsigned cellWidth = cell->getBitWidth();
+        const auto* access = accessType ? SVFUtil::dyn_cast<SVFIntegerType>(accessType) : nullptr;
+        const auto* cell = cellType ? SVFUtil::dyn_cast<SVFIntegerType>(cellType) : nullptr;
+        addresses.joinWith(accessType && accessType->isPointerTy() ? AddressSet::top() : storedAddresses);
+        if (!access || !access->getBitWidth())
+        {
+            interval.joinWith(Interval::top());
+            return;
+        }
+
+        const unsigned width = access->getBitWidth();
+        const unsigned cellWidth = cell ? cell->getBitWidth() : 0;
         // Only a direct address guarantees that this access starts at the
         // cell's first byte. A summarized offset cannot supply low bits.
-        const AddrStmt* addr = nullptr;
-        for (const SVFStmt* incoming : pointer->getInEdges())
-        {
-            // Store edges use the pointer as the destination address.
-            if (SVFUtil::isa<StoreStmt>(incoming))
-                continue;
-            if (addr || !(addr = SVFUtil::dyn_cast<AddrStmt>(incoming)))
-            {
-                addr = nullptr;
-                break;
-            }
-        }
-        if (svfir->hasLittleEndianLayout() && addr && addr->getRHSVar()->getId() == object->getId() &&
+        if (svfir->hasLittleEndianLayout() && SVFIRAdapter::directlyAddresses(*pointer, *object) &&
                 width < cellWidth && width % 8 == 0 && cellWidth % 8 == 0 &&
                 !contents.isBottom() && contents.isSubsetOf(integerRange(cellWidth, true)))
             interval.joinWith(wrapIntegerInterval(contents, width, true));
         else
             interval.joinWith(integerRange(width, width != 1));
-        addresses.joinWith(AddressSet::top());
     };
     if (!adapter_.contains(*pointer))
     {
@@ -972,6 +972,85 @@ bool AbstractInterpretation::canStrongStore(
 
 }
 
+NodeBS AbstractInterpretation::overlappingStoreCells(
+    const SVFType* access, const ObjVar& object) const
+{
+    const SVFType* cell = SVFIRAdapter::memoryCellType(object);
+    if (!access || (access->getByteSize() && cell && !cell->isArrayTy() &&
+                    !cell->isStructTy() && access->getByteSize() <= cell->getByteSize()))
+        return {};
+    // There is no byte-span index for these field IDs. Include the whole base
+    // when the starting cell cannot contain the write.
+    const BaseObjVar* base = svfir->getBaseObject(object.getId());
+    NodeBS fields = svfir->getAllFieldsObjVars(base);
+    fields.set(base->getId());
+    fields.set(object.getId());
+    return fields;
+}
+
+void AbstractInterpretation::weakenMemoryCell(
+    const ObjVar& object, const AddressSet& writtenAddresses, const ICFGNode* node)
+{
+    auto& state = ensureState(node);
+    if (!state.memoryLayout().contains(adapter_.location(object)))
+        return;
+    const Variable content = memoryVariable(object, state);
+    const SVFType* type = SVFIRAdapter::memoryCellType(object);
+    const auto* cell = type ? SVFUtil::dyn_cast<SVFIntegerType>(type) : nullptr;
+    const unsigned width = cell ? cell->getBitWidth() : 0;
+    const bool mayBeUninitialized = state.numericalMayBeUninitialized(content);
+    AddressSet addresses = state.addressSet(content);
+    addresses.joinWith(writtenAddresses);
+    if (type && type->isPointerTy())
+        addresses = AddressSet::top();
+    assignMemoryValue(state, content, width ? integerRange(width, width != 1) : Interval::top(), addresses);
+    if (mayBeUninitialized)
+        state.addUninitializedNumericalAlternative(content);
+    recordMemoryDefinition(object, node);
+}
+
+void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, const ICFGNode* node)
+{
+    const AddressSet targets = getAddressSet(pointer, node);
+    NodeBS destinations;
+    if (targets.hasUnknownObject())
+    {
+        // Points-to analysis can still name candidate bases when Box lost an
+        // address facet. If it also has an unknown target, weaken all cells.
+        const auto& points = preAnalysis->getPointerAnalysis()->getPts(pointer->getId());
+        if (points.empty() || preAnalysis->getPointerAnalysis()->containBlackHoleNode(points))
+        {
+            if (std::getenv("AE_BOX_WIDTH_CENSUS"))
+                SVFUtil::errs() << "AE_BOX_WIDTH_UNRESOLVED copy " << node->getId() << '\n';
+            for (const auto& [location, content] : ensureState(node).memoryLayout().cells())
+                if (const auto* object = objectAt(location))
+                    if (!svfir->isNullOrBlkObj(object->getId()))
+                        destinations.set(object->getId());
+        }
+        else
+            for (NodeID id : points)
+                if (!svfir->isNullOrBlkObj(id))
+                    destinations.set(id);
+    }
+    else
+        for (Location location : targets)
+            if (const auto* object = location.isNull() ? nullptr : objectAt(location))
+                if (!svfir->isNullOrBlkObj(object->getId()))
+                    destinations.set(object->getId());
+
+    NodeBS cells;
+    for (NodeID id : destinations)
+    {
+        const BaseObjVar* base = svfir->getBaseObject(id);
+        cells |= svfir->getAllFieldsObjVars(base);
+        cells.set(base->getId());
+        cells.set(id);
+    }
+    for (NodeID id : cells)
+        if (const auto* object = svfir->getObjVar(id))
+            weakenMemoryCell(*object, AddressSet::bottom(), node);
+}
+
 void AbstractInterpretation::storeValue(const ValVar* pointer,
                                         const SVF::Interval& interval,
                                         const SVF::AddressSet& addresses,
@@ -979,6 +1058,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
 {
     State& denseState = ensureState(node);
     const SVF::AddressSet pointees = getAddressSet(pointer, node);
+    NodeBS weakened;
     auto write = [&](SVF::Location location)
     {
         if (!denseState.memoryLayout().contains(location))
@@ -987,15 +1067,19 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         if (!object || svfir->isNullOrBlkObj(object->getId()))
             return;
         const SVF::Variable content = memoryVariable(*object, denseState);
-        if (const auto* cell = SVFIRAdapter::mismatchedIntegerCell(accessType, *object))
+        const NodeBS overlapping = overlappingStoreCells(accessType, *object);
+        if (!overlapping.empty())
         {
-            // The cell model cannot splice bytes. Keep a full-width bound
-            // and retain any uninitialized alternative from before the write.
-            const bool mayBeUninitialized = denseState.numericalMayBeUninitialized(content);
-            const unsigned width = cell->getBitWidth();
-            assignMemoryValue(denseState, content, integerRange(width, width != 1), AddressSet::top());
-            if (mayBeUninitialized)
-                denseState.addUninitializedNumericalAlternative(content);
+            for (NodeID id : overlapping)
+                if (weakened.test_and_set(id))
+                    if (const auto* affected = svfir->getObjVar(id))
+                        weakenMemoryCell(*affected, addresses, node);
+            return;
+        }
+        const SVFType* cellType = SVFIRAdapter::memoryCellType(*object);
+        if (accessType && !SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType))
+        {
+            weakenMemoryCell(*object, addresses, node);
             return;
         }
         if (canStrongStore(pointees, *object, denseState))
@@ -1016,7 +1100,13 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
 
     if (pointees.hasUnknownObject())
     {
-
+        if (std::getenv("AE_BOX_WIDTH_CENSUS"))
+        {
+            auto* pta = preAnalysis->getPointerAnalysis();
+            const auto& points = pta->getPts(pointer->getId());
+            if (points.empty() || pta->containBlackHoleNode(points))
+                SVFUtil::errs() << "AE_BOX_WIDTH_UNRESOLVED store " << node->getId() << '\n';
+        }
         for (const auto& [location, content] :
                 denseState.memoryLayout().cells())
         {

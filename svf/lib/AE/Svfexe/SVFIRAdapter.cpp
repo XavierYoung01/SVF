@@ -195,17 +195,38 @@ bool SVFIRAdapter::isCompatibleIntegerAccess(const SVFVar& value, const ObjVar& 
            access->getByteSize() && access->getByteSize() == cell->getByteSize();
 }
 
-const SVFIntegerType* SVFIRAdapter::mismatchedIntegerCell(const SVFType* accessType, const ObjVar& object)
+const SVFType* SVFIRAdapter::memoryCellType(const ObjVar& object)
 {
-    const auto* access = accessType ? SVFUtil::dyn_cast<SVFIntegerType>(accessType) : nullptr;
-    if (!access || !access->getBitWidth() || !access->getByteSize())
-        return nullptr;
-    const SVFType* type = objectContentType(object);
-    const auto* cell = type ? SVFUtil::dyn_cast<SVFIntegerType>(type) : nullptr;
-    if (!cell || !cell->getBitWidth() || !cell->getByteSize())
-        return nullptr;
-    return access->getBitWidth() != cell->getBitWidth() ||
-           access->getByteSize() != cell->getByteSize() ? cell : nullptr;
+    return objectContentType(object);
+}
+
+bool SVFIRAdapter::isCompatibleMemoryAccess(const SVFType* access, const SVFType* cell)
+{
+    if (!access || !cell || !access->getByteSize() || access->getByteSize() != cell->getByteSize())
+        return false;
+    if (access->isPointerTy() && cell->isPointerTy())
+        return true;
+    const auto* integerAccess = SVFUtil::dyn_cast<SVFIntegerType>(access);
+    const auto* integerCell = SVFUtil::dyn_cast<SVFIntegerType>(cell);
+    return integerAccess && integerCell && integerAccess->getBitWidth() &&
+           integerAccess->getBitWidth() == integerCell->getBitWidth();
+}
+
+bool SVFIRAdapter::directlyAddresses(const ValVar& pointer, const ObjVar& object)
+{
+    const AddrStmt* addr = nullptr;
+    for (const SVFStmt* incoming : pointer.getInEdges())
+    {
+        // A store uses the pointer as an address. It does not define it.
+        if (SVFUtil::isa<StoreStmt>(incoming))
+            continue;
+        if (addr)
+            return false;
+        addr = SVFUtil::dyn_cast<AddrStmt>(incoming);
+        if (!addr)
+            return false;
+    }
+    return addr && addr->getRHSVar()->getId() == object.getId();
 }
 
 const ObjVar& SVFIRAdapter::object(Location location) const

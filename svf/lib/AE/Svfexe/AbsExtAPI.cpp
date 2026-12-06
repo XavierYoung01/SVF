@@ -38,7 +38,6 @@
 
 #include <algorithm>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 using namespace SVF;
@@ -514,30 +513,6 @@ void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
 //  Shared primitives for string/memory handlers
 // ===----------------------------------------------------------------------===//
 
-/// Get the byte size of each element for a pointer/array variable.
-/// Shared by handleMemcpy, handleMemset, and getStrlen to avoid duplication.
-u32_t AbsExtAPI::getElementSize(const ValVar* var)
-{
-    if (var->getType()->isArrayTy())
-    {
-        return SVFUtil::dyn_cast<SVFArrayType>(var->getType())
-               ->getTypeOfElement()
-               ->getByteSize();
-    }
-    if (var->getType()->isPointerTy())
-        return 1;
-    assert(false && "unsupported type for element size");
-    return 1;
-}
-
-/// Check if an interval length is usable for memory operations.
-/// Returns false for bottom (no information) or unbounded lower bound
-/// (cannot determine a concrete start for iteration).
-bool AbsExtAPI::isValidLength(const SVF::Interval& len)
-{
-    return !len.isBottom() && len.lower().isFinite();
-}
-
 u32_t AbsExtAPI::getStringElementSize(const ValVar* var, const ICFGNode* node)
 {
     const AddressSet targets = ae->getAddressSet(var, node);
@@ -732,10 +707,19 @@ void AbsExtAPI::handleStringCopy(const CallICFGNode* call,
                                  const Interval& length, const Interval& start)
 {
     const auto* src = call->getArgument(1);
-    const AddressSet targets = ae->getAddressSet(call->getArgument(0), call);
-    const bool precise = length.isSingleton() && start.isSingleton();
+    const auto* dst = call->getArgument(0);
+    const AddressSet targets = ae->getAddressSet(dst, call);
+    const auto width = getStringElementSize(dst, call);
+    const bool wideString = call->getCalledFunction()->getName().find("wcs") != std::string::npos;
+    if (wideString || width != 1 || getStringElementSize(src, call) != 1 ||
+            !length.isSingleton() || !start.isSingleton() ||
+            length.singletonValue() + start.singletonValue() >= Rational(Options::MaxFieldLimit()))
+    {
+        ae->weakenByteCopyDestination(dst, call);
+        return;
+    }
     const auto fieldLimit = static_cast<s64_t>(Options::MaxFieldLimit());
-    const bool weak = !targets.isFinite() || targets.size() != 1;
+    const bool weak = targets.size() != 1;
     const auto minimumStart = lowerInteger(start);
     std::vector<const ObjVar*> liveTargets;
     for (Location target : targets)
@@ -745,22 +729,15 @@ void AbsExtAPI::handleStringCopy(const CallICFGNode* call,
                 !ae->isFreedMemory(target, call))
             liveTargets.push_back(object);
     }
-    for (u32_t index = 0; index < fieldLimit; ++index)
+    for (u32_t index = 0; index < fieldLimit && Rational(index) <= length.singletonValue(); ++index)
     {
-        Interval value = Interval::top();
-        auto destination = static_cast<s64_t>(index);
-        if (precise)
+        const auto destination = minimumStart + index;
+        Interval value = integerInterval(0);
+        if (length.singletonValue() != Rational(index))
         {
-            if (length.singletonValue() < Rational(index) ||
-                    minimumStart >= fieldLimit - index)
-                break;
-            destination += minimumStart;
-            if (length.singletonValue() == Rational(index))
-                value = integerInterval(0);
-            else
-            {
-                value = Interval::bottom();
-                const AddressSet sources = ae->getGepObjAddrs(src, integerInterval(index), call);
+            value = Interval::bottom();
+            const AddressSet sources = ae->getGepObjAddrs(src, integerInterval(index), call);
+            if (!sources.hasUnknownObject())
                 for (Location source : sources)
                 {
                     const AddressSet addresses = ae->getMemoryAddressSet(source, call);
@@ -769,12 +746,9 @@ void AbsExtAPI::handleStringCopy(const CallICFGNode* call,
                     else
                         value.joinWith(ae->getMemoryInterval(source, call));
                 }
-                if (value.isBottom())
-                    value = Interval::top();
-            }
+            if (value.isBottom())
+                value = Interval::top();
         }
-        else if (index < minimumStart)
-            continue;
 
         for (const ObjVar* object : liveTargets)
         {
@@ -798,14 +772,21 @@ void AbsExtAPI::handleStringCopy(const CallICFGNode* call,
     }
 }
 
-/// Copy the bounded number of fields used by the external model.
+/// An identical full-cell copy can use the typed memory transfer. For other
+/// layouts the field indices do not identify corresponding byte ranges.
 void AbsExtAPI::handleMemcpy(const ValVar* dst, const ValVar* src,
                              const SVF::Interval& len, u32_t start_idx,
                              const ICFGNode* node)
 {
-    // A full scalar copy accesses the same cells as ordinary loads and stores.
-    // A synthetic GEP at offset zero can name a different PAG object.
-    if (start_idx == 0 && len.isSingleton())
+    if (len.isZero())
+        return;
+    const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+    const auto* callee = call ? call->getCalledFunction() : nullptr;
+    const std::string name = callee ? callee->getName() : std::string();
+    const bool rawCopy = name == "memcpy" || name == "memmove" || name == "__memcpy_chk" ||
+                         name == "__memmove_chk" || name.rfind("llvm.memcpy.", 0) == 0 ||
+                         name.rfind("llvm.memmove.", 0) == 0;
+    if (rawCopy && start_idx == 0 && len.isSingleton())
     {
         const AddressSet sources = ae->getAddressSet(src, node);
         const AddressSet destinations = ae->getAddressSet(dst, node);
@@ -814,211 +795,51 @@ void AbsExtAPI::handleMemcpy(const ValVar* dst, const ValVar* src,
         {
             const Location source = *sources.begin();
             const Location destination = *destinations.begin();
-            const auto* srcBase = SVFUtil::dyn_cast<BaseObjVar>(ae->objectAt(source));
-            const auto* dstBase = SVFUtil::dyn_cast<BaseObjVar>(ae->objectAt(destination));
-            if (srcBase && dstBase && srcBase->getType() == dstBase->getType() &&
-                    SVFUtil::isa<SVFIntegerType>(srcBase->getType()) &&
-                    len.singletonValue() == Rational(srcBase->getType()->getByteSize()) &&
+            const auto* from = ae->objectAt(source);
+            const auto* to = ae->objectAt(destination);
+            if (from && to && SVFIRAdapter::directlyAddresses(*src, *from) &&
+                    SVFIRAdapter::directlyAddresses(*dst, *to) &&
                     !ae->isFreedMemory(source, node) && !ae->isFreedMemory(destination, node))
             {
-                ae->storeValue(dst, ae->getMemoryInterval(source, node),
-                               ae->getMemoryAddressSet(source, node), node);
-                return;
-            }
-        }
-    }
-
-    const u32_t elemSize = getElementSize(dst);
-    const u32_t size = len.isBottom() || !len.lower().isFinite() ? 0 :
-                       static_cast<u32_t>(std::clamp<s64_t>(lowerInteger(len), 0, Options::MaxFieldLimit()));
-    const u32_t range = size / elemSize;
-
-    const auto foldOrderedCopy = [&](const AddressSet& sources, const AddressSet& destinations)
-    {
-        if (sources.size() < 2 || destinations.empty())
-            return false;
-        auto& state = ae->ensureState(node);
-        if (state.isBottom() || state.numerical().kind() != DomainKind::Box ||
-                static_cast<const BoxDomain&>(state.numerical()).config().diagnostics)
-            return false;
-
-        struct SourceCell
-        {
-            Variable key;
-            std::size_t order;
-            Interval number = Interval::bottom();
-            AddressSet addresses = AddressSet::bottom();
-            bool present = false;
-        };
-        struct DestinationCell
-        {
-            Location location;
-            std::optional<std::size_t> source;
-        };
-        std::vector<SourceCell> cells;
-        std::unordered_map<NodeID, std::size_t> byID;
-        cells.reserve(sources.size());
-        byID.reserve(sources.size());
-        std::size_t order = 0;
-        // Use the last position of each effective cell in the original source order.
-        for (Location source : sources)
-        {
-            const ObjVar* object = ae->objectAt(source);
-            if (!object)
-                continue;
-            const Variable key = ae->memoryVariable(*object, state);
-            const auto [position, inserted] = byID.emplace(key.id(), cells.size());
-            if (inserted)
-                cells.push_back({key, order++});
-            else
-                cells[position->second].order = order++;
-        }
-
-        std::vector<DestinationCell> targets;
-        targets.reserve(destinations.size());
-        std::optional<NumericType> destinationType;
-        for (Location destination : destinations)
-        {
-            const ObjVar* object = ae->objectAt(destination);
-            if (!object)
-                continue;
-            const Variable key = ae->memoryVariable(*object, state);
-            if (destinationType && *destinationType != key.type())
-                return false;
-            destinationType = key.type();
-            auto found = byID.find(key.id());
-            if (found == byID.end())
-                targets.push_back({destination, std::nullopt});
-            else
-                targets.push_back({destination, found->second});
-        }
-        if (targets.empty())
-            return true;
-
-        std::optional<std::size_t> last, previous;
-        const auto registerPresent = [&](std::size_t index)
-        {
-            if (!last || cells[index].order > cells[*last].order)
-            {
-                previous = last;
-                last = index;
-            }
-            else if (!previous || cells[index].order > cells[*previous].order)
-                previous = index;
-        };
-        for (std::size_t index = 0; index < cells.size(); ++index)
-        {
-            auto& cell = cells[index];
-            cell.number = state.interval(cell.key);
-            // Avoid a typed assignment that can narrow the payload or make
-            // the numeric state bottom before later sources are read.
-            if (!cell.number.isBottom() && cell.key.type() != *destinationType)
-                return false;
-            cell.addresses = state.addressSet(cell.key);
-            cell.present = !cell.number.isBottom() || !cell.addresses.isBottom();
-            if (cell.present)
-                registerPresent(index);
-        }
-
-        if (!last)
-            return true;
-
-        for (const auto& target : targets)
-        {
-            // A self-copy after a non-self write reads the value just written.
-            // Otherwise the last present source provides the final value.
-            const auto selected = target.source == last && previous ? *previous : *last;
-            const auto& value = cells[selected];
-            ae->updateMemoryValue(target.location, value.number, value.addresses, node);
-            if (target.source && *target.source != selected)
-            {
-                // Later destinations can read this write through the alias.
-                auto& alias = cells[*target.source];
-                alias.number = value.number;
-                alias.addresses = value.addresses;
-                if (!alias.present)
+                const SVFType* type = SVFIRAdapter::memoryCellType(*from);
+                if (type && SVFIRAdapter::isCompatibleMemoryAccess(type, SVFIRAdapter::memoryCellType(*to)) &&
+                        len.singletonValue() == Rational(type->getByteSize()))
                 {
-                    alias.present = true;
-                    registerPresent(*target.source);
+                    ae->storeValue(dst, ae->getMemoryInterval(source, node),
+                                   ae->getMemoryAddressSet(source, node), node, type);
+                    return;
                 }
             }
         }
-        return true;
-    };
-
-    for (u32_t index = 0; index < range; ++index)
-    {
-        const SVF::AddressSet sources = ae->getGepObjAddrs(src, integerInterval(index), node);
-        const SVF::AddressSet destinations = ae->getGepObjAddrs(dst, integerInterval(index + start_idx), node);
-        if (!sources.isFinite() || !destinations.isFinite()) continue;
-        if (foldOrderedCopy(sources, destinations))
-            continue;
-        for (SVF::Location destination : destinations)
-            for (SVF::Location source : sources)
-            {
-                const auto number = ae->getMemoryInterval(source, node);
-                const auto addresses = ae->getMemoryAddressSet(source, node);
-                if (!number.isBottom() || !addresses.isBottom())
-                    ae->updateMemoryValue(destination, number, addresses, node);
-            }
     }
+    ae->weakenByteCopyDestination(dst, node);
 }
 
-/// Core memset: fill dst with `elem` for `len` bytes.
-/// Note: elemSize here uses the pointee type's full size (not array element
-/// size) to match how LLVM memset/wmemset intrinsics measure `len`. For a
-/// pointer to wchar_t[100], elemSize = sizeof(wchar_t[100]), so range_val
-/// reflects the number of top-level GEP fields, not individual array elements.
+/// A byte fill can be assigned as a scalar only for a complete byte cell.
 void AbsExtAPI::handleMemset(const ValVar* dst, const SVF::Interval& elem,
                              const SVF::Interval& len, const ICFGNode* node)
 {
-    if (!isValidLength(len) || len.lower().value() <= SVF::Rational(0))
+    if (len.isZero())
         return;
-
-    u32_t elemSize = 1;
-    if (dst->getType()->isArrayTy())
+    const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+    const auto* callee = call ? call->getCalledFunction() : nullptr;
+    const std::string name = callee ? callee->getName() : std::string();
+    const bool byteFill = name == "memset" || name == "__memset_chk" || name.rfind("llvm.memset.", 0) == 0;
+    const AddressSet targets = ae->getAddressSet(dst, node);
+    if (byteFill && len.isSingleton() && len.singletonValue() == Rational(1) &&
+            targets.isSingleton() && !targets.begin()->isNull())
     {
-        elemSize = SVFUtil::dyn_cast<SVFArrayType>(dst->getType())
-                   ->getTypeOfElement()
-                   ->getByteSize();
-    }
-    else if (dst->getType()->isPointerTy())
-    {
-        elemSize = 1;
-    }
-    else
-    {
-        assert(false && "unsupported type for element size");
-    }
-    u32_t size = std::min((u32_t)Options::MaxFieldLimit(),
-                          static_cast<u32_t>(lowerInteger(len)));
-    u32_t range_val = size / elemSize;
-
-    for (u32_t index = 0; index < range_val; index++)
-    {
-        if (ae->getAddressSet(dst, node).isBottom())
-            break;
-        const SVF::AddressSet locations =
-            ae->getGepObjAddrs(dst, integerInterval(index), node);
-        if (!locations.isFinite())
-            break;
-        for (SVF::Location location : locations)
+        const auto* to = ae->objectAt(*targets.begin());
+        const SVFType* type = to ? SVFIRAdapter::memoryCellType(*to) : nullptr;
+        const auto* byte = type ? SVFUtil::dyn_cast<SVFIntegerType>(type) : nullptr;
+        if (byte && byte->getBitWidth() == 8 && byte->getByteSize() == 1 &&
+                SVFIRAdapter::directlyAddresses(*dst, *to) && !ae->isFreedMemory(*targets.begin(), node))
         {
-            if (ae->hasMemoryValue(location, node))
-            {
-                SVF::Interval value = ae->getMemoryInterval(location, node);
-                value.joinWith(elem);
-                ae->updateMemoryValue(location, value,
-                                      ae->getMemoryAddressSet(location, node),
-                                      node);
-            }
-            else
-            {
-                ae->updateMemoryValue(location, elem, SVF::AddressSet::bottom(),
-                                      node);
-            }
+            ae->storeValue(dst, wrapIntegerInterval(elem, 8, true), AddressSet::bottom(), node, byte);
+            return;
         }
     }
+    ae->weakenByteCopyDestination(dst, node);
 }
 
 /**

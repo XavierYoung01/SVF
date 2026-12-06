@@ -372,7 +372,8 @@ static const LoadStmt* findBackingLoad(const SVFVar* var)
 bool AbstractInterpretation::isBackingLoadCurrent(
     const LoadStmt& load, const ObjVar& object, const ICFGNode* branch)
 {
-    if (SVFIRAdapter::mismatchedIntegerCell(load.getLHSVar()->getType(), object))
+    if (!SVFIRAdapter::isCompatibleMemoryAccess(load.getLHSVar()->getType(),
+                                               SVFIRAdapter::memoryCellType(object)))
         return false;
     const auto* base = svfir->getBaseObject(object.getId());
     auto* pta = preAnalysis->getPointerAnalysis();

@@ -253,6 +253,9 @@ public:
                             const SVF::AddressSet& addresses,
                             const ICFGNode* node, const SVFType* accessType = nullptr);
 
+    /// Weakens every modeled field of each possible destination object.
+    void weakenByteCopyDestination(const ValVar* pointer, const ICFGNode* node);
+
     struct AllocationSizeBounds
     {
         u32_t lowerBound;
@@ -476,6 +479,10 @@ protected:
                            SVF::Variable content,
                            const SVF::Interval& interval,
                            const SVF::AddressSet& addresses);
+    void weakenMemoryCell(const ObjVar& object, const AddressSet& writtenAddresses,
+                          const ICFGNode* node);
+    NodeBS overlappingStoreCells(const SVFType* access, const ObjVar& object) const;
+    virtual void recordMemoryDefinition(const ObjVar&, const ICFGNode*) {}
     /// Strong writes require a definite, non-summary, live memory cell.
     bool canStrongStore(const SVF::AddressSet& pointees,
                         const ObjVar& object, const State& state);

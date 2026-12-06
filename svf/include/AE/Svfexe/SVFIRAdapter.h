@@ -37,7 +37,6 @@ class ObjVar;
 class PAG;
 class SVFVar;
 class SVFType;
-class SVFIntegerType;
 class ValVar;
 
 /// Translate frontend types while preserving the PAG identity in each key.
@@ -61,8 +60,12 @@ public:
     SVF::Variable contentVariable(const ObjVar& object) const;
     /// Check that an integer access covers the modeled cell with the same type.
     static bool isCompatibleIntegerAccess(const SVFVar& value, const ObjVar& object);
-    /// Returns the cell type when both integer widths are known and differ.
-    static const SVFIntegerType* mismatchedIntegerCell(const SVFType* accessType, const ObjVar& object);
+    /// Returns the scalar or aggregate type represented by the object, if known.
+    static const SVFType* memoryCellType(const ObjVar& object);
+    /// True for same-width integer accesses and ordinary pointer accesses.
+    static bool isCompatibleMemoryAccess(const SVFType* access, const SVFType* cell);
+    /// An address definition that names the object itself.
+    static bool directlyAddresses(const ValVar& pointer, const ObjVar& object);
     const ObjVar& object(SVF::Location location) const;
     void registerObject(const ObjVar& object) const;
 
