@@ -171,6 +171,8 @@ SVF::Interval RelationalAbstractInterpretation::getInterval(const ObjVar* var, c
 
 void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
 {
+    if (isSyntheticByteTransferStore(stmt))
+        return;
     Base::handleSVFStatement(stmt);
     const ICFGNode* node = stmt->getICFGNode();
     if (!node || abstractTrace_.count(node) == 0)

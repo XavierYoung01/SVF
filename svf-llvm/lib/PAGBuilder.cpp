@@ -74,6 +74,13 @@ PAG* PAGBuilder::build()
             return !module.getDataLayoutStr().empty() && module.getDataLayout().isLittleEndian();
         });
 
+    pag->zeroNullPointerLayout = !modules.empty() &&
+        std::all_of(modules.begin(), modules.end(), [](const Module& module)
+        {
+            const llvm::Triple triple(module.getTargetTriple());
+            return triple.isX86() && module.getDataLayout().getNonIntegralAddressSpaces().empty();
+        });
+
     createFunObjVars();
 
     /// build icfg
@@ -1158,7 +1165,7 @@ void PAGBuilder::visitLoadInst(LoadInst &inst)
     if (NodeID fieldZero = getDirectAccessFieldZeroValVar(inst.getPointerOperand(), loadedTy))
         src = fieldZero;
 
-    if (auto* load = addLoadEdge(src, dst))
+    if (auto* load = addLoadEdge(src, dst, inst.getAlign().value()))
         if (inst.getMetadata("svf.libc.optind"))
             load->markGetoptOptind();
 }
@@ -1181,7 +1188,7 @@ void PAGBuilder::visitStoreInst(StoreInst &inst)
 
     NodeID src = getValueNode(inst.getValueOperand());
 
-    addStoreEdge(src, dst);
+    addStoreEdge(src, dst, inst.getAlign().value());
 
 }
 

@@ -101,6 +101,12 @@ SparseObjGraph::SparseObjGraph(const SVFG& svfg, ICFG& graph,
                     if (!pag.isNullOrBlkObj(obj))
                         eventsByBase[pag.getBaseObject(obj)->getId()].insert(location);
             }
+            else if (const auto* address = SVFUtil::dyn_cast<AddrVFGNode>(vfg))
+            {
+                const auto* stmt = SVFUtil::cast<AddrStmt>(address->getSVFStmt());
+                if (stmt->isZeroInitialized())
+                    eventsByBase[pag.getBaseObject(stmt->getRHSVar()->getId())->getId()].insert(location);
+            }
             else if (const auto* store = SVFUtil::dyn_cast<StoreVFGNode>(vfg))
                 pointer = store->getLHSVar();
             else if (const auto* load = SVFUtil::dyn_cast<LoadVFGNode>(vfg))

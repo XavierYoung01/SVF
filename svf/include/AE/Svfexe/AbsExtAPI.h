@@ -96,6 +96,7 @@ public:
      * @param call Pointer to the call ICFG node.
      */
     void handleExtAPI(const CallICFGNode* call);
+    static ExtAPIType classifyMemoryTransfer(const FunObjVar* fun);
 
     // --- Shared primitives used by string/memory handlers ---
 

@@ -1650,6 +1650,57 @@ StInfo* LLVMModuleSet::collectTypeInfo(const Type* T)
     {
         stInfo = collectSimpleTypeInfo(T);
     }
+    const auto& layout = getMainLLVMModule()->getDataLayout();
+    auto* type = const_cast<Type*>(T);
+    if (!layout.isDefault() && type->isSized() && !layout.getTypeAllocSize(type).isScalable())
+    {
+        const auto append = [&](const StInfo* child, u64_t offset, u64_t lastOffset)
+        {
+            for (const auto& span : child->byteSpans)
+            {
+                if (stInfo->byteSpans.size() >= Options::MaxFieldLimit())
+                    break;
+                stInfo->byteSpans.push_back({offset + span.begin, lastOffset + span.end});
+            }
+        };
+        if (auto* array = SVFUtil::dyn_cast<ArrayType>(type))
+        {
+            const u64_t count = array->getNumElements();
+            const u64_t stride = layout.getTypeAllocSize(array->getElementType()).getFixedValue();
+            const StInfo* child = collectTypeInfo(array->getElementType());
+            if (count && !child->byteSpans.empty())
+            {
+                if (Options::ModelArrays())
+                {
+                    const u64_t knownCount = child->byteSpans.size() ==
+                                             child->getNumOfFlattenElements() ? count : 1;
+                    for (u64_t index = 0; index < knownCount &&
+                            stInfo->byteSpans.size() < Options::MaxFieldLimit(); ++index)
+                        append(child, index * stride, index * stride);
+                }
+                else
+                    append(child, 0, (count - 1) * stride);
+            }
+        }
+        else if (auto* structure = SVFUtil::dyn_cast<StructType>(type))
+        {
+            const auto* structLayout = layout.getStructLayout(structure);
+            for (unsigned index = 0; index < structure->getNumElements(); ++index)
+            {
+                const StInfo* child = collectTypeInfo(structure->getElementType(index));
+                if (child->byteSpans.empty())
+                    break; // Keep only the prefix with an established layout.
+                const u64_t offset = structLayout->getElementOffset(index);
+                append(child, offset, offset);
+                const auto expected = Options::ModelArrays() ? child->getNumOfFlattenElements()
+                                      : child->getNumOfFlattenFields();
+                if (child->byteSpans.size() != expected)
+                    break;
+            }
+        }
+        else
+            stInfo->byteSpans.push_back({0, layout.getTypeStoreSize(type).getFixedValue()});
+    }
     Type2TypeInfo.emplace(T, stInfo);
     pag->addStInfo(stInfo);
     return stInfo;

@@ -150,6 +150,7 @@ AbstractInterpretation::AbstractInterpretation()
     callGraph = preAnalysis->getCallGraph();
     icfg->updateCallGraph(callGraph);
     preAnalysis->initWTO();
+    inferHeapCellTypes();
 }
 
 /// Factory: first call allocates the concrete subclass based on
@@ -1145,8 +1146,21 @@ bool AbstractInterpretation::mergeStatesFromPredecessors(
 // Loop / recursion handling (handleLoopOrRecursion + cycle helpers +
 // recursion utilities) lives in AELoopRecursion.cpp.
 
+bool AbstractInterpretation::isSyntheticByteTransferStore(const SVFStmt* statement)
+{
+    const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement);
+    if (!store || store->getByteAlignment())
+        return false;
+    const auto* call = SVFUtil::dyn_cast<CallICFGNode>(store->getICFGNode());
+    return call && AbsExtAPI::classifyMemoryTransfer(call->getCalledFunction()) != AbsExtAPI::UNCLASSIFIED;
+}
+
 void AbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
 {
+    // The PAG's byte-library stores support points-to and sparse routing.
+    // Applying them again by field index would overwrite the byte summary.
+    if (isSyntheticByteTransferStore(stmt))
+        return;
     if (const AddrStmt* addr = SVFUtil::dyn_cast<AddrStmt>(stmt))
     {
         updateStateOnAddr(addr);
@@ -1210,10 +1224,19 @@ void AbstractInterpretation::updateStateOnGep(const GepStmt* gep)
 {
     const ICFGNode* node = gep->getICFGNode();
     const SVF::Interval offset = getGepElementIndex(gep);
-    updateAddressSet(
-        gep->getLHSVar(),
-        getGepObjAddrs(SVFUtil::cast<ValVar>(gep->getRHSVar()), offset, node),
-        node);
+    const auto* base = SVFUtil::cast<ValVar>(gep->getRHSVar());
+    const auto bases = getAddressSet(base, node);
+    auto addresses = getGepObjAddrs(base, offset, node);
+    if (addresses.isBottom() || !bases.isFinite())
+        addresses = AddressSet::top();
+    else if (bases.hasIntersection(AddressSet::singleton(Location::null())))
+    {
+        if (offset.isZero())
+            addresses.insert(Location::null());
+        else
+            addresses.joinWith(AddressSet::top());
+    }
+    updateAddressSet(gep->getLHSVar(), addresses, node);
 }
 
 void AbstractInterpretation::updateStateOnSelect(const SelectStmt* select)
@@ -1327,6 +1350,9 @@ void AbstractInterpretation::updateStateOnAddr(const AddrStmt* addr)
     updateValue(addr->getLHSVar(), interval, addresses, node);
     if (addr->isHostedArgv())
         updateMemoryValue(locationOf(object), Interval::bottom(), hostedArgvStartupContents(), node);
+    if (addr->isZeroInitialized())
+        if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(object))
+            zeroMemoryObject(*base, node);
 }
 
 static Interval unsignedWrappingOperation(const BinaryOPStmt& binary, const Interval& lhs,
@@ -1629,7 +1655,7 @@ void AbstractInterpretation::updateStateOnLoad(const LoadStmt* load)
     SVF::AddressSet addresses;
     bool numericalMayBeUninitialized = false;
     loadValue(SVFUtil::cast<ValVar>(load->getRHSVar()), load->getLHSVar()->getType(),
-              interval, addresses, numericalMayBeUninitialized, node);
+              interval, addresses, numericalMayBeUninitialized, node, load->getByteAlignment());
 
     updateValue(load->getLHSVar(), interval, addresses, node);
     if (numericalMayBeUninitialized)
@@ -1643,7 +1669,8 @@ void AbstractInterpretation::updateStateOnStore(const StoreStmt* store)
 
     storeValue(SVFUtil::cast<ValVar>(store->getLHSVar()),
                getInterval(store->getRHSVar(), node),
-               getAddressSet(store->getRHSVar(), node), node, store->getRHSVar()->getType());
+               getAddressSet(store->getRHSVar(), node), node, store->getRHSVar()->getType(),
+               store->getByteAlignment());
 
 }
 

@@ -100,7 +100,9 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                 // Update the GEP object offset from its base
                 const AddressSet lhsVal = ae.getAddressSet(gep->getLHSVar(), node);
                 const AddressSet objAddrs = ae.getAddressSet(gep->getRHSVar(), node);
-                const bool ctypeTable = std::any_of(objAddrs.begin(), objAddrs.end(),
+                bool hasUnknownSizeTarget = objAddrs.isBottom() || !objAddrs.isFinite();
+                const AddressSet targets = hasUnknownSizeTarget ? AddressSet::bottom() : objAddrs;
+                const bool ctypeTable = std::any_of(targets.begin(), targets.end(),
                     [&](Location location)
                     {
                         const auto* object = ae.objectAt(location);
@@ -108,8 +110,6 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     });
                 const Interval gepOffset = ae.getGepByteOffset(gep, ctypeTable);
                 updateGepObjOffsetFromBase(node, lhsVal, objAddrs, gepOffset);
-                bool hasUnknownSizeTarget = objAddrs.hasUnknownObject();
-                const AddressSet targets = hasUnknownSizeTarget ? AddressSet::bottom() : objAddrs;
                 for (const auto& addr : targets)
                 {
                     const ObjVar* object = ae.objectAt(addr);
@@ -454,7 +454,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
     auto& ae = analysis();
     (void)node;
 
-    if (gepAddrs.hasUnknownObject() || objAddrs.hasUnknownObject())
+    if (!gepAddrs.isFinite() || !objAddrs.isFinite())
         return;
 
     for (SVF::Location objLocation : objAddrs)
@@ -570,14 +570,8 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Inter
     PAG* svfir = PAG::getPAG();
     auto& ae = analysis();
 
-    AddressSet addresses = ae.getAddressSet(value, node);
-    if (addresses.isBottom())
-    {
-        addresses = ae.blackHoleAddressSet();
-        if (!observer_)
-            ae.updateValue(value, Interval::bottom(), addresses, node);
-    }
-    if (!addresses.isFinite())
+    const AddressSet addresses = ae.getAddressSet(value, node);
+    if (addresses.isBottom() || !addresses.isFinite())
     {
         if (observer_)
             observer_({node, nullptr, value, count, nullptr, nullptr, Interval::top(), len});
@@ -694,10 +688,12 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
             }
             else if (const LoadStmt* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
             {
-                QueryLedger::instance().visit(node, load, "null-dereference");
-                // like llvm bitcode `p = load q`
-                // we check lhs p's all address are valid mem
+                // This query classifies the loaded pointer value. A load
+                // returning a number has no loaded pointer to classify.
                 const ValVar* lhs = load->getLHSVar();
+                if (!lhs->isPointer())
+                    continue;
+                QueryLedger::instance().visit(node, load, "null-dereference");
                 if (!canSafelyDerefPtr(lhs, node))
                 {
                     addBugToReporter(stmt->getICFGNode(), stmt);
@@ -822,9 +818,7 @@ bool NullptrDerefDetector::canSafelyDerefPtr(const ValVar* value,
 {
     auto& ae = AbstractInterpretation::getAEInstance();
     const SVF::AddressSet addresses = ae.getAddressSet(value, node);
-    if (addresses.isBottom())
-        return !ae.getInterval(value, node).isBottom();
-    if (!addresses.isFinite())
+    if (addresses.isBottom() || !addresses.isFinite())
         return false;
     for (SVF::Location location : addresses)
     {

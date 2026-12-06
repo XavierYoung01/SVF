@@ -386,6 +386,7 @@ private:
 
     bool hostedArgv_ = false;
     std::optional<u32_t> hostedArgvFirstUntouched_;
+    bool zeroInitialized = false;
     std::vector<SVFVar*> arrSize;	///< Array size of the allocated memory
 
 public:
@@ -417,6 +418,8 @@ public:
     }
     bool isHostedArgv() const { return hostedArgv_; }
     std::optional<u32_t> hostedArgvFirstUntouched() const { return hostedArgvFirstUntouched_; }
+    bool isZeroInitialized() const { return zeroInitialized; }
+    void setZeroInitialized() { zeroInitialized = true; }
 
     inline void addArrSize(SVFVar* size)   //TODO:addSizeVar
     {
@@ -540,6 +543,8 @@ class StoreStmt: public AssignStmt
 {
     friend class GraphDBClient;
 
+    u64_t byteAlignment = 0;
+
 private:
     StoreStmt(const StoreStmt&);      ///< place holder
     void operator=(const StoreStmt&); ///< place holder
@@ -547,6 +552,9 @@ private:
 public:
     /// Methods for support type inquiry through isa, cast, and dyn_cast:
     //@{
+    void setByteAlignment(u64_t alignment) { byteAlignment = alignment; }
+    u64_t getByteAlignment() const { return byteAlignment; }
+
     static inline bool classof(const StoreStmt*)
     {
         return true;
@@ -580,6 +588,8 @@ class LoadStmt: public AssignStmt
 {
     friend class GraphDBClient;
 
+    u64_t byteAlignment = 0;
+
 private:
     bool getoptOptind_ = false;
     LoadStmt(const LoadStmt&);       ///< place holder
@@ -588,6 +598,9 @@ private:
 public:
     /// Methods for support type inquiry through isa, cast, and dyn_cast:
     //@{
+    void setByteAlignment(u64_t alignment) { byteAlignment = alignment; }
+    u64_t getByteAlignment() const { return byteAlignment; }
+
     static inline bool classof(const LoadStmt*)
     {
         return true;

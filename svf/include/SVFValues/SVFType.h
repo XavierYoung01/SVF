@@ -43,7 +43,18 @@ class SVFPointerType;
  */
 class StInfo
 {
+public:
+    struct ByteSpan
+    {
+        u64_t begin;
+        u64_t end;
+    };
 
+private:
+    // Half-open byte spans of flattened fields. An array summary spans all
+    // elements it represents. Empty when no byte layout is available.
+    std::vector<ByteSpan> byteSpans;
+    friend class LLVMModuleSet;
     friend class GraphDBClient;
     friend class PAGBase;
 
@@ -106,6 +117,8 @@ public:
 
     /// Destructor
     ~StInfo() = default;
+
+    const std::vector<ByteSpan>& getByteSpans() const { return byteSpans; }
 
     ///  struct A { int id; int salary; };
     ///  struct B { char name[20]; struct A a;}

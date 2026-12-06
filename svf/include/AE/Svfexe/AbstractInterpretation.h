@@ -247,14 +247,18 @@ public:
                            SVF::Interval& interval,
                            SVF::AddressSet& addresses,
                            bool& numericalMayBeUninitialized,
-                           const ICFGNode* node);
+                           const ICFGNode* node, u64_t alignment);
     virtual void storeValue(const ValVar* pointer,
                             const SVF::Interval& interval,
                             const SVF::AddressSet& addresses,
-                            const ICFGNode* node, const SVFType* accessType = nullptr);
+                            const ICFGNode* node, const SVFType* accessType = nullptr,
+                            u64_t alignment = 0);
 
     /// Weakens every modeled field of each possible destination object.
     void weakenByteCopyDestination(const ValVar* pointer, const ICFGNode* node);
+    /// Zero every fully covered scalar cell. A missing extent means calloc.
+    void zeroMemoryObject(const BaseObjVar& base, const ICFGNode* node,
+                          const Interval* extent = nullptr);
 
     struct AllocationSizeBounds
     {
@@ -481,7 +485,14 @@ protected:
                            const SVF::AddressSet& addresses);
     void weakenMemoryCell(const ObjVar& object, const AddressSet& writtenAddresses,
                           const ICFGNode* node);
-    NodeBS overlappingStoreCells(const SVFType* access, const ObjVar& object) const;
+    static bool isSyntheticByteTransferStore(const SVFStmt* statement);
+    void inferHeapCellTypes();
+    const SVFType* boxMemoryCellType(const ObjVar& object) const;
+    const SVFType* inferredHeapCellType(const ObjVar& object) const;
+    const SVFType* accessCellType(const ObjVar& object, const SVFType* access,
+                                  u64_t alignment) const;
+    NodeBS overlappingStoreCells(const SVFType* access, const ObjVar& object,
+                                const SVFType* cellType = nullptr) const;
     virtual void recordMemoryDefinition(const ObjVar&, const ICFGNode*) {}
     /// Strong writes require a definite, non-summary, live memory cell.
     bool canStrongStore(const SVF::AddressSet& pointees,
@@ -499,6 +510,8 @@ protected:
     PAG* svfir{nullptr};
     AEWTO* preAnalysis{nullptr};
     SVFIRAdapter adapter_;
+    Map<NodeID, const SVFType*> heapCellTypes_;
+    Map<NodeID, const SVFType*> heapRecordLayouts_;
     BoxStorageConfig boxStorage_;
     AddressSetStorage addressStorage_ = AddressSetStorage::OneWithSharedOverflow;
     bool equivalentValues(const State& left, const State& right) const;

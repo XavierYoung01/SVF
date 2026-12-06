@@ -444,10 +444,10 @@ std::optional<SVF::AddressSet> AbsExtAPI::hostedArgvContents(const LoadStmt* loa
     return ae->hostedArgvStrings();
 }
 
-void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
+AbsExtAPI::ExtAPIType AbsExtAPI::classifyMemoryTransfer(const FunObjVar* fun)
 {
-    const FunObjVar* fun = call->getCalledFunction();
-    assert(fun && "FunObjVar* is nullptr");
+    if (!fun)
+        return UNCLASSIFIED;
     ExtAPIType extType = UNCLASSIFIED;
     // get type of mem api
     for (const std::string& annotation :
@@ -462,6 +462,14 @@ void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
         if (annotation.find("STRCAT") != std::string::npos)
             extType = STRCAT;
     }
+    return extType;
+}
+
+void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
+{
+    const FunObjVar* fun = call->getCalledFunction();
+    assert(fun && "FunObjVar* is nullptr");
+    const ExtAPIType extType = classifyMemoryTransfer(fun);
     if (extType == UNCLASSIFIED)
     {
         if (func_map.find(fun->getName()) != func_map.end())
@@ -711,9 +719,40 @@ void AbsExtAPI::handleStringCopy(const CallICFGNode* call,
     const AddressSet targets = ae->getAddressSet(dst, call);
     const auto width = getStringElementSize(dst, call);
     const bool wideString = call->getCalledFunction()->getName().find("wcs") != std::string::npos;
+    const auto admitsByteSpan = [&](const ValVar* pointer, const Rational& last)
+    {
+        const AddressSet addresses = ae->getAddressSet(pointer, call);
+        if (!addresses.isFinite() || addresses.isBottom())
+            return false;
+        for (Location location : addresses)
+        {
+            const auto* object = ae->objectAt(location);
+            if (!object || svfir->isNullOrBlkObj(object->getId()))
+                return false;
+            const auto* base = svfir->getBaseObject(object->getId());
+            const auto* effective = ae->inferredHeapCellType(*object);
+            const auto* field = SVFUtil::dyn_cast<GepObjVar>(object);
+            const auto offset = field ? field->getConstantFieldIdx() : 0;
+            const auto* cell = ae->boxMemoryCellType(*object);
+            if (!field)
+            {
+                while (const auto* array = SVFUtil::dyn_cast<SVFArrayType>(cell))
+                    cell = array->getTypeOfElement();
+            }
+            const auto* byte = cell ? SVFUtil::dyn_cast<SVFIntegerType>(cell) : nullptr;
+            if (!byte || byte->getBitWidth() != 8 || (effective && effective != byte) ||
+                    base->isFieldInsensitive() || offset < 0 ||
+                    last + Rational(offset) >= Rational(std::min(base->getNumOfElements(),
+                                                    base->getMaxFieldOffsetLimit())))
+                return false;
+        }
+        return true;
+    };
     if (wideString || width != 1 || getStringElementSize(src, call) != 1 ||
             !length.isSingleton() || !start.isSingleton() ||
-            length.singletonValue() + start.singletonValue() >= Rational(Options::MaxFieldLimit()))
+            length.singletonValue() < Rational(0) || start.singletonValue() < Rational(0) ||
+            !admitsByteSpan(src, length.singletonValue()) ||
+            !admitsByteSpan(dst, start.singletonValue() + length.singletonValue()))
     {
         ae->weakenByteCopyDestination(dst, call);
         return;
@@ -826,6 +865,19 @@ void AbsExtAPI::handleMemset(const ValVar* dst, const SVF::Interval& elem,
     const std::string name = callee ? callee->getName() : std::string();
     const bool byteFill = name == "memset" || name == "__memset_chk" || name.rfind("llvm.memset.", 0) == 0;
     const AddressSet targets = ae->getAddressSet(dst, node);
+    if (byteFill && elem.isZero() && !len.isBottom() &&
+            Bound::finite(Rational(0)) <= len.lower() &&
+            targets.isSingleton() && !targets.begin()->isNull())
+    {
+        const auto* object = ae->objectAt(*targets.begin());
+        const auto* base = object ? SVFUtil::dyn_cast<BaseObjVar>(object) : nullptr;
+        if (base && SVFIRAdapter::directlyAddresses(*dst, *base) &&
+                !ae->isFreedMemory(*targets.begin(), node))
+        {
+            ae->zeroMemoryObject(*base, node, &len);
+            return;
+        }
+    }
     if (byteFill && len.isSingleton() && len.singletonValue() == Rational(1) &&
             targets.isSingleton() && !targets.begin()->isNull())
     {

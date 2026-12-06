@@ -1783,6 +1783,8 @@ std::optional<OctagonDomain> FullSparseRelationalAbstractInterpretation::interfa
 
 void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
 {
+    if (isSyntheticByteTransferStore(stmt))
+        return;
     Base::handleSVFStatement(stmt);
     Timer timer(tStatement_);
     const ICFGNode* node = stmt->getICFGNode();

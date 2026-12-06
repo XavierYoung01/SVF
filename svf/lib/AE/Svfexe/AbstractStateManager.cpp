@@ -867,16 +867,19 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
                                        SVF::Interval& interval,
                                        SVF::AddressSet& addresses,
                                        bool& numericalMayBeUninitialized,
-                                       const ICFGNode* node)
+                                       const ICFGNode* node, u64_t alignment)
 {
     numericalMayBeUninitialized = false;
+    const bool pointerResult = accessType && accessType->isPointerTy();
     auto joinCell = [&](const ObjVar* object, const Interval& contents, const AddressSet& storedAddresses)
     {
-        // A new view changes the range of initialized bits. It does not
-        // supply an initialized value for a cell with neither value facet.
+        // An addressless result from one possible cell is an unknown
+        // pointer, even when a different cell supplies a known pointer.
+        if (pointerResult && storedAddresses.isBottom())
+            addresses.joinWith(AddressSet::top());
         if (contents.isBottom() && storedAddresses.isBottom())
             return;
-        const SVFType* cellType = object ? SVFIRAdapter::memoryCellType(*object) : nullptr;
+        const SVFType* cellType = object ? accessCellType(*object, accessType, alignment) : nullptr;
         if (SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType))
         {
             interval.joinWith(contents);
@@ -898,7 +901,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         // Only a direct address guarantees that this access starts at the
         // cell's first byte. A summarized offset cannot supply low bits.
         if (svfir->hasLittleEndianLayout() && SVFIRAdapter::directlyAddresses(*pointer, *object) &&
-                width < cellWidth && width % 8 == 0 && cellWidth % 8 == 0 &&
+                !inferredHeapCellType(*object) && width < cellWidth && width % 8 == 0 && cellWidth % 8 == 0 &&
                 !contents.isBottom() && contents.isSubsetOf(integerRange(cellWidth, true)))
             interval.joinWith(wrapIntegerInterval(contents, width, true));
         else
@@ -909,7 +912,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         interval = SVF::Interval::bottom();
         addresses = SVF::AddressSet::bottom();
         const SVF::AddressSet pointees = getAddressSet(pointer, node);
-        if (pointees.hasUnknownObject())
+        if (!pointees.isFinite() || (pointerResult && pointees.isBottom()))
         {
 
             interval = SVF::Interval::top();
@@ -925,7 +928,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
     }
     State& denseState = ensureState(node);
     const SVF::AddressSet pointees = getAddressSet(pointer, node);
-    if (pointees.hasUnknownObject())
+    if (!pointees.isFinite() || (pointerResult && pointees.isBottom()))
     {
 
         interval = SVF::Interval::top();
@@ -939,17 +942,25 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
     {
         const ObjVar* object = objectAt(location);
         if (!object || svfir->isNullOrBlkObj(object->getId()))
+        {
+            if (pointerResult)
+                addresses.joinWith(AddressSet::top());
             continue;
-        // A sparse route need not include the allocation's memory cell.
-        if (hostedArgvAllocation(object))
-            addresses.joinWith(hostedArgvStartupContents());
+        }
         if (denseState.memoryLayout().contains(location))
         {
             const SVF::Variable content = memoryVariable(*object, denseState);
             numericalMayBeUninitialized |=
                 denseState.numericalMayBeUninitialized(content);
-            joinCell(object, denseState.interval(content), denseState.addressSet(content));
+            // The object read includes hosted argv's startup alternatives
+            // before joinCell decides whether the pointer is addressless.
+            joinCell(object, denseState.interval(content), getAddressSet(object, node));
         }
+        // A sparse route need not include the allocation's memory cell.
+        else if (hostedArgvAllocation(object))
+            joinCell(object, Interval::bottom(), hostedArgvStartupContents());
+        else if (pointerResult)
+            addresses.joinWith(AddressSet::top());
     }
 }
 
@@ -972,10 +983,125 @@ bool AbstractInterpretation::canStrongStore(
 
 }
 
-NodeBS AbstractInterpretation::overlappingStoreCells(
-    const SVFType* access, const ObjVar& object) const
+void AbstractInterpretation::inferHeapCellTypes()
 {
-    const SVFType* cell = SVFIRAdapter::memoryCellType(object);
+    auto* pta = preAnalysis->getPointerAnalysis();
+    // The frontend's scalar guess can hide a malloc'd record's layout.
+    // Use a record layout only when the allocation is one whole record
+    // and all GEPs based on it use a constant member of that same layout.
+    for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Gep))
+    {
+        const auto* gep = SVFUtil::cast<GepStmt>(statement);
+        const auto* type = gep->getAccessPath().gepSrcPointeeType();
+        const auto& indices = gep->getOffsetVarAndGepTypePairVec();
+        const bool member = type && type->isStructTy() && gep->isConstantOffset() &&
+                            indices.size() == 2 &&
+                            gep->getAccessPath().constantIndex(indices.front().first) == 0;
+        for (NodeID id : pta->getPts(gep->getRHSVar()->getId()))
+        {
+            const BaseObjVar* base = svfir->getBaseObject(id);
+            if (!base || !base->isHeap() || !base->getType() ||
+                    base->getType()->isStructTy() || base->getType()->isArrayTy())
+                continue;
+            const bool oneRecord = member && id == base->getId() && !base->isFieldInsensitive() &&
+                                   base->isConstantByteSize() && base->getByteSizeOfObj() < Options::MaxFieldLimit() &&
+                                   base->getByteSizeOfObj() == type->getByteSize() &&
+                                   !type->getTypeInfo()->getByteSpans().empty() &&
+                                   type->getTypeInfo()->getNumOfFlattenElements() <= base->getMaxFieldOffsetLimit();
+            auto [entry, inserted] = heapRecordLayouts_.emplace(base->getId(), oneRecord ? type : nullptr);
+            if (!inserted && (!oneRecord || entry->second != type))
+                entry->second = nullptr;
+        }
+    }
+
+    NodeBS zeroAllocations;
+    for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Addr))
+    {
+        const auto* addr = SVFUtil::cast<AddrStmt>(statement);
+        if (addr->isZeroInitialized())
+            zeroAllocations.set(addr->getRHSVar()->getId());
+    }
+
+    const auto collect = [&](const ValVar* pointer, const SVFType* type,
+                             u64_t alignment, bool store)
+    {
+        if (!type || (!type->isPointerTy() && !SVFUtil::isa<SVFIntegerType>(type)) ||
+                !type->getByteSize() || alignment < type->getByteSize())
+            type = nullptr;
+
+        // Use base-wide consensus because different field IDs may denote the
+        // same bytes. A conflicting or synthetic store poisons that consensus.
+        for (NodeID id : pta->getPts(pointer->getId()))
+        {
+            const BaseObjVar* base = svfir->getBaseObject(id);
+            if (!base || !base->isHeap() || !base->getType() ||
+                    base->getType()->isStructTy() || base->getType()->isArrayTy())
+                continue;
+            if (heapRecordLayouts_.count(base->getId()) && heapRecordLayouts_.at(base->getId()))
+                continue;
+            if (store)
+                zeroAllocations.reset(base->getId());
+            else if (!zeroAllocations.test(base->getId()))
+                continue;
+            auto [entry, inserted] = heapCellTypes_.emplace(base->getId(), type);
+            if (!inserted && entry->second != type)
+                entry->second = nullptr;
+        }
+    };
+
+    for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Store))
+    {
+        const auto* store = SVFUtil::cast<StoreStmt>(statement);
+        if (isSyntheticByteTransferStore(store))
+            continue;
+        collect(store->getLHSVar(), store->getRHSVar()->getType(), store->getByteAlignment(), true);
+    }
+    // When calloc is the only initialization, agreeing aligned reads supply
+    // the view of the zero bytes even before there is a typed store.
+    for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Load))
+    {
+        const auto* load = SVFUtil::cast<LoadStmt>(statement);
+        collect(load->getRHSVar(), load->getLHSVar()->getType(), load->getByteAlignment(), false);
+    }
+}
+
+const SVFType* AbstractInterpretation::inferredHeapCellType(const ObjVar& object) const
+{
+    const BaseObjVar* base = svfir->getBaseObject(object.getId());
+    auto found = heapCellTypes_.find(base->getId());
+    return found != heapCellTypes_.end() ? found->second : nullptr;
+}
+
+const SVFType* AbstractInterpretation::boxMemoryCellType(const ObjVar& object) const
+{
+    const BaseObjVar* base = svfir->getBaseObject(object.getId());
+    const auto layout = heapRecordLayouts_.find(base->getId());
+    if (layout == heapRecordLayouts_.end() || !layout->second)
+        return SVFIRAdapter::memoryCellType(object);
+    const auto* field = SVFUtil::dyn_cast<GepObjVar>(&object);
+    const auto index = field ? static_cast<size_t>(field->getConstantFieldIdx()) : 0;
+    const auto* info = layout->second->getTypeInfo();
+    const auto& fields = Options::ModelArrays() ? info->getFlattenElementTypes()
+                         : info->getFlattenFieldTypes();
+    return index < fields.size() ? fields[index] : nullptr;
+}
+
+const SVFType* AbstractInterpretation::accessCellType(const ObjVar& object,
+        const SVFType* access, u64_t alignment) const
+{
+    const SVFType* type = inferredHeapCellType(object);
+    // Alignment rules out partial overlap between same-width accesses to
+    // different slots even when the heap model summarizes the slots.
+    if (!type)
+        return boxMemoryCellType(object);
+    return access && alignment >= access->getByteSize() &&
+           (!access->isPointerTy() || access == type) ? type : nullptr;
+}
+
+NodeBS AbstractInterpretation::overlappingStoreCells(
+    const SVFType* access, const ObjVar& object, const SVFType* cellType) const
+{
+    const SVFType* cell = cellType ? cellType : SVFIRAdapter::memoryCellType(object);
     if (!access || (access->getByteSize() && cell && !cell->isArrayTy() &&
                     !cell->isStructTy() && access->getByteSize() <= cell->getByteSize()))
         return {};
@@ -995,7 +1121,9 @@ void AbstractInterpretation::weakenMemoryCell(
     if (!state.memoryLayout().contains(adapter_.location(object)))
         return;
     const Variable content = memoryVariable(object, state);
-    const SVFType* type = SVFIRAdapter::memoryCellType(object);
+    const SVFType* type = inferredHeapCellType(object);
+    if (!type)
+        type = boxMemoryCellType(object);
     const auto* cell = type ? SVFUtil::dyn_cast<SVFIntegerType>(type) : nullptr;
     const unsigned width = cell ? cell->getBitWidth() : 0;
     const bool mayBeUninitialized = state.numericalMayBeUninitialized(content);
@@ -1007,6 +1135,72 @@ void AbstractInterpretation::weakenMemoryCell(
     if (mayBeUninitialized)
         state.addUninitializedNumericalAlternative(content);
     recordMemoryDefinition(object, node);
+}
+
+void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFGNode* node,
+        const Interval* extent)
+{
+    const bool whole = !extent || (base.isConstantByteSize() && base.getByteSizeOfObj() &&
+                       base.getByteSizeOfObj() < Options::MaxFieldLimit() &&
+                       Bound::finite(Rational(base.getByteSizeOfObj())) <= extent->lower());
+    const auto* typeInfo = base.getType()->getTypeInfo();
+    const auto& spans = typeInfo->getByteSpans();
+    const auto fieldCount = Options::ModelArrays() ? typeInfo->getNumOfFlattenElements()
+                            : typeInfo->getNumOfFlattenFields();
+    const bool boundedLayout = !base.isHeap() && !base.isFieldInsensitive() &&
+                               fieldCount <= base.getMaxFieldOffsetLimit();
+    State& state = ensureState(node);
+    NodeBS fields = svfir->getAllFieldsObjVars(&base);
+    fields.set(base.getId());
+    for (NodeID id : fields)
+    {
+        const ObjVar* object = svfir->getObjVar(id);
+        if (!object)
+            continue;
+        const SVFType* type = inferredHeapCellType(*object);
+        if (!type)
+            type = boxMemoryCellType(*object);
+        bool covered = whole;
+        if (!covered)
+        {
+            const auto* field = SVFUtil::dyn_cast<GepObjVar>(object);
+            const auto index = field ? static_cast<size_t>(field->getConstantFieldIdx()) : 0;
+            // The aggregate base summarizes the entire object. Its span
+            // cannot be inferred from the span of flattened field zero.
+            const bool separateField = field || (!base.getType()->isStructTy() &&
+                                                 !base.getType()->isArrayTy());
+            if (boundedLayout && separateField && index < spans.size() &&
+                    !inferredHeapCellType(*object))
+            {
+                const std::uint64_t begin = spans[index].begin;
+                const std::uint64_t end = spans[index].end;
+                if (extent->upper() <= Bound::finite(Rational::fromIntegerBits(&begin, 64, false)))
+                    continue;
+                covered = Bound::finite(Rational::fromIntegerBits(&end, 64, false)) <= extent->lower();
+            }
+        }
+        const Variable content = memoryVariable(*object, state);
+        const bool pointer = type && type->isPointerTy();
+        if (!covered || !type || type->isStructTy() || type->isArrayTy() ||
+                (pointer && !svfir->hasZeroNullPointerLayout()) ||
+                (!pointer && !SVFUtil::isa<SVFIntegerType>(type) &&
+                 content.type().kind != NumericKind::IEEEFloat))
+        {
+            weakenMemoryCell(*object, AddressSet::bottom(), node);
+            continue;
+        }
+        const Interval interval = pointer ? Interval::bottom() : Interval::singleton(Rational(0));
+        const AddressSet addresses = pointer ? AddressSet::singleton(Location::null()) : AddressSet::bottom();
+        if (canStrongStore(AddressSet::singleton(adapter_.location(base)), *object, state))
+            assignMemoryValue(state, content, interval, addresses);
+        else
+        {
+            State zero = topState();
+            assignMemoryValue(zero, content, interval, addresses);
+            state.joinValueFrom(content, zero, content);
+        }
+        recordMemoryDefinition(*object, node);
+    }
 }
 
 void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, const ICFGNode* node)
@@ -1054,11 +1248,18 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
 void AbstractInterpretation::storeValue(const ValVar* pointer,
                                         const SVF::Interval& interval,
                                         const SVF::AddressSet& addresses,
-                                        const ICFGNode* node, const SVFType* accessType)
+                                        const ICFGNode* node, const SVFType* accessType, u64_t alignment)
 {
     State& denseState = ensureState(node);
     const SVF::AddressSet pointees = getAddressSet(pointer, node);
     NodeBS weakened;
+    NodeBS writtenHeapCells;
+    const auto weakStore = [&](Variable content)
+    {
+        State written = topState();
+        assignMemoryValue(written, content, interval, addresses);
+        denseState.joinValueFrom(content, written, content);
+    };
     auto write = [&](SVF::Location location)
     {
         if (!denseState.memoryLayout().contains(location))
@@ -1067,7 +1268,30 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         if (!object || svfir->isNullOrBlkObj(object->getId()))
             return;
         const SVF::Variable content = memoryVariable(*object, denseState);
-        const NodeBS overlapping = overlappingStoreCells(accessType, *object);
+        const SVFType* cellType = accessCellType(*object, accessType, alignment);
+        if (inferredHeapCellType(*object))
+        {
+            // The scalar allocation has no byte partition for its modeled
+            // slots. Update each representative that may alias the write.
+            const bool exact = SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType);
+            const auto* base = svfir->getBaseObject(object->getId());
+            NodeBS aliases = svfir->getAllFieldsObjVars(base);
+            aliases.set(base->getId());
+            for (NodeID id : aliases)
+                if (writtenHeapCells.test_and_set(id))
+                    if (const auto* alias = svfir->getObjVar(id))
+                    {
+                        if (exact)
+                        {
+                            weakStore(memoryVariable(*alias, denseState));
+                            recordMemoryDefinition(*alias, node);
+                        }
+                        else
+                            weakenMemoryCell(*alias, addresses, node);
+                    }
+            return;
+        }
+        const NodeBS overlapping = overlappingStoreCells(accessType, *object, cellType);
         if (!overlapping.empty())
         {
             for (NodeID id : overlapping)
@@ -1076,7 +1300,32 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
                         weakenMemoryCell(*affected, addresses, node);
             return;
         }
-        const SVFType* cellType = SVFIRAdapter::memoryCellType(*object);
+        const auto cell = heapRecordLayouts_.find(svfir->getBaseObject(object->getId())->getId());
+        const auto* field = SVFUtil::dyn_cast<GepObjVar>(object);
+        const bool aliasesFirstField = cell != heapRecordLayouts_.end() && cell->second &&
+                                       (!field || field->getConstantFieldIdx() == 0);
+        if (aliasesFirstField)
+        {
+            // Both modeled IDs denote the first member of this allocation.
+            const BaseObjVar* base = svfir->getBaseObject(object->getId());
+            NodeBS aliases = svfir->getAllFieldsObjVars(base);
+            aliases.set(base->getId());
+            for (NodeID id : aliases)
+                if (const auto* alias = svfir->getObjVar(id))
+                {
+                    const auto* member = SVFUtil::dyn_cast<GepObjVar>(alias);
+                    if (member && member->getConstantFieldIdx() != 0)
+                        continue;
+                    if (accessType && !SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType))
+                        weakenMemoryCell(*alias, addresses, node);
+                    else
+                    {
+                        weakStore(memoryVariable(*alias, denseState));
+                        recordMemoryDefinition(*alias, node);
+                    }
+                }
+            return;
+        }
         if (accessType && !SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType))
         {
             weakenMemoryCell(*object, addresses, node);
@@ -1091,11 +1340,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         // cells). Retain the unchanged alternative, including initialization
         // and address facets. Sequential weak writes overapproximate the
         // choice of one target; they do not assert that all targets changed.
-        {
-            State written = topState();
-            assignMemoryValue(written, content, interval, addresses);
-            denseState.joinValueFrom(content, written, content);
-        }
+        weakStore(content);
     };
 
     if (pointees.hasUnknownObject())

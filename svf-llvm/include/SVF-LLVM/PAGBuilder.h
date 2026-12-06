@@ -458,6 +458,7 @@ protected:
                     pag->getGNode(getValueNode(cs->getArgOperand(0))));
                 edge->addArrSize(
                     pag->getGNode(getValueNode(cs->getArgOperand(1))));
+                edge->setZeroInitialized();
             }
         }
         else
@@ -560,15 +561,18 @@ protected:
             setCurrentBBAndValueForPAGEdge(edge);
     }
     /// Add Load edge
-    inline LoadStmt* addLoadEdge(NodeID src, NodeID dst)
+    inline LoadStmt* addLoadEdge(NodeID src, NodeID dst, u64_t alignment = 0)
     {
         auto* edge = pag->addLoadStmt(src, dst);
         if (edge)
+        {
+            edge->setByteAlignment(alignment);
             setCurrentBBAndValueForPAGEdge(edge);
+        }
         return edge;
     }
     /// Add Store edge
-    inline void addStoreEdge(NodeID src, NodeID dst)
+    inline void addStoreEdge(NodeID src, NodeID dst, u64_t alignment = 0)
     {
         ICFGNode* node;
         if (const Instruction* inst = SVFUtil::dyn_cast<Instruction>(curVal))
@@ -577,7 +581,10 @@ protected:
         else
             node = nullptr;
         if (StoreStmt* edge = pag->addStoreStmt(src, dst, node))
+        {
+            edge->setByteAlignment(alignment);
             setCurrentBBAndValueForPAGEdge(edge);
+        }
     }
     /// Add Call edge
     inline void addCallEdge(NodeID src, NodeID dst, const CallICFGNode* cs, const FunEntryICFGNode* entry)
