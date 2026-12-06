@@ -11,6 +11,15 @@
 
 using namespace SVF;
 
+namespace
+{
+bool isBoolean(const SVFVar* value)
+{
+    const auto* type = value->getType() ? SVFUtil::dyn_cast<SVFIntegerType>(value->getType()) : nullptr;
+    return type && type->getBitWidth() == 1;
+}
+}
+
 void PackRules::setPacks(RelationPacking packs)
 {
     packs_ = std::move(packs);
@@ -117,13 +126,19 @@ std::optional<LinearExpression> PackRules::expression(const SVFStmt* stmt, std::
 {
     if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(stmt))
     {
-        // Only value-preserving integer copies keep a relation.
-        if (copy->getCopyKind() != CopyStmt::COPYVAL && copy->getCopyKind() != CopyStmt::SEXT)
-            return std::nullopt;
-        return operand(copy->getRHSVar(), pack);
+        if (copy->getCopyKind() == CopyStmt::COPYVAL)
+            return operand(copy->getRHSVar(), pack);
+        // Sign extension preserves signed integers. The Boolean encoding
+        // can hold 1 for true, which sign extends to -1 in LLVM.
+        if (copy->isSext() && !isBoolean(copy->getRHSVar()))
+            return operand(copy->getRHSVar(), pack);
+        return std::nullopt;
     }
     if (const auto* binary = SVFUtil::dyn_cast<BinaryOPStmt>(stmt))
     {
+        // Unsigned no-wrap alone does not preserve the signed difference.
+        if (!binary->hasNoSignedWrap() || isBoolean(binary->getRes()))
+            return std::nullopt;
         const auto lhs = operand(binary->getOpVar(0), pack);
         const auto rhs = operand(binary->getOpVar(1), pack);
         if (!lhs || !rhs)
@@ -161,12 +176,6 @@ namespace
 const SVFStmt* uniqueDefinition(const SVFVar* value)
 {
     return value->getInEdges().size() == 1 ? *value->getInEdges().begin() : nullptr;
-}
-
-bool isBoolean(const SVFVar* value)
-{
-    const auto* type = value->getType() ? SVFUtil::dyn_cast<SVFIntegerType>(value->getType()) : nullptr;
-    return type && type->getBitWidth() == 1;
 }
 
 // Trace only encodings that determine the truth of a single comparison.
