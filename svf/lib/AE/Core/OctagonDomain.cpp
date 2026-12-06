@@ -61,6 +61,14 @@ std::size_t opposite(std::size_t node)
 class OctagonStorage final
 {
 public:
+    using Version = std::uint64_t;
+    struct ClosureCache
+    {
+        Version version;
+        unsigned policy = 0;
+        std::unique_ptr<const OctagonStorage> closed;
+    };
+
     struct ScratchMatrixTag
     {
     };
@@ -94,15 +102,36 @@ public:
     }
 
     std::unique_ptr<OctagonStorage> clone(
-        bool componentCopyOnWrite = true) const
+        bool componentCopyOnWrite = true, bool shareClosure = true) const
     {
+        // Unchanged copies can share a fill even if neither has been read yet.
+        if (shareClosure && !bottom && !stronglyClosed)
+            closureCache();
         auto result = std::make_unique<OctagonStorage>(*this);
+        if (!shareClosure)
+            result->closureCache_.reset();
         if (kind_ == OctagonStorageKind::ComponentDense &&
                 !componentCopyOnWrite)
             for (Component& component : result->components_)
                 component.matrix =
                     std::make_shared<std::vector<Bound>>(*component.matrix);
         return result;
+    }
+
+    ClosureCache& closureCache() const
+    {
+        if (!closureCache_ || closureCache_->version != version_)
+            closureCache_ = std::make_shared<ClosureCache>(ClosureCache{version_, 0, nullptr});
+        return *closureCache_;
+    }
+
+    void setBottom(bool value)
+    {
+        if (bottom != value)
+        {
+            noteMutation();
+            bottom = value;
+        }
     }
 
     std::size_t nodes() const
@@ -152,6 +181,7 @@ public:
 
     void set(std::size_t row, std::size_t column, const Bound& value)
     {
+        noteMutation();
         switch (kind_)
         {
         case OctagonStorageKind::DenseHalf:
@@ -253,6 +283,7 @@ public:
 
         const std::vector<std::size_t> variables =
             components_[owner].variables;
+        noteMutation();
         const std::size_t first = positiveNode(dimension);
         const std::size_t second = negativeNode(dimension);
         for (const std::size_t variable : variables)
@@ -396,7 +427,7 @@ public:
         for (std::size_t row = 0; row < nodes(); ++row)
             for (std::size_t column = 0; column < nodes(); ++column)
                 result.set(row, column, at(row, column));
-        result.bottom = bottom;
+        result.setBottom(bottom);
         result.stronglyClosed = stronglyClosed;
         return result;
     }
@@ -480,7 +511,7 @@ public:
                     rebuilt.setComponent(row, column, value);
                 }
         }
-        rebuilt.bottom = bottom;
+        rebuilt.setBottom(bottom);
         rebuilt.stronglyClosed = stronglyClosed;
         *this = std::move(rebuilt);
     }
@@ -553,6 +584,17 @@ public:
     bool stronglyClosed = true;
 
 private:
+    void noteMutation()
+    {
+        ++version_;
+        // A peer with the old matrix can still use the old cache entry.
+        if (closureCache_)
+            closureCache_.reset();
+    }
+
+    Version version_ = 0;
+    mutable std::shared_ptr<ClosureCache> closureCache_;
+
     struct Component
     {
         std::vector<std::size_t> variables;
@@ -1642,7 +1684,7 @@ public:
         forget(state_, dimension);
         if (value.isBottom())
         {
-            state_.bottom = true;
+            state_.setBottom(true);
             return;
         }
         if (value.upper().isFinite())
@@ -1892,7 +1934,7 @@ private:
         if (!expression.terms().empty())
             return false;
         if (expression.constant().isZero())
-            state.bottom = true;
+            state.setBottom(true);
         return true;
     }
 
@@ -1905,7 +1947,7 @@ private:
         {
             const int sign = expression.constant().sign();
             if (sign > 0 || (sign == 0 && strict))
-                state.bottom = true;
+                state.setBottom(true);
             return true;
         }
 
@@ -2402,7 +2444,7 @@ private:
         {
             if (isNegativeDiagonal(state.at(node, node)))
             {
-                state.bottom = true;
+                state.setBottom(true);
                 return true;
             }
         }
@@ -2609,10 +2651,26 @@ private:
     {
         if (state.bottom || state.stronglyClosed)
             return state;
-        normalizedStorage.emplace(
-            std::move(*state.clone(options_.componentCopyOnWrite)));
-        normalize(*normalizedStorage);
-        return *normalizedStorage;
+
+        // The original matrix is still needed by widening. A normalized
+        // read must leave it intact, including any absent constraints.
+        auto& cache = state.closureCache();
+        const unsigned policy = (options_.strongClosure ? 1 : 0) |
+                                (options_.integerTightening ? 2 : 0);
+        if (cache.closed && cache.policy == policy)
+            return *cache.closed;
+
+        auto closed = state.clone(options_.componentCopyOnWrite, false);
+        normalize(*closed);
+        if (cache.closed)
+        {
+            // Keep an earlier snapshot valid for users of a different policy.
+            normalizedStorage.emplace(std::move(*closed));
+            return *normalizedStorage;
+        }
+        cache.policy = policy;
+        cache.closed = std::move(closed);
+        return *cache.closed;
     }
 
     void addNodeTerm(LinearExpression& expression,
