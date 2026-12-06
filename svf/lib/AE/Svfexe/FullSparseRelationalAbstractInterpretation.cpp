@@ -1883,9 +1883,10 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
             continue;
         const Variable variable = adapter_.variable(*SVFUtil::cast<ValVar>(target));
         std::optional<LinearExpression> expression = rules_.expression(stmt, packIndex);
+        const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt);
         bool incompatibleLoad = false;
         if (!expression)
-            if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
+            if (load)
             {
                 const auto* pointer = SVFUtil::dyn_cast<ValVar>(load->getRHSVar());
                 const AddressSet sources = pointer ? getAddressSet(pointer, node) : AddressSet::top();
@@ -1903,8 +1904,20 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
                     if (count == 1 && only && !incompatibleLoad)
                     {
                         const Variable content = adapter_.contentVariable(*only);
-                        if (rules_.contains(content, packIndex) && !nativeValue(content, node).isTop())
-                            expression = LinearExpression(content);
+                        if (rules_.contains(content, packIndex))
+                        {
+                            const auto& box = state(node);
+                            const auto* type = SVFUtil::cast<SVFIntegerType>(target->getType());
+                            const unsigned width = type->getBitWidth();
+                            const Interval bounds = nativeValue(content, node);
+                            // A weakened cell has its full integer range.
+                            // Treat it like Top when deciding to create an
+                            // exact load relation from Box memory evidence.
+                            if (memoryVariable(*only, box) == content &&
+                                    !box.numericalMayBeUninitialized(content) && !bounds.isBottom() &&
+                                    !integerRange(width, width != 1).isSubsetOf(bounds))
+                                expression = LinearExpression(content);
+                        }
                     }
                 }
             }
@@ -1935,13 +1948,21 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
                     pack->assume(lessEqual(LinearExpression(variable), LinearExpression(native.upper().value())));
             }
         }
-        else if (incompatibleLoad)
-        {
-            pack->forget(variable);
-            ++interval_;
-        }
         else
-            seed(*pack, variable, node);
+        {
+            const auto* type = load && target->getType()
+                               ? SVFUtil::dyn_cast<SVFIntegerType>(target->getType()) : nullptr;
+            const unsigned width = type ? type->getBitWidth() : 0;
+            // A complete integer range and an uninitialized Box load
+            // contribute no useful numerical fact to the octagon.
+            if (incompatibleLoad || (width && integerRange(width, width != 1).isSubsetOf(native)))
+            {
+                pack->forget(variable);
+                ++interval_;
+            }
+            else
+                seed(*pack, variable, node);
+        }
     }
 }
 
