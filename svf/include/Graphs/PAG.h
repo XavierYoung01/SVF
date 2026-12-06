@@ -109,6 +109,7 @@ private:
     static std::string pagReadFromTxt;
 
     std::string moduleIdentifier;
+    bool littleEndianLayout = false;
 
     /// Constructor
     PAG(bool buildFromFile);
@@ -117,6 +118,9 @@ private:
     void destroy();
 
 public:
+    /// Byte order known from all input layouts. Serialized/text PAGs default to unknown.
+    bool hasLittleEndianLayout() const { return littleEndianLayout; }
+
 
     /// Singleton design here to make sure we only have one instance during any analysis
     //@{

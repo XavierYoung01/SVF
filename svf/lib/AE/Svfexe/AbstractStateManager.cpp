@@ -863,13 +863,47 @@ void AbstractInterpretation::updateValue(const SVFVar* var,
     }
 }
 
-void AbstractInterpretation::loadValue(const ValVar* pointer,
+void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* accessType,
                                        SVF::Interval& interval,
                                        SVF::AddressSet& addresses,
                                        bool& numericalMayBeUninitialized,
                                        const ICFGNode* node)
 {
     numericalMayBeUninitialized = false;
+    auto joinCell = [&](const ObjVar* object, const Interval& contents, const AddressSet& storedAddresses)
+    {
+        const auto* cell = object ? SVFIRAdapter::mismatchedIntegerCell(accessType, *object) : nullptr;
+        if (!cell)
+        {
+            interval.joinWith(contents);
+            addresses.joinWith(storedAddresses);
+            return;
+        }
+
+        const unsigned width = SVFUtil::cast<SVFIntegerType>(accessType)->getBitWidth();
+        const unsigned cellWidth = cell->getBitWidth();
+        // Only a direct address guarantees that this access starts at the
+        // cell's first byte. A summarized offset cannot supply low bits.
+        const AddrStmt* addr = nullptr;
+        for (const SVFStmt* incoming : pointer->getInEdges())
+        {
+            // Store edges use the pointer as the destination address.
+            if (SVFUtil::isa<StoreStmt>(incoming))
+                continue;
+            if (addr || !(addr = SVFUtil::dyn_cast<AddrStmt>(incoming)))
+            {
+                addr = nullptr;
+                break;
+            }
+        }
+        if (svfir->hasLittleEndianLayout() && addr && addr->getRHSVar()->getId() == object->getId() &&
+                width < cellWidth && width % 8 == 0 && cellWidth % 8 == 0 &&
+                !contents.isBottom() && contents.isSubsetOf(integerRange(cellWidth, true)))
+            interval.joinWith(wrapIntegerInterval(contents, width, true));
+        else
+            interval.joinWith(integerRange(width, width != 1));
+        addresses.joinWith(AddressSet::top());
+    };
     if (!adapter_.contains(*pointer))
     {
         interval = SVF::Interval::bottom();
@@ -884,8 +918,8 @@ void AbstractInterpretation::loadValue(const ValVar* pointer,
         }
         for (SVF::Location location : pointees)
         {
-            interval.joinWith(getMemoryInterval(location, node));
-            addresses.joinWith(getMemoryAddressSet(location, node));
+            joinCell(objectAt(location), getMemoryInterval(location, node),
+                     getMemoryAddressSet(location, node));
         }
         return;
     }
@@ -914,8 +948,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer,
             const SVF::Variable content = memoryVariable(*object, denseState);
             numericalMayBeUninitialized |=
                 denseState.numericalMayBeUninitialized(content);
-            interval.joinWith(denseState.interval(content));
-            addresses.joinWith(denseState.addressSet(content));
+            joinCell(object, denseState.interval(content), denseState.addressSet(content));
         }
     }
 }
@@ -942,7 +975,7 @@ bool AbstractInterpretation::canStrongStore(
 void AbstractInterpretation::storeValue(const ValVar* pointer,
                                         const SVF::Interval& interval,
                                         const SVF::AddressSet& addresses,
-                                        const ICFGNode* node)
+                                        const ICFGNode* node, const SVFType* accessType)
 {
     State& denseState = ensureState(node);
     const SVF::AddressSet pointees = getAddressSet(pointer, node);
@@ -954,6 +987,17 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         if (!object || svfir->isNullOrBlkObj(object->getId()))
             return;
         const SVF::Variable content = memoryVariable(*object, denseState);
+        if (const auto* cell = SVFIRAdapter::mismatchedIntegerCell(accessType, *object))
+        {
+            // The cell model cannot splice bytes. Keep a full-width bound
+            // and retain any uninitialized alternative from before the write.
+            const bool mayBeUninitialized = denseState.numericalMayBeUninitialized(content);
+            const unsigned width = cell->getBitWidth();
+            assignMemoryValue(denseState, content, integerRange(width, width != 1), AddressSet::top());
+            if (mayBeUninitialized)
+                denseState.addUninitializedNumericalAlternative(content);
+            return;
+        }
         if (canStrongStore(pointees, *object, denseState))
         {
             assignMemoryValue(denseState, content, interval, addresses);

@@ -85,7 +85,8 @@ protected:
     void installComponentInput(const ICFGNode*, ComponentInput) override;
     State propagatedState(const State& source) const override;
     void storeValue(const ValVar* pointer, const Interval& interval,
-                    const AddressSet& addresses, const ICFGNode* node) override;
+                    const AddressSet& addresses, const ICFGNode* node,
+                    const SVFType* accessType = nullptr) override;
     /// Memory-definition support per node (integrated reuse moves it aside).
     Map<const ICFGNode*, NodeBS>& memorySupport()
     {

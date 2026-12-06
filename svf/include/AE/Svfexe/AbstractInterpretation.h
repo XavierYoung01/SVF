@@ -243,7 +243,7 @@ public:
         const ICFGNode* node);
 
     /// Virtual so full-sparse can layer the GepObj overlay on top.
-    virtual void loadValue(const ValVar* pointer,
+    virtual void loadValue(const ValVar* pointer, const SVFType* accessType,
                            SVF::Interval& interval,
                            SVF::AddressSet& addresses,
                            bool& numericalMayBeUninitialized,
@@ -251,7 +251,7 @@ public:
     virtual void storeValue(const ValVar* pointer,
                             const SVF::Interval& interval,
                             const SVF::AddressSet& addresses,
-                            const ICFGNode* node);
+                            const ICFGNode* node, const SVFType* accessType = nullptr);
 
     struct AllocationSizeBounds
     {

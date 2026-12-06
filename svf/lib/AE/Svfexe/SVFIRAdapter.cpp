@@ -195,6 +195,19 @@ bool SVFIRAdapter::isCompatibleIntegerAccess(const SVFVar& value, const ObjVar& 
            access->getByteSize() && access->getByteSize() == cell->getByteSize();
 }
 
+const SVFIntegerType* SVFIRAdapter::mismatchedIntegerCell(const SVFType* accessType, const ObjVar& object)
+{
+    const auto* access = accessType ? SVFUtil::dyn_cast<SVFIntegerType>(accessType) : nullptr;
+    if (!access || !access->getBitWidth() || !access->getByteSize())
+        return nullptr;
+    const SVFType* type = objectContentType(object);
+    const auto* cell = type ? SVFUtil::dyn_cast<SVFIntegerType>(type) : nullptr;
+    if (!cell || !cell->getBitWidth() || !cell->getByteSize())
+        return nullptr;
+    return access->getBitWidth() != cell->getBitWidth() ||
+           access->getByteSize() != cell->getByteSize() ? cell : nullptr;
+}
+
 const ObjVar& SVFIRAdapter::object(Location location) const
 {
     const auto* result = pag_.getObjVar(location.id());

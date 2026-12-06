@@ -372,6 +372,8 @@ static const LoadStmt* findBackingLoad(const SVFVar* var)
 bool AbstractInterpretation::isBackingLoadCurrent(
     const LoadStmt& load, const ObjVar& object, const ICFGNode* branch)
 {
+    if (SVFIRAdapter::mismatchedIntegerCell(load.getLHSVar()->getType(), object))
+        return false;
     const auto* base = svfir->getBaseObject(object.getId());
     auto* pta = preAnalysis->getPointerAnalysis();
     FIFOWorkList<const ICFGNode*> pending;
@@ -1625,8 +1627,8 @@ void AbstractInterpretation::updateStateOnLoad(const LoadStmt* load)
     SVF::Interval interval;
     SVF::AddressSet addresses;
     bool numericalMayBeUninitialized = false;
-    loadValue(SVFUtil::cast<ValVar>(load->getRHSVar()), interval, addresses,
-              numericalMayBeUninitialized, node);
+    loadValue(SVFUtil::cast<ValVar>(load->getRHSVar()), load->getLHSVar()->getType(),
+              interval, addresses, numericalMayBeUninitialized, node);
 
     updateValue(load->getLHSVar(), interval, addresses, node);
     if (numericalMayBeUninitialized)
@@ -1640,7 +1642,7 @@ void AbstractInterpretation::updateStateOnStore(const StoreStmt* store)
 
     storeValue(SVFUtil::cast<ValVar>(store->getLHSVar()),
                getInterval(store->getRHSVar(), node),
-               getAddressSet(store->getRHSVar(), node), node);
+               getAddressSet(store->getRHSVar(), node), node, store->getRHSVar()->getType());
 
 }
 

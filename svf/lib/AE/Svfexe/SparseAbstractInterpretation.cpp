@@ -260,10 +260,10 @@ propagatedState(const State& source) const
 void FullSparseAbstractInterpretation::storeValue(const ValVar* pointer,
         const Interval& interval,
         const AddressSet& addresses,
-        const ICFGNode* node)
+        const ICFGNode* node, const SVFType* accessType)
 {
     const AddressSet targets = Base::getAddressSet(pointer, node);
-    Base::storeValue(pointer, interval, addresses, node);
+    Base::storeValue(pointer, interval, addresses, node, accessType);
     auto record = [&](Location location)
     {
         const ObjVar* object = objectAt(location);

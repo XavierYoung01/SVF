@@ -67,6 +67,13 @@ PAG* PAGBuilder::build()
         return pag;
 
 
+    const auto& modules = llvmModuleSet()->getLLVMModules();
+    pag->littleEndianLayout = !modules.empty() &&
+        std::all_of(modules.begin(), modules.end(), [](const Module& module)
+        {
+            return !module.getDataLayoutStr().empty() && module.getDataLayout().isLittleEndian();
+        });
+
     createFunObjVars();
 
     /// build icfg
