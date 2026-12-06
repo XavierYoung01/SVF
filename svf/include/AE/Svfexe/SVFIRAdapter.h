@@ -35,6 +35,7 @@ class ConstIntObjVar;
 class ConstIntValVar;
 class ObjVar;
 class PAG;
+class SVFVar;
 class ValVar;
 
 /// Translate frontend types while preserving the PAG identity in each key.
@@ -56,6 +57,8 @@ public:
     const ValVar* value(SVF::Variable variable) const;
     SVF::Location location(const ObjVar& object) const;
     SVF::Variable contentVariable(const ObjVar& object) const;
+    /// Check that an integer access covers the modeled cell with the same type.
+    static bool isCompatibleIntegerAccess(const SVFVar& value, const ObjVar& object);
     const ObjVar& object(SVF::Location location) const;
     void registerObject(const ObjVar& object) const;
 

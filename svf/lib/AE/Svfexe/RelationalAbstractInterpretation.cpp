@@ -192,7 +192,15 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
             for (const auto& [variable, pack] : rules_.owners())
                 if (!adapter_.value(variable))
                 {
-                    seedFromBox(packs, variable, box);
+                    const ObjVar* object = svfir->getObjVar(variable.id());
+                    if (object && SVFIRAdapter::isCompatibleIntegerAccess(*store->getRHSVar(), *object))
+                        seedFromBox(packs, variable, box);
+                    else
+                    {
+                        for (const auto p : pack)
+                            packs[p].forget(variable);
+                        ++intervalAssignments_;
+                    }
                 }
             return;
         }
@@ -208,6 +216,12 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
             const auto p = rules_.packOf(content);
             if (!p)
                 continue;
+            if (!SVFIRAdapter::isCompatibleIntegerAccess(*store->getRHSVar(), *object))
+            {
+                packs[*p].forget(content);
+                ++intervalAssignments_;
+                continue;
+            }
             const bool strong = count == 1 && canStrongStore(targets, *object, box);
             OctagonDomain written = packs[*p];
             if (const auto value = rules_.storeExpression(stmt, content, *p))
@@ -249,6 +263,7 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
     const Variable variable = adapter_.variable(*SVFUtil::cast<ValVar>(target));
 
     std::optional<LinearExpression> value = rules_.expression(stmt, *p);
+    bool incompatibleLoad = false;
     if (!value)
         if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
         {
@@ -263,8 +278,9 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
                     {
                         ++count;
                         only = objectAt(location);
+                        incompatibleLoad |= !only || !SVFIRAdapter::isCompatibleIntegerAccess(*target, *only);
                     }
-                if (count == 1 && only)
+                if (count == 1 && only && !incompatibleLoad)
                 {
                     const Variable content = adapter_.contentVariable(*only);
                     if (rules_.packOf(content) == p && !box.numericalMayBeUninitialized(content))
@@ -287,6 +303,11 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
                 packs[*p].assume(lessEqual(LinearExpression(variable),
                                            LinearExpression(native.upper().value())));
         }
+    }
+    else if (incompatibleLoad)
+    {
+        packs[*p].forget(variable);
+        ++intervalAssignments_;
     }
     else
         seedFromBox(packs, variable, box);

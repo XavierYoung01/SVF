@@ -79,29 +79,31 @@ SVF::NumericType numericType(const SVFVar& variable)
     return numericType(variable.getType(), variable.isPointer());
 }
 
-SVF::NumericType contentNumericType(const ObjVar& object)
+const SVFType* objectContentType(const ObjVar& object)
 {
     const auto* gep = SVFUtil::dyn_cast<GepObjVar>(&object);
     if (!gep)
-        return numericType(object);
+        return object.getType();
 
     // GepObjVar::getType() asserts for overflow/summary fields and opaque
-    // aggregates. Inspect the flattened layout with an explicit bounds check
-    // so ordinary fields keep their precise type while such implementation
-    // objects conservatively use Real.
+    // aggregates. Check the flattened layout before using a field type.
     const SVFType* baseType = gep->getBaseObj()->getType();
     if (!baseType)
-        return SVF::NumericType::real();
+        return nullptr;
     const StInfo* typeInfo = baseType->getTypeInfo();
     const auto& elementTypes =
         Options::ModelArrays() ? typeInfo->getFlattenElementTypes()
         : typeInfo->getFlattenFieldTypes();
     const auto offset = static_cast<std::size_t>(gep->getConstantFieldIdx());
-    if (offset >= elementTypes.size())
-        return SVF::NumericType::real();
-    const SVFType* elementType = elementTypes[offset];
-    return numericType(elementType,
-                       elementType && elementType->isPointerTy());
+    return offset < elementTypes.size() ? elementTypes[offset] : nullptr;
+}
+
+SVF::NumericType contentNumericType(const ObjVar& object)
+{
+    if (!SVFUtil::isa<GepObjVar>(&object))
+        return numericType(object);
+    const SVFType* type = objectContentType(object);
+    return type ? numericType(type, type->isPointerTy()) : SVF::NumericType::real();
 }
 
 template <typename Constant>
@@ -181,6 +183,16 @@ Variable SVFIRAdapter::contentVariable(const ObjVar& object) const
 {
     return Variable(object.getId(), contentNumericType(object),
                     Variable::Role::ObjectContent);
+}
+
+bool SVFIRAdapter::isCompatibleIntegerAccess(const SVFVar& value, const ObjVar& object)
+{
+    const SVFType* valueType = value.getType();
+    const SVFType* cellType = objectContentType(object);
+    const auto* access = valueType ? SVFUtil::dyn_cast<SVFIntegerType>(valueType) : nullptr;
+    const auto* cell = cellType ? SVFUtil::dyn_cast<SVFIntegerType>(cellType) : nullptr;
+    return access && cell && access->getBitWidth() && access->getBitWidth() == cell->getBitWidth() &&
+           access->getByteSize() && access->getByteSize() == cell->getByteSize();
 }
 
 const ObjVar& SVFIRAdapter::object(Location location) const

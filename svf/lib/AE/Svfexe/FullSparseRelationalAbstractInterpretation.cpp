@@ -1795,7 +1795,16 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
                 if (!adapter_.value(variable))
                     for (const auto pack : packs)
                         if (OctagonDomain* written = writePack(node, pack))
-                            seed(*written, variable, node);
+                        {
+                            const ObjVar* object = svfir->getObjVar(variable.id());
+                            if (object && SVFIRAdapter::isCompatibleIntegerAccess(*store->getRHSVar(), *object))
+                                seed(*written, variable, node);
+                            else
+                            {
+                                written->forget(variable);
+                                ++interval_;
+                            }
+                        }
             return;
         }
         std::size_t count = 0;
@@ -1807,10 +1816,19 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
             if (!object)
                 continue;
             const Variable content = adapter_.contentVariable(*object);
+            const bool compatible = SVFIRAdapter::isCompatibleIntegerAccess(*store->getRHSVar(), *object);
             const bool strong = count == 1 && canStrongStore(targets, *object, ensureState(node));
             for (const auto pack : rules_.packsOf(content))
                 if (OctagonDomain* current = writePack(node, pack))
                 {
+                    // Box also models a cell as one value. Its bound for a
+                    // partial or reinterpreted write cannot seed the pack.
+                    if (!compatible)
+                    {
+                        current->forget(content);
+                        ++interval_;
+                        continue;
+                    }
                     OctagonDomain written = *current;
                     if (const auto value = rules_.storeExpression(stmt, content, pack))
                     {
@@ -1841,6 +1859,7 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
             continue;
         const Variable variable = adapter_.variable(*SVFUtil::cast<ValVar>(target));
         std::optional<LinearExpression> expression = rules_.expression(stmt, packIndex);
+        bool incompatibleLoad = false;
         if (!expression)
             if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
             {
@@ -1855,8 +1874,9 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
                         {
                             ++count;
                             only = objectAt(location);
+                            incompatibleLoad |= !only || !SVFIRAdapter::isCompatibleIntegerAccess(*target, *only);
                         }
-                    if (count == 1 && only)
+                    if (count == 1 && only && !incompatibleLoad)
                     {
                         const Variable content = adapter_.contentVariable(*only);
                         if (rules_.contains(content, packIndex) && !nativeValue(content, node).isTop())
@@ -1890,6 +1910,11 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
                 if (native.upper().isFinite())
                     pack->assume(lessEqual(LinearExpression(variable), LinearExpression(native.upper().value())));
             }
+        }
+        else if (incompatibleLoad)
+        {
+            pack->forget(variable);
+            ++interval_;
         }
         else
             seed(*pack, variable, node);
