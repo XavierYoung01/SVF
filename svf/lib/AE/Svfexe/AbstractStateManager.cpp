@@ -669,7 +669,12 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
 {
     const State& denseState = ensureState(node);
     const SVF::Variable content = memoryVariable(*var, denseState);
-    return denseState.addressSet(content);
+    SVF::AddressSet contents = denseState.addressSet(content);
+    // A sparse route can start at a later write, and subobjects may use
+    // separate cells. The vector summary still includes its startup values.
+    if (hostedArgvAllocation(var))
+        contents.joinWith(hostedArgvStartupContents());
+    return contents;
 }
 
 SVF::AddressSet AbstractInterpretation::getAddressSet(const SVFVar* var,
@@ -810,13 +815,7 @@ SVF::AddressSet AbstractInterpretation::getMemoryAddressSet(
 {
     if (location.isNull())
         return SVF::AddressSet::bottom();
-    const auto& object = adapter_.object(location);
-    SVF::AddressSet contents = getAddressSet(&object, node);
-    // A sparse route can start at a later write, and subobjects may use
-    // separate cells. The vector summary still includes its startup values.
-    if (hostedArgvAllocation(&object))
-        contents.joinWith(hostedArgvStartupContents());
-    return contents;
+    return getAddressSet(&adapter_.object(location), node);
 }
 
 bool AbstractInterpretation::hasMemoryValue(SVF::Location location,
