@@ -203,6 +203,7 @@ struct Trace
     }
     int classOverride = -1;
     std::vector<std::uint8_t> eventKinds;
+    std::vector<float> eventIntra; // AE_PAR_DUMP with AE_PAR_INTRA: intra-node cost
     std::vector<std::size_t> fixpointFirstEvent; // AE_PAR_DUMP: barrier positions
     std::vector<EventRecord> records;
     std::uint32_t readyFrom[2] = {NoEvent, NoEvent};
@@ -368,6 +369,8 @@ struct Trace
                 }), deps.end());
                 eventDeps.push_back(deps);
                 eventKinds.push_back(static_cast<std::uint8_t>(kind));
+                if (intra.on)
+                    eventIntra.push_back(static_cast<float>(intraCost));
             }
             if (done.f[D] > span[D])
                 spanEvent[0] = done.event;
@@ -892,7 +895,8 @@ void mark(const char* name)
 
 namespace
 {
-/// AE_PAR_DUMP: nodes, activations and events with every dependence.
+/// AE_PAR_DUMP: nodes, activations and events with every dependence; with
+/// AE_PAR_INTRA, each event line ends with its intra-node cost in ns.
 void dumpEvents(Trace& t)
 {
     std::ofstream out(t.dumpPath);
@@ -927,6 +931,8 @@ void dumpEvents(Trace& t)
                 out << ':' << dep.detail;
             first = false;
         }
+        if (e < t.eventIntra.size())
+            out << '\t' << static_cast<long long>(t.eventIntra[e] * 1e9);
         out << '\n';
     }
 }
