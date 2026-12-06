@@ -27,6 +27,8 @@
 //
 
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AE/Svfexe/AEParTrace.h"
+#include <functional>
 #include "AE/Svfexe/RelationalOptions.h"
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
@@ -315,6 +317,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         assert(false && "No entry functions found for analysis");
         return;
     }
+    partrace::beginFixpoint(icfg);
     // handle Global ICFGNode of SVFModule
     handleGlobalNode();
     const ICFGNode* globalNode = icfg->getGlobalICFGNode();
@@ -344,6 +347,50 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         }
         copyAbstractState(globalNode, funEntry);
         handleFunction(funEntry, nullptr);
+    }
+    partrace::endFixpoint();
+    if (partrace::enabled())
+    {
+        // Static WTO structure of every function (E-150).
+        std::size_t functions = 0, nodes = 0, top = 0, topCycles = 0, cycles = 0, cycleNodes = 0;
+        std::size_t maxDepth = 0, largestCycle = 0, largestTop = 0;
+        std::function<std::size_t(const ICFGWTOComp*, std::size_t)> walk =
+            [&](const ICFGWTOComp* comp, std::size_t depth) -> std::size_t
+        {
+            const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp);
+            if (!cycle)
+                return 1;
+            ++cycles;
+            maxDepth = std::max(maxDepth, depth);
+            std::size_t size = 1;
+            for (const ICFGWTOComp* child : cycle->getWTOComponents())
+                size += walk(child, depth + 1);
+            largestCycle = std::max(largestCycle, size);
+            return size;
+        };
+        for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+        {
+            (void)fun;
+            ++functions;
+            std::size_t components = 0;
+            for (const ICFGWTOComp* comp : wto->getWTOComponents())
+            {
+                ++components;
+                const std::size_t size = walk(comp, 1);
+                nodes += size;
+                if (SVFUtil::isa<ICFGCycleWTO>(comp))
+                {
+                    ++topCycles;
+                    cycleNodes += size;
+                }
+            }
+            top += components;
+            largestTop = std::max(largestTop, components);
+        }
+        SVFUtil::outs() << "AE_PAR_WTO functions=" << functions << " nodes=" << nodes
+                        << " top_components=" << top << " top_cycles=" << topCycles << " cycles=" << cycles
+                        << " nodes_in_cycles=" << cycleNodes << " max_depth=" << maxDepth
+                        << " largest_cycle=" << largestCycle << " largest_function_top=" << largestTop << '\n';
     }
 }
 
@@ -827,6 +874,7 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
         }
     }
 
+    partrace::Scope traceScope(node, partrace::Node);
     beginAbstractState(node);
 
     stat->getBlockTrace()++;
@@ -888,6 +936,9 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     if (record)
         summary::Journal::get().push();
 
+    // A replayed activation above has no events; its replay is part of the
+    // call node's event.
+    partrace::enterFunction();
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
 
@@ -908,7 +959,13 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             componentMemo_.lastContexts.insert_or_assign(head, activeCallContext_);
         }
         else
+        {
+            const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+            partrace::Scope traceScope(single ? single->getICFGNode()
+                                       : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode(),
+                                       partrace::Probe);
             componentCovered(comp);
+        }
     }
     if (record)
     {
@@ -927,6 +984,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                 cache.store(*key, std::move(entry));
         }
     }
+    partrace::leaveFunction();
     activeCallContext_.pop_back();
 }
 
@@ -979,6 +1037,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
     const ICFGNode* head = singleton ? singleton->getICFGNode()
                            : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+    partrace::Scope traceScope(head, partrace::Probe);
     auto input = probeComponentInput(head);
     if (!input)
         return false;
@@ -1038,12 +1097,24 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
     if (const ICFGSingletonWTO* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
     {
         const ICFGNode* node = singleton->getICFGNode();
-        if (inputInstalled || mergeStatesFromPredecessors(node))
+        bool reached = inputInstalled;
+        if (!reached)
+        {
+            partrace::Scope traceScope(node, partrace::Merge);
+            reached = mergeStatesFromPredecessors(node);
+        }
+        if (reached)
             handleICFGNode(node);
     }
     else if (const ICFGCycleWTO* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
     {
-        if (inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
+        bool reached = inputInstalled;
+        if (!reached)
+        {
+            partrace::Scope traceScope(cycle->head()->getICFGNode(), partrace::Merge);
+            reached = mergeStatesFromPredecessors(cycle->head()->getICFGNode());
+        }
+        if (reached)
             handleLoopOrRecursion(cycle, caller);
     }
 }
