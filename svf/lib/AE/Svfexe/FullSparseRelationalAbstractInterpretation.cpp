@@ -41,6 +41,13 @@ struct Timer
         total += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     }
 };
+
+SVF::OctagonDomain emptyPack()
+{
+    SVF::OctagonConfig config;
+    config.storage = SVF::OctagonStorageKind::ComponentDense;
+    return SVF::OctagonDomain::top(config);
+}
 }
 
 using namespace SVF;
@@ -1116,7 +1123,7 @@ void FullSparseRelationalAbstractInterpretation::beginVisit(const ICFGNode* node
     {
         const auto it = before.find(pack);
         const OctagonDomain* source = it == before.end() ? nullptr : value(it->second);
-        values_.insert_or_assign(version, source ? *source : OctagonDomain::top());
+        values_.insert_or_assign(version, source ? *source : emptyPack());
     }
 }
 
@@ -1543,7 +1550,7 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
         {
             const auto source = after.find(pack);
             const OctagonDomain* from = source == after.end() ? nullptr : value(source->second);
-            OctagonDomain result = from ? *from : OctagonDomain::top();
+            OctagonDomain result = from ? *from : emptyPack();
             if (guards != edgeAssumptions_.end())
             {
                 const auto constraints = guards->second.equal_range(pack);
@@ -2157,7 +2164,7 @@ void FullSparseRelationalAbstractInterpretation::skipRecursionWithTop(const Call
             for (const auto& [pack, version] : ssa_->outputDefinitions(node))
             {
                 (void)pack;
-                values_.insert_or_assign(version, OctagonDomain::top());
+                values_.insert_or_assign(version, emptyPack());
             }
 }
 
