@@ -65,6 +65,22 @@ const SVFVar* predicate(const SVFVar* value)
             continue;
         }
         const auto* definition = uniqueDefinition(value);
+        // translateCil.ml:288 negates Boolean predicates without changing
+        // their variable sets or their And/Or split (core.ml:1066–1067).
+        const auto* binary = definition ? SVFUtil::dyn_cast<BinaryOPStmt>(definition) : nullptr;
+        if (binary && isBoolean(value) && binary->getOpcode() == BinaryOPStmt::Xor)
+        {
+            if (SVFUtil::isa<ConstIntValVar>(binary->getOpVar(0)))
+            {
+                value = binary->getOpVar(1);
+                continue;
+            }
+            if (SVFUtil::isa<ConstIntValVar>(binary->getOpVar(1)))
+            {
+                value = binary->getOpVar(0);
+                continue;
+            }
+        }
         const auto* cmp = definition ? SVFUtil::dyn_cast<CmpStmt>(definition) : nullptr;
         if (!cmp || (cmp->getPredicate() != CmpStmt::ICMP_EQ &&
                      cmp->getPredicate() != CmpStmt::ICMP_NE))
