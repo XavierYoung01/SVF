@@ -44,8 +44,13 @@ void leaveCycle();
 void leaveFunction();
 void push(const ICFGNode* node, Kind kind);
 void pop();
-/// The current event reads a value defined at node.
-void read(const ICFGNode* node);
+/// What a data read is, for the AE_PAR_DUMP event graph.
+/// Guard: reads that decide or refine a branch edge; PackPhi: reads that
+/// compute a pack phi or a pack edge version; Memo: reads of a memoization probe;
+/// HeadSnap: a cycle head snapshot of every pack that reaches the head.
+enum ReadClass : unsigned { Ssa = 0, Mem = 1, Copy = 2, Head = 3, Pack = 4, Guard = 5, PackPhi = 6, Memo = 7, HeadSnap = 8 };
+/// The current event reads a value defined at node (detail: a pack version).
+void read(const ICFGNode* node, ReadClass cls = Ssa, std::uint32_t detail = 0xffffffffu);
 /// The current event reads node's state for reachability or lifetimes.
 void readControl(const ICFGNode* node);
 /// The current event also (re)defines node's state.
@@ -56,6 +61,20 @@ void adopt(const ICFGNode* node);
 /// Phase marks relative to process start, printed with the report.
 void mark(const char* name);
 void report();
+
+/// Data reads inside the scope get class cls (when active).
+class ClassScope
+{
+public:
+    explicit ClassScope(ReadClass cls, bool active = true);
+    ~ClassScope();
+    ClassScope(const ClassScope&) = delete;
+    ClassScope& operator=(const ClassScope&) = delete;
+
+private:
+    bool on_;
+    int previous_ = -1;
+};
 
 class Scope
 {

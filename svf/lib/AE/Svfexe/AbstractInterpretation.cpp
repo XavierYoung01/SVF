@@ -850,6 +850,7 @@ bool AbstractInterpretation::collectSwitchRefinement(
 bool AbstractInterpretation::collectBranchRefinement(
     const IntraCFGEdge* edge, SVF::AbstractDomain& state)
 {
+    partrace::ClassScope traceGuard(partrace::Guard);
     bool feasible = true;
     const SVFVar* cond = edge->getCondition();
     const ICFGNode* pred = edge->getSrcNode();
@@ -1228,6 +1229,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     const ICFGNode* head = singleton ? singleton->getICFGNode()
                            : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
     partrace::Scope traceScope(head, partrace::Probe);
+    partrace::ClassScope traceClass(partrace::Memo);
     auto input = probeComponentInput(head);
     if (!input)
         return false;

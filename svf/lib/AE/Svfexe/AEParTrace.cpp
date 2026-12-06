@@ -13,11 +13,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <set>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -178,7 +180,29 @@ struct Trace
     double start = 0, pendingTime = 0;
     double ready[Models] = {};
     // Path bookkeeping for models D (0) and C (1).
-    bool path = std::getenv("AE_PAR_PATH") != nullptr;
+    // AE_PAR_DUMP=<file>: every event with all its dependences (small programs).
+    const char* dumpPath = std::getenv("AE_PAR_DUMP");
+    bool path = std::getenv("AE_PAR_PATH") != nullptr || dumpPath != nullptr;
+    struct Dep
+    {
+        std::uint32_t event;
+        std::uint8_t code; // edge | class << 4
+        std::uint32_t detail;
+    };
+    std::vector<Dep> deps;
+    std::vector<std::vector<Dep>> eventDeps;
+    void addDep(std::uint32_t event, std::uint8_t code, std::uint32_t detail)
+    {
+        // Repeated reads of one value are common; keep the list short.
+        const std::size_t n = deps.size();
+        for (std::size_t k = n > 8 ? n - 8 : 0; k < n; ++k)
+            if (deps[k].event == event && deps[k].code == code && deps[k].detail == detail)
+                return;
+        deps.push_back({event, code, detail});
+    }
+    int classOverride = -1;
+    std::vector<std::uint8_t> eventKinds;
+    std::vector<std::size_t> fixpointFirstEvent; // AE_PAR_DUMP: barrier positions
     std::vector<EventRecord> records;
     std::uint32_t readyFrom[2] = {NoEvent, NoEvent};
     std::uint8_t readyEdge[2] = {Barrier, Barrier};
@@ -294,9 +318,12 @@ struct Trace
         adopted.clear();
         eventCycleDepth = cycleDepth;
         fun = funOf(id);
+        deps.clear();
         const Latest& self = at(id);
         if (self.set && self.activation == activation)
         {
+            if (dumpPath)
+                addDep(self.event, Self, NoEvent);
             note(self, D, Self);
             note(self, C, Self);
             for (Model m : {D, C, ID, IC, FD})
@@ -328,6 +355,19 @@ struct Trace
             done.event = static_cast<std::uint32_t>(records.size());
             records.push_back({node, activation, static_cast<float>(cost), {readyFrom[0], readyFrom[1]},
                                {readyEdge[0], readyEdge[1]}});
+            if (dumpPath)
+            {
+                std::sort(deps.begin(), deps.end(), [](const Dep& a, const Dep& b)
+                {
+                    return std::tie(a.event, a.code, a.detail) < std::tie(b.event, b.code, b.detail);
+                });
+                deps.erase(std::unique(deps.begin(), deps.end(), [](const Dep& a, const Dep& b)
+                {
+                    return a.event == b.event && a.code == b.code && a.detail == b.detail;
+                }), deps.end());
+                eventDeps.push_back(deps);
+                eventKinds.push_back(static_cast<std::uint8_t>(kind));
+            }
             if (done.f[D] > span[D])
                 spanEvent[0] = done.event;
             if (done.f[C] > span[C])
@@ -399,8 +439,10 @@ struct Trace
         return true;
     }
 
-    void dependOn(std::uint32_t id, bool data)
+    void dependOn(std::uint32_t id, bool data, unsigned cls = 0, std::uint32_t detail = NoEvent)
     {
+        if (data && classOverride >= 0)
+            cls = static_cast<unsigned>(classOverride);
         const Latest& l = at(id);
         if (!l.set)
             return;
@@ -417,6 +459,8 @@ struct Trace
             ++(data ? hiddenReads : hiddenControlReads);
             return;
         }
+        if (dumpPath)
+            addDep(l.event, static_cast<std::uint8_t>((data ? DataRead : ControlRead) | (cls << 4)), detail);
         if (data)
             note(l, D, DataRead);
         note(l, C, data ? DataRead : ControlRead);
@@ -493,6 +537,8 @@ void beginFixpoint(const ICFG* icfg)
     t.segKind = Continuation;
     // A later run starts after everything before it.
     std::copy(t.span, t.span + Models, t.barrier);
+    if (t.dumpPath)
+        t.fixpointFirstEvent.push_back(t.records.size());
     t.marks.emplace_back("fixpoint_begin", t.fixpointStart);
 }
 
@@ -633,12 +679,28 @@ void pop()
     t.lastStamp = time;
 }
 
-void read(const ICFGNode* n)
+void read(const ICFGNode* n, ReadClass cls, std::uint32_t detail)
 {
     Trace& t = trace();
     if (!t.inFixpoint || !n || !t.materialize())
         return;
-    t.dependOn(n->getId(), true);
+    t.dependOn(n->getId(), true, cls, detail);
+}
+
+ClassScope::ClassScope(ReadClass cls, bool active) : on_(enabled() && active)
+{
+    if (on_)
+    {
+        Trace& t = trace();
+        previous_ = t.classOverride;
+        t.classOverride = static_cast<int>(cls);
+    }
+}
+
+ClassScope::~ClassScope()
+{
+    if (on_)
+        trace().classOverride = previous_;
 }
 
 void readControl(const ICFGNode* n)
@@ -668,6 +730,8 @@ void adopt(const ICFGNode* n)
     ++t.adoptions;
     if (l.set)
     {
+        if (t.dumpPath)
+            t.addDep(l.event, Adopted, NoEvent);
         t.note(l, D, Adopted);
         t.note(l, C, Adopted);
         for (Model m : {D, C, ID, IC, FD})
@@ -820,11 +884,55 @@ void mark(const char* name)
         t.marks.emplace_back(name, now());
 }
 
+namespace
+{
+/// AE_PAR_DUMP: nodes, activations and events with every dependence.
+void dumpEvents(Trace& t)
+{
+    std::ofstream out(t.dumpPath);
+    std::set<std::uint32_t> nodes;
+    for (const EventRecord& r : t.records)
+        nodes.insert(r.node);
+    for (std::uint32_t id : nodes)
+    {
+        const ICFGNode* n = t.icfg && t.icfg->hasICFGNode(id) ? t.icfg->getICFGNode(id) : nullptr;
+        std::string text = n ? n->toString() : std::string("?");
+        for (char& c : text)
+            if (c == '\n' || c == '\t')
+                c = ' ';
+        out << "N\t" << id << '\t' << (n && n->getFun() ? n->getFun()->getName() : std::string("<global>"))
+            << '\t' << (n ? n->getSourceLoc() : std::string()) << '\t' << text << '\n';
+    }
+    for (std::size_t first : t.fixpointFirstEvent)
+        out << "F\t" << first << '\n';
+    for (std::size_t a = 1; a < t.activationStats.size(); ++a)
+        if (t.activationStats[a].fun)
+            out << "A\t" << a << '\t' << t.activationStats[a].fun->getName() << '\n';
+    for (std::size_t e = 0; e < t.records.size(); ++e)
+    {
+        const EventRecord& r = t.records[e];
+        out << "E\t" << e << '\t' << r.node << '\t' << unsigned(t.eventKinds[e]) << '\t' << r.activation
+            << '\t' << static_cast<long long>(r.cost * 1e9) << '\t';
+        bool first = true;
+        for (const auto& dep : t.eventDeps[e])
+        {
+            out << (first ? "" : ",") << dep.event << ':' << unsigned(dep.code & 15) << ':' << unsigned(dep.code >> 4);
+            if (dep.detail != NoEvent)
+                out << ':' << dep.detail;
+            first = false;
+        }
+        out << '\n';
+    }
+}
+} // namespace
+
 void report()
 {
     Trace& t = trace();
     if (!t.on)
         return;
+    if (t.dumpPath && !t.inFixpoint)
+        dumpEvents(t);
     if (t.partialReported && !t.inFixpoint)
         SVFUtil::outs() << "AE_PAR_FINAL_REPORT\n";
     const double total = now();

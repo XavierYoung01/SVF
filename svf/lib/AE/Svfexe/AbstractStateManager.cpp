@@ -30,6 +30,7 @@
 //
 
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AE/Svfexe/AEParTrace.h"
 
 #include "Graphs/PAG.h"
 #include "AE/Svfexe/RelationalOptions.h"
@@ -1410,6 +1411,7 @@ void AbstractInterpretation::assumeBranch(const IntraCFGEdge* edge,
 bool AbstractInterpretation::isBranchEdgeFeasibleAt(
     const IntraCFGEdge* edge, const ICFGNode* predecessor)
 {
+    partrace::ClassScope traceGuard(partrace::Guard);
     const SVFVar* condition = edge->getCondition();
     assert(condition && "branch condition is missing");
     if (condition->getInEdges().empty())
