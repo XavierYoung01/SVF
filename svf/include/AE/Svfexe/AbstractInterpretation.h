@@ -39,6 +39,7 @@
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
+#include "AE/Svfexe/SummaryCache.h"
 #include "Graphs/CallGraph.h"
 #include "Graphs/SCC.h"
 #include "Graphs/PAG.h"
@@ -273,7 +274,7 @@ public:
 
     const Set<const ICFGNode*>& getAnalyzedNodes() const
     {
-        return allAnalyzedNodes;
+        return allAnalyzedNodes.raw();
     }
 
 protected:
@@ -398,6 +399,36 @@ protected:
         NodeBS memorySupport;
         bool hasDefinedValues;
     };
+    /// Exact equality for summary-cache inputs: every facet of the state,
+    /// including lifetimes and initialization guards.
+    struct StateEqual
+    {
+        bool operator()(const State& left, const State& right) const
+        {
+            return left.isIdenticalTo(right);
+        }
+        static std::size_t retentionCost(const State&)
+        {
+            return sizeof(State) + 512;
+        }
+    };
+    struct ComponentInputEqual
+    {
+        bool operator()(const ComponentInput& left, const ComponentInput& right) const
+        {
+            return left.hasDefinedValues == right.hasDefinedValues &&
+                   left.definedValues == right.definedValues &&
+                   left.memorySupport == right.memorySupport &&
+                   left.state.isIdenticalTo(right.state);
+        }
+        static std::size_t retentionCost(const ComponentInput& value)
+        {
+            return sizeof(ComponentInput) - sizeof(State) + StateEqual::retentionCost(value.state);
+        }
+    };
+    /// Changes when the PAG or the memory layout grows; summaries recorded
+    /// under another generation never match.
+    std::uint64_t summaryGeneration() const;
     virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node);
     virtual void installComponentInput(const ICFGNode* node, ComponentInput input);
     virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}
@@ -456,8 +487,8 @@ protected:
     bool skipRecursiveCall(const CallICFGNode* callNode);
     const FunObjVar* getCallee(const CallICFGNode* callNode);
 
-    Set<const ICFGNode*>
-    allAnalyzedNodes; // All nodes ever analyzed (across all entry points)
+    /// All nodes ever analyzed (across all entry points)
+    summary::JournaledSet<Set<const ICFGNode*>> allAnalyzedNodes{"analyzed", 90};
 
     std::vector<std::unique_ptr<AEDetector>> detectors;
     const AddrStmt* hostedArgvAllocation(const ObjVar* object) const;
@@ -528,12 +559,19 @@ protected:
     AddressSetStorage addressStorage_ = AddressSetStorage::OneWithSharedOverflow;
     bool equivalentValues(const State& left, const State& right) const;
 
-    Map<const ICFGNode*, State> abstractTrace_;
-    using ComponentContext = std::vector<const CallICFGNode*>;
-    Map<std::pair<const ICFGNode*, ComponentContext>, ComponentInput> preIterationInputs_;
-    Map<const ICFGNode*, ComponentContext> lastExecutedContexts_;
+    summary::JournaledMap<Map<const ICFGNode*, State>, StateEqual> abstractTrace_{"trace", 60};
+    using ComponentContext = summary::Cache::Context;
+    struct ComponentMemo
+    {
+        // Function entries can replay exact outputs. Other WTO components
+        // retain the existing input-coverage shortcut.
+        summary::Cache activations;
+        summary::JournaledMap<Map<summary::Cache::Key, ComponentInput>,
+                ComponentInputEqual> inputs{"memo-inputs", 40};
+        summary::JournaledMap<Map<const ICFGNode*, ComponentContext>> lastContexts{"memo-contexts", 10};
+    } componentMemo_;
     ComponentContext activeCallContext_;
-    Map<const ICFGNode*, NodeBS> definedValues_;
+    summary::JournaledMap<Map<const ICFGNode*, NodeBS>> definedValues_{"defined", 20};
 
     bool shouldApplyNarrowing(const FunObjVar* fun);
 };

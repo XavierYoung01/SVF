@@ -792,10 +792,34 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
             detector->silenceFindings();
     }
     const bool observeAccesses = RelationalOptions::AllocSize() && Options::BufferOverflowCheck();
+    // An observation is a summary-cache effect: an answered activation
+    // replays it with the calling context it was made in.
+    std::function<void(const BufOverflowDetector::RangeObservation&, const ComponentContext&)> observe;
+    observe = [&](const BufOverflowDetector::RangeObservation& access, const ComponentContext& context)
+    {
+        summary::Journal::get().effect([&observe, access, context]
+        {
+            observe(access, context);
+        }, [&]
+        {
+            std::size_t hash = std::hash<const void*>{}(access.node);
+            for (const void* pointer : {static_cast<const void*>(access.gep),
+                                        static_cast<const void*>(access.pointer), static_cast<const void*>(access.count),
+                                        static_cast<const void*>(access.allocation), static_cast<const void*>(access.address),
+                                        static_cast<const void*>(access.target)})
+                hash = hash * 1000003u ^ std::hash<const void*>{}(pointer);
+            for (const CallICFGNode* call : context)
+                hash = hash * 1000003u ^ std::hash<const void*>{}(call);
+            hash ^= std::hash<std::string>{}(access.baseOffset.toString() + "|" +
+                                             access.relativeLastByte.toString());
+            return static_cast<std::uint64_t>(hash);
+        });
+        accesses.observe(access, context);
+    };
     if (observeAccesses)
         addDetector(std::make_unique<BufOverflowDetector>(*this, [&](const auto& access)
         {
-            accesses.observe(access, activeCallContext_);
+            observe(access, activeCallContext_);
         }));
 
     if (eager)
@@ -834,8 +858,8 @@ void FullSparseRelationalAbstractInterpretation::resetEagerBoxState()
     definedValues_.clear();
     memorySupport().clear();
     allAnalyzedNodes.clear();
-    preIterationInputs_.clear();
-    lastExecutedContexts_.clear();
+    componentMemo_.inputs.clear();
+    componentMemo_.lastContexts.clear();
     widenOnly_.clear();
     nonDecreasingNarrow_ = 0;
     tMerge_ = tStatement_ = tRead_ = tCycle_ = 0;
@@ -939,8 +963,8 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
             // reuse, the pass-1 inputs stay: they are keyed by call context.
             if (!RelationalOptions::IntegratedReuse())
             {
-                preIterationInputs_.clear();
-                lastExecutedContexts_.clear();
+                componentMemo_.inputs.clear();
+                componentMemo_.lastContexts.clear();
             }
             const std::size_t tracedNodes = abstractTrace_.size();
             std::size_t forgotten = 0;
@@ -1231,7 +1255,7 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
     const auto touched = mergeVersions(node);
     for (const auto version : touched)
     {
-        const auto it = values_.find(version);
+        const auto it = std::as_const(values_).find(version);
         if (it == values_.end())
             absent.push_back(version);
         else
@@ -1255,7 +1279,7 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
         keys.insert(keys.end(), reads.begin(), reads.end());
         for (const auto version : keys)
         {
-            const auto it = values_.find(version);
+            const auto it = std::as_const(values_).find(version);
             if (it != values_.end())
                 packs.emplace(version, it->second);
         }
@@ -1269,7 +1293,7 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
         return input;
     // Covered only if every pack input is below the last executed visit's
     // (missingness unchanged); otherwise run the component.
-    const auto previous = componentPackInputs_.find(node);
+    const auto previous = std::as_const(componentPackInputs_).find(node);
     bool covered = previous != componentPackInputs_.end();
     // Integrated pass 2: a component that reads and defines no pack keeps the
     // native (Box) decision against its pass-1 input.

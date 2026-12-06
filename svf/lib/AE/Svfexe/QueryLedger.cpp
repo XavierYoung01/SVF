@@ -1,6 +1,7 @@
 //===- QueryLedger.cpp -- Per-query outcomes of the AE detectors ---------===//
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "AE/Svfexe/QueryLedger.h"
+#include "AE/Svfexe/SummaryCache.h"
 #include "Graphs/ICFG.h"
 #include "SVFValues/SVFStatements.h"
 #include "SVFValues/SVFVariables.h"
@@ -56,10 +57,30 @@ QueryLedger& QueryLedger::instance()
     return ledger;
 }
 
+namespace
+{
+/// Ledger rows are summary-cache effects: an answered activation replays them.
+template <typename Run>
+void recordLedgerEffect(Run&& run, char what, const ICFGNode* node, const SVFStmt* stmt,
+                        const char* kind)
+{
+    summary::Journal::get().effect(std::forward<Run>(run), [&]
+    {
+        return static_cast<std::uint64_t>(std::hash<std::string>{}(
+                                              std::string(1, what) + "|" + std::to_string(node->getId()) + "|" +
+                                              std::to_string(stmt ? stmt->getEdgeID() : 0) + "|" + kind));
+    });
+}
+}
+
 void QueryLedger::visit(const ICFGNode* node, const SVFStmt* stmt, const char* kind)
 {
     if (!enabled() || !node)
         return;
+    recordLedgerEffect([node, stmt, kind]
+    {
+        QueryLedger::instance().visit(node, stmt, kind);
+    }, 'v', node, stmt, kind);
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
     firstPass_.emplace(key, pass_);
     auto& pass = passOf_[key];
@@ -76,6 +97,10 @@ void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* k
 {
     if (!enabled() || !node)
         return;
+    recordLedgerEffect([node, stmt, kind]
+    {
+        QueryLedger::instance().alarm(node, stmt, kind);
+    }, 'a', node, stmt, kind);
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
     // A later pass (integrated on-demand) only refines the queries it may
     // reset; every other query already visited keeps the outcome of the sound

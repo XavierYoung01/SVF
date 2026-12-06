@@ -225,6 +225,23 @@ bool BoxAddressDomain::hasSameValues(const BoxAddressDomain& other) const
     return check(*this, true) && check(other, false);
 }
 
+bool BoxAddressDomain::isIdenticalTo(const BoxAddressDomain& other) const
+{
+    if (this == &other)
+        return true;
+    if (trackInitialization_ != other.trackInitialization_)
+        return false;
+    const auto same = [](const AbstractDomain& left, const AbstractDomain& right)
+    {
+        return left.isEquivalentTo(right) == CheckResult::True;
+    };
+    return same(*numerical_, *other.numerical_) && same(addresses_, other.addresses_) &&
+           same(lifetimes_, other.lifetimes_) &&
+           (!trackInitialization_ ||
+            (same(numericalInitialization_, other.numericalInitialization_) &&
+             same(addressInitialization_, other.addressInitialization_)));
+}
+
 void BoxAddressDomain::setInterval(Variable variable, const Interval& value)
 {
     if (isBottomDomain())

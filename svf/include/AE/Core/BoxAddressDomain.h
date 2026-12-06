@@ -316,6 +316,10 @@ public:
     bool hasSameValue(Variable variable, const BoxAddressDomain& other) const;
     /// Compare visible values, excluding lifetime and initialization alternatives.
     bool hasSameValues(const BoxAddressDomain& other) const;
+    /// Every facet is equivalent: numerical payload (including inactive
+    /// payload under uninitialized guards), addresses, lifetimes and both
+    /// initialization domains.
+    bool isIdenticalTo(const BoxAddressDomain& other) const;
     void setInterval(Variable variable, const Interval& value);
     void setAddressSet(Variable variable, const AddressSet& value);
     /// Copy or join one reduced-product coordinate without copying a state.

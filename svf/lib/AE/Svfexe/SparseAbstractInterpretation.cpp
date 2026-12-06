@@ -34,6 +34,7 @@
 #include <iterator>
 #include <optional>
 #include <set>
+#include <utility>
 
 namespace SVF
 {
@@ -121,7 +122,7 @@ SemiSparseAbstractInterpretation::propagatedState(const State& source) const
 void SemiSparseAbstractInterpretation::updateFlowState(const ICFGNode* node, State incoming)
 {
     // SSA values remain at their definition sites when memory is replaced.
-    const auto old = abstractTrace_.find(node);
+    const auto old = std::as_const(abstractTrace_).find(node);
     if (old != abstractTrace_.end())
         for (SVF::Variable var : scalarVariables(old->second))
             incoming.assignValueFrom(var, old->second, var);
@@ -290,7 +291,7 @@ void FullSparseAbstractInterpretation::recordMemoryDefinition(
 std::optional<FullSparseAbstractInterpretation::ComponentInput>
 FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node)
 {
-    const auto oldSupport = memoryDefinitionSupport_.find(node);
+    const auto oldSupport = std::as_const(memoryDefinitionSupport_).find(node);
     std::optional<NodeBS> support;
     if (oldSupport != memoryDefinitionSupport_.end())
         support = oldSupport->second;

@@ -1547,6 +1547,11 @@ public:
         return options_;
     }
 
+    std::size_t allocatedBoundSlots() const
+    {
+        return state_.allocatedSlots();
+    }
+
     OctagonStorageStats storageStats() const
     {
         const OctagonShape shape = measureShape(state_);
@@ -3128,6 +3133,11 @@ void OctagonDomain::canonicalize()
 const OctagonConfig& OctagonDomain::config() const
 {
     return impl_->config();
+}
+
+std::size_t OctagonDomain::allocatedBoundSlots() const
+{
+    return impl_->allocatedBoundSlots();
 }
 
 OctagonStorageStats OctagonDomain::storageStats() const

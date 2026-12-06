@@ -57,7 +57,37 @@ protected:
 
 private:
     using Values = std::map<PackSSA::VersionID, OctagonDomain>;
-    std::set<const ICFGCycleWTO*> widenOnly_;
+    struct OctagonEqual
+    {
+        bool operator()(const OctagonDomain& left, const OctagonDomain& right) const
+        {
+            return left.isEquivalentTo(right) == CheckResult::True;
+        }
+        static std::size_t retentionCost(const OctagonDomain& value)
+        {
+            return sizeof(value) + 128 + value.allocatedBoundSlots() * sizeof(Bound);
+        }
+    };
+    struct ValuesEqual
+    {
+        bool operator()(const Values& left, const Values& right) const
+        {
+            if (left.size() != right.size())
+                return false;
+            for (auto l = left.begin(), r = right.begin(); l != left.end(); ++l, ++r)
+                if (l->first != r->first || !OctagonEqual{}(l->second, r->second))
+                    return false;
+            return true;
+        }
+        static std::size_t retentionCost(const Values& values)
+        {
+            std::size_t total = sizeof(values);
+            for (const auto& [version, value] : values)
+                total += sizeof(version) + OctagonEqual::retentionCost(value);
+            return total;
+        }
+    };
+    summary::JournaledSet<std::set<const ICFGCycleWTO*>> widenOnly_{"widen-only", 15};
     std::map<const ICFGNode*, bool> onCycle_;
     bool onCycle(const ICFGNode* node);
     std::map<std::pair<const SVFVar*, const AddrStmt*>, bool> slotHoldsAllocation_;
@@ -66,9 +96,9 @@ private:
     bool baseIsAllocation(const SVFVar* base, const AddrStmt* address); ///< cycles whose narrowing stopped decreasing (T-111)
     PackRules rules_;
     std::unique_ptr<PackSSA> ssa_;
-    Values values_;
+    summary::JournaledMap<Values, OctagonEqual> values_{"pack-values", 70};
     std::map<const IntraCFGEdge*, PackRules::Assumptions> edgeAssumptions_;
-    const ICFGNode* current_ = nullptr;
+    summary::JournaledValue<const ICFGNode*> current_{"current-node", nullptr, 5};
     std::map<const SVF::AbstractDomain*, Values> snapshots_;
     std::map<Variable, const ObjVar*> contentObjects_;
     /// Interface inputs: call-site (or callee-exit) versions feeding a
@@ -103,7 +133,7 @@ private:
     /// Versions a merge at node writes (incoming edge, input and output definitions).
     std::vector<PackSSA::VersionID> mergeVersions(const ICFGNode* node) const;
     /// Pack inputs of a component head at its last executed visit.
-    std::map<const ICFGNode*, Values> componentPackInputs_;
+    summary::JournaledMap<std::map<const ICFGNode*, Values>, ValuesEqual> componentPackInputs_{"pack-memo-inputs", 45};
     /// Pack versions a WTO component (by head) reads that are defined outside
     /// it; memoization must compare them as well as the head's own inputs.
     std::map<const ICFGNode*, std::vector<PackSSA::VersionID>> componentReads_;

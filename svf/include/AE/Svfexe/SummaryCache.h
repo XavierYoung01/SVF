@@ -1,0 +1,889 @@
+//===- SummaryCache.h -- Exact summaries of function activations --------===//
+//
+//                     SVF: Static Value-Flow Analysis
+//
+// Copyright (C) <2013->  <Yulei Sui>
+//
+
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
+//
+//===----------------------------------------------------------------------===//
+//
+// An activation (one handleFunction call) is a deterministic function of the
+// analysis cells it reads. The interpreter warm-starts every activation from
+// the states its earlier activations left behind, so the entry state alone
+// does not determine the result. Instead, every mutable analysis table is a
+// journaled table: while an activation is recorded, each cell it reads before
+// writing is an input, and each cell it writes is an output. A later
+// activation of the same function in the same calling context whose inputs
+// are all equal to the current cell values is answered by writing the stored
+// outputs and replaying the recorded effects (query-ledger rows, detector
+// reports and range observations) in their original order.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef SVF_AE_SUMMARY_CACHE_H
+#define SVF_AE_SUMMARY_CACHE_H
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace SVF
+{
+class CallICFGNode;
+class ICFGNode;
+class FunObjVar;
+
+namespace summary
+{
+
+class TableBase;
+class PartBase;
+struct Entry;
+
+/// One replayable side effect outside the journaled tables.
+struct Effect
+{
+    std::function<void()> run;
+    std::uint64_t signature = 0; ///< Set only when verifying.
+};
+using SharedEffect = std::shared_ptr<const Effect>;
+
+/// Recording frames of the activations being summarised (innermost last).
+class Journal
+{
+public:
+    struct Frame
+    {
+        std::uint64_t id = 0;
+        std::vector<TableBase*> touched;
+        std::vector<SharedEffect> effects;
+        /// Activations run or covered in this frame, by function.
+        std::map<const FunObjVar*, std::uint64_t> activations;
+        bool poisoned = false;
+    };
+
+    static Journal& get()
+    {
+        static Journal journal;
+        return journal;
+    }
+
+    bool recording() const
+    {
+        return !frames_.empty();
+    }
+    std::size_t level() const
+    {
+        return frames_.size() - 1;
+    }
+    std::uint64_t frameId(std::size_t level) const
+    {
+        return frames_[level].id;
+    }
+    Frame& frame(std::size_t level)
+    {
+        return frames_[level];
+    }
+    std::uint64_t nextSequence()
+    {
+        return ++sequence_;
+    }
+
+    void push()
+    {
+        frames_.emplace_back();
+        frames_.back().id = ++nextId_;
+    }
+    /// Pop the top frame. With capture, return its inputs, outputs and effects.
+    std::unique_ptr<Entry> pop(bool capture);
+
+    /// A whole-table read or write: the activation cannot be summarised.
+    void poison()
+    {
+        if (recording())
+            frames_.back().poisoned = true;
+    }
+
+    bool signatures() const
+    {
+        return signatures_;
+    }
+    void setSignatures(bool on)
+    {
+        signatures_ = on;
+    }
+
+    /// Record an effect in the top frame (suppressed inside another effect).
+    template <typename Run, typename Signature>
+    void effect(Run&& run, Signature&& signature)
+    {
+        if (!recording() || suppress_ > 0)
+            return;
+        frames_.back().effects.push_back(
+            std::make_shared<const Effect>(Effect{
+                std::forward<Run>(run), signatures_ ? signature() : 0}));
+    }
+
+    void replayEffect(const SharedEffect& effect)
+    {
+        if (recording())
+            frames_.back().effects.push_back(effect);
+        Quiet quiet;
+        effect->run();
+    }
+
+    void noteActivation(const FunObjVar* fun, std::uint64_t count = 1)
+    {
+        if (recording())
+            frames_.back().activations[fun] += count;
+    }
+
+    /// While alive, effects nested in an effect are not recorded separately.
+    class Quiet
+    {
+    public:
+        Quiet() : journal_(Journal::get())
+        {
+            ++journal_.suppress_;
+        }
+        ~Quiet()
+        {
+            --journal_.suppress_;
+        }
+        Quiet(const Quiet&) = delete;
+        Quiet& operator=(const Quiet&) = delete;
+
+    private:
+        Journal& journal_;
+    };
+
+private:
+    std::vector<Frame> frames_;
+    std::uint64_t nextId_ = 0;
+    std::uint64_t sequence_ = 0;
+    int suppress_ = 0;
+    bool signatures_ = false;
+};
+
+/// The summary part of one journaled table.
+class PartBase
+{
+public:
+    virtual ~PartBase() = default;
+    virtual const TableBase* table() const = 0;
+    /// Every stored input equals the current cell value.
+    virtual bool matches() const = 0;
+    /// Register the inputs as reads of the enclosing recorded activation.
+    virtual void noteInputs() const = 0;
+    /// Write the stored outputs (through the journal).
+    virtual void apply() const = 0;
+    /// Verify mode: same inputs and outputs as a fresh recording.
+    virtual bool sameAs(const PartBase& other, std::string& why) const = 0;
+    virtual std::size_t inputs() const = 0;
+    virtual std::size_t outputs() const = 0;
+    virtual std::size_t estimatedBytes() const = 0;
+};
+
+class TableBase
+{
+public:
+    explicit TableBase(const char* name, int priority) : name_(name), priority_(priority) {}
+    virtual ~TableBase() = default;
+    TableBase(const TableBase&) = delete;
+    TableBase& operator=(const TableBase&) = delete;
+    const char* name() const
+    {
+        return name_;
+    }
+    int priority() const
+    {
+        return priority_;
+    }
+    virtual std::unique_ptr<PartBase> capture(std::size_t level) const = 0;
+    /// Move the log at level into level - 1 (or drop it at level 0).
+    virtual void mergeDown(std::size_t level) const = 0;
+
+private:
+    const char* name_;
+    int priority_;
+};
+
+/// A cached summary: inputs and outputs per table, then the effects.
+struct Entry
+{
+    std::uint64_t generation = 0;
+    std::vector<std::unique_ptr<PartBase>> parts;
+    std::vector<SharedEffect> effects;
+    std::vector<std::pair<const FunObjVar*, std::uint64_t>> activations;
+    std::uint64_t hits = 0;
+    std::uint64_t age = 0;
+    std::size_t estimatedBytes = 0;
+};
+
+struct DefaultEqual
+{
+    template <typename T>
+    bool operator()(const T& left, const T& right) const
+    {
+        return left == right;
+    }
+};
+
+template <typename Policy, typename Value, typename = void>
+struct RetentionCost
+{
+    static std::size_t of(const Value&)
+    {
+        return sizeof(Value) + 128;
+    }
+};
+
+template <typename Policy, typename Value>
+struct RetentionCost<Policy, Value, std::void_t<decltype(Policy::retentionCost(
+    std::declval<const Value&>()))>>
+{
+    static std::size_t of(const Value& value)
+    {
+        return Policy::retentionCost(value);
+    }
+};
+
+template <typename Map, typename = void>
+struct LogHash
+{
+    using type = std::hash<typename Map::key_type>;
+};
+template <typename Map>
+struct LogHash<Map, std::void_t<typename Map::hasher>>
+{
+    using type = typename Map::hasher;
+};
+
+/// Journal bookkeeping for one table, keyed like the table. Derived supplies
+/// current(key) -> optional value and store(key, optional value).
+template <typename Derived, typename Key, typename Value, typename Hash, typename Equal>
+class JournalCore : public TableBase
+{
+public:
+    using TableBase::TableBase;
+
+protected:
+    struct Record
+    {
+        bool readFirst = false;
+        bool written = false;
+        std::uint64_t sequence = 0;
+        std::shared_ptr<const std::optional<Value>> before;
+    };
+    using Log = std::unordered_map<Key, Record, Hash>;
+    struct Level
+    {
+        std::uint64_t frame = 0;
+        Log log;
+    };
+
+    const Derived& self() const
+    {
+        return static_cast<const Derived&>(*this);
+    }
+
+    /// The log of the frame at level; created (and registered) on first use.
+    Log& logAt(std::size_t level) const
+    {
+        Journal& journal = Journal::get();
+        if (levels_.size() <= level)
+            levels_.resize(level + 1);
+        Level& entry = levels_[level];
+        if (entry.frame != journal.frameId(level))
+        {
+            entry.log.clear();
+            entry.frame = journal.frameId(level);
+            journal.frame(level).touched.push_back(const_cast<JournalCore*>(this));
+        }
+        return entry.log;
+    }
+
+    Log* existingLog(std::size_t level) const
+    {
+        if (levels_.size() <= level || levels_[level].frame != Journal::get().frameId(level))
+            return nullptr;
+        return &levels_[level].log;
+    }
+
+    std::shared_ptr<const std::optional<Value>> snapshot(const Key& key) const
+    {
+        return std::make_shared<const std::optional<Value>>(self().current(key));
+    }
+
+    /// A read of a cell: an input unless the frame wrote it first.
+    void noteRead(const Key& key) const
+    {
+        Journal& journal = Journal::get();
+        if (!journal.recording())
+            return;
+        Log& log = logAt(journal.level());
+        if (log.find(key) == log.end())
+            log.emplace(key, Record{true, false, journal.nextSequence(), nullptr});
+    }
+
+    /// A write of a cell. A frame that read the cell first keeps its value
+    /// before this write as its input.
+    void noteWrite(const Key& key) const
+    {
+        Journal& journal = Journal::get();
+        if (!journal.recording())
+            return;
+        const std::size_t top = journal.level();
+        Log& log = logAt(top);
+        auto found = log.find(key);
+        std::shared_ptr<const std::optional<Value>> before;
+        if (found == log.end())
+            log.emplace(key, Record{false, true, journal.nextSequence(), nullptr});
+        else if (!found->second.written)
+        {
+            if (found->second.readFirst)
+                found->second.before = before = snapshot(key);
+            found->second.written = true;
+        }
+        else
+            return;
+        // Enclosing frames that read the cell but have not written it.
+        for (std::size_t level = top; level-- > 0;)
+        {
+            Log* outer = existingLog(level);
+            if (!outer)
+                continue;
+            auto record = outer->find(key);
+            if (record == outer->end())
+                continue;
+            if (record->second.written)
+                break;
+            if (record->second.readFirst)
+            {
+                if (!before)
+                    before = snapshot(key);
+                record->second.before = before;
+            }
+            record->second.written = true;
+        }
+    }
+
+    void noteTouch(const Key& key) const
+    {
+        noteRead(key);
+        noteWrite(key);
+    }
+
+public:
+    class Part final : public PartBase
+    {
+    public:
+        explicit Part(const Derived& table) : table_(table) {}
+        const TableBase* table() const override
+        {
+            return &table_;
+        }
+        bool matches() const override
+        {
+            for (const auto& [key, value] : inputs_)
+                if (!table_.matchesCurrent(key, value))
+                    return false;
+            return true;
+        }
+        void noteInputs() const override
+        {
+            for (const auto& input : inputs_)
+                table_.noteRead(input.first);
+        }
+        void apply() const override
+        {
+            for (const auto& [key, value] : outputs_)
+            {
+                table_.noteWrite(key);
+                const_cast<Derived&>(table_).store(key, value);
+            }
+        }
+        bool sameAs(const PartBase& other, std::string& why) const override
+        {
+            const auto& fresh = static_cast<const Part&>(other);
+            const auto same = [&](const auto& mine, const auto& theirs, const char* what)
+            {
+                if (mine.size() != theirs.size())
+                {
+                    why = std::string(table_.name()) + " " + what + " count " +
+                          std::to_string(mine.size()) + " vs " + std::to_string(theirs.size());
+                    return false;
+                }
+                std::unordered_map<Key, const std::optional<Value>*, Hash> index;
+                for (const auto& [key, value] : theirs)
+                    index.emplace(key, &value);
+                for (const auto& [key, value] : mine)
+                {
+                    const auto it = index.find(key);
+                    if (it == index.end() || !equal(value, *it->second))
+                    {
+                        why = std::string(table_.name()) + " " + what +
+                              (it == index.end() ? " key" : " value");
+                        return false;
+                    }
+                }
+                return true;
+            };
+            return same(inputs_, fresh.inputs_, "inputs") && same(outputs_, fresh.outputs_, "outputs");
+        }
+        std::size_t inputs() const override
+        {
+            return inputs_.size();
+        }
+        std::size_t outputs() const override
+        {
+            return outputs_.size();
+        }
+        std::size_t estimatedBytes() const override
+        {
+            const auto cost = [](const auto& cells)
+            {
+                std::size_t total = 0;
+                for (const auto& [key, value] : cells)
+                    total += sizeof(key) + (value ? RetentionCost<Equal, Value>::of(*value)
+                                                 : sizeof(Value));
+                return total;
+            };
+            return cost(inputs_) + cost(outputs_);
+        }
+
+    private:
+        friend class JournalCore;
+        static bool equal(const std::optional<Value>& left, const std::optional<Value>& right)
+        {
+            if (left.has_value() != right.has_value())
+                return false;
+            return !left || Equal{}(*left, *right);
+        }
+        const Derived& table_;
+        std::vector<std::pair<Key, std::optional<Value>>> inputs_;
+        std::vector<std::pair<Key, std::optional<Value>>> outputs_;
+    };
+
+    std::unique_ptr<PartBase> capture(std::size_t level) const override
+    {
+        auto part = std::make_unique<Part>(self());
+        Log* log = existingLog(level);
+        if (!log)
+            return part;
+        std::vector<std::pair<std::uint64_t, const Key*>> order;
+        order.reserve(log->size());
+        for (const auto& [key, record] : *log)
+            if (record.readFirst)
+                order.emplace_back(record.sequence, &key);
+        std::sort(order.begin(), order.end(),
+                  [](const auto& left, const auto& right)
+        {
+            return left.first < right.first;
+        });
+        part->inputs_.reserve(order.size());
+        for (const auto& [sequence, key] : order)
+        {
+            const Record& record = log->at(*key);
+            part->inputs_.emplace_back(*key, record.written ? *record.before : self().current(*key));
+        }
+        for (const auto& [key, record] : *log)
+            if (record.written)
+                part->outputs_.emplace_back(key, self().current(key));
+        return part;
+    }
+
+    void mergeDown(std::size_t level) const override
+    {
+        Log* log = existingLog(level);
+        if (!log)
+            return;
+        if (level > 0)
+        {
+            Log& outer = logAt(level - 1);
+            for (auto& [key, record] : *log)
+                outer.emplace(key, std::move(record));
+        }
+        log->clear();
+        levels_[level].frame = 0;
+    }
+
+private:
+    mutable std::vector<Level> levels_;
+};
+
+/// A journaled associative table with the std::map / Map interface used by
+/// the interpreter. Whole-table operations inside a recorded activation
+/// poison it (it is then not summarised).
+template <typename Base, typename Equal = DefaultEqual>
+class JournaledMap final
+    : public JournalCore<JournaledMap<Base, Equal>, typename Base::key_type,
+      typename Base::mapped_type, typename LogHash<Base>::type, Equal>
+{
+    using Core = JournalCore<JournaledMap<Base, Equal>, typename Base::key_type,
+          typename Base::mapped_type, typename LogHash<Base>::type, Equal>;
+    friend Core;
+    friend typename Core::Part;
+
+public:
+    using key_type = typename Base::key_type;
+    using mapped_type = typename Base::mapped_type;
+    using value_type = typename Base::value_type;
+    using iterator = typename Base::iterator;
+    using const_iterator = typename Base::const_iterator;
+
+    explicit JournaledMap(const char* name, int priority = 50) : Core(name, priority) {}
+
+    const_iterator find(const key_type& key) const
+    {
+        this->noteRead(key);
+        return map_.find(key);
+    }
+    iterator find(const key_type& key)
+    {
+        this->noteTouch(key);
+        return map_.find(key);
+    }
+    std::size_t count(const key_type& key) const
+    {
+        this->noteRead(key);
+        return map_.count(key);
+    }
+    const mapped_type& at(const key_type& key) const
+    {
+        this->noteRead(key);
+        return map_.at(key);
+    }
+    mapped_type& at(const key_type& key)
+    {
+        this->noteTouch(key);
+        return map_.at(key);
+    }
+    mapped_type& operator[](const key_type& key)
+    {
+        this->noteTouch(key);
+        return map_[key];
+    }
+    template <typename M>
+    std::pair<iterator, bool> insert_or_assign(const key_type& key, M&& value)
+    {
+        this->noteWrite(key);
+        return map_.insert_or_assign(key, std::forward<M>(value));
+    }
+    template <typename... Args>
+    std::pair<iterator, bool> try_emplace(const key_type& key, Args&&... args)
+    {
+        this->noteTouch(key);
+        return map_.try_emplace(key, std::forward<Args>(args)...);
+    }
+    template <typename... Args>
+    std::pair<iterator, bool> emplace(const key_type& key, Args&&... args)
+    {
+        this->noteTouch(key);
+        return map_.emplace(key, std::forward<Args>(args)...);
+    }
+    std::size_t erase(const key_type& key)
+    {
+        this->noteTouch(key);
+        return map_.erase(key);
+    }
+    iterator erase(iterator position)
+    {
+        this->noteTouch(position->first);
+        return map_.erase(position);
+    }
+    iterator end()
+    {
+        return map_.end();
+    }
+    const_iterator end() const
+    {
+        return map_.end();
+    }
+    iterator begin()
+    {
+        Journal::get().poison();
+        return map_.begin();
+    }
+    const_iterator begin() const
+    {
+        Journal::get().poison();
+        return map_.begin();
+    }
+    std::size_t size() const
+    {
+        Journal::get().poison();
+        return map_.size();
+    }
+    bool empty() const
+    {
+        Journal::get().poison();
+        return map_.empty();
+    }
+    void clear()
+    {
+        Journal::get().poison();
+        map_.clear();
+    }
+    const Base& raw() const
+    {
+        Journal::get().poison();
+        return map_;
+    }
+    operator const Base&() const
+    {
+        return raw();
+    }
+
+private:
+    bool matchesCurrent(const key_type& key, const std::optional<mapped_type>& value) const
+    {
+        const auto it = map_.find(key);
+        return it == map_.end() ? !value : value && Equal{}(it->second, *value);
+    }
+
+    std::optional<mapped_type> current(const key_type& key) const
+    {
+        const auto it = map_.find(key);
+        if (it == map_.end())
+            return std::nullopt;
+        return it->second;
+    }
+    void store(const key_type& key, const std::optional<mapped_type>& value)
+    {
+        if (value)
+            map_.insert_or_assign(key, *value);
+        else
+            map_.erase(key);
+    }
+
+    Base map_;
+};
+
+/// A journaled set; each element's membership is a cell.
+template <typename Base>
+class JournaledSet final
+    : public JournalCore<JournaledSet<Base>, typename Base::key_type, bool,
+      typename LogHash<Base>::type, DefaultEqual>
+{
+    using Core = JournalCore<JournaledSet<Base>, typename Base::key_type, bool,
+          typename LogHash<Base>::type, DefaultEqual>;
+    friend Core;
+    friend typename Core::Part;
+
+public:
+    using key_type = typename Base::key_type;
+    using value_type = typename Base::value_type;
+    using iterator = typename Base::iterator;
+    using const_iterator = typename Base::const_iterator;
+
+    explicit JournaledSet(const char* name, int priority = 50) : Core(name, priority) {}
+
+    std::size_t count(const key_type& key) const
+    {
+        this->noteRead(key);
+        return set_.count(key);
+    }
+    const_iterator find(const key_type& key) const
+    {
+        this->noteRead(key);
+        return set_.find(key);
+    }
+    std::pair<iterator, bool> insert(const key_type& key)
+    {
+        this->noteTouch(key);
+        return set_.insert(key);
+    }
+    std::size_t erase(const key_type& key)
+    {
+        this->noteTouch(key);
+        return set_.erase(key);
+    }
+    const_iterator end() const
+    {
+        return set_.end();
+    }
+    const_iterator begin() const
+    {
+        Journal::get().poison();
+        return set_.begin();
+    }
+    std::size_t size() const
+    {
+        Journal::get().poison();
+        return set_.size();
+    }
+    bool empty() const
+    {
+        Journal::get().poison();
+        return set_.empty();
+    }
+    void clear()
+    {
+        Journal::get().poison();
+        set_.clear();
+    }
+    const Base& raw() const
+    {
+        Journal::get().poison();
+        return set_;
+    }
+    operator const Base&() const
+    {
+        return raw();
+    }
+
+private:
+    bool matchesCurrent(const key_type& key, const std::optional<bool>& value) const
+    {
+        return value == current(key);
+    }
+
+    std::optional<bool> current(const key_type& key) const
+    {
+        if (set_.count(key))
+            return true;
+        return std::nullopt;
+    }
+    void store(const key_type& key, const std::optional<bool>& value)
+    {
+        if (value)
+            set_.insert(key);
+        else
+            set_.erase(key);
+    }
+
+    Base set_;
+};
+
+/// A journaled scalar (one cell).
+template <typename T>
+class JournaledValue final
+    : public JournalCore<JournaledValue<T>, char, T, std::hash<char>, DefaultEqual>
+{
+    using Core = JournalCore<JournaledValue<T>, char, T, std::hash<char>, DefaultEqual>;
+    friend Core;
+    friend typename Core::Part;
+
+public:
+    JournaledValue(const char* name, T value, int priority = 50)
+        : Core(name, priority), value_(std::move(value)) {}
+
+    operator T() const
+    {
+        this->noteRead(0);
+        return value_;
+    }
+    JournaledValue& operator=(T value)
+    {
+        this->noteWrite(0);
+        value_ = std::move(value);
+        return *this;
+    }
+
+private:
+    bool matchesCurrent(char, const std::optional<T>& value) const
+    {
+        return value && value_ == *value;
+    }
+
+    std::optional<T> current(char) const
+    {
+        return value_;
+    }
+    void store(char, const std::optional<T>& value)
+    {
+        value_ = *value;
+    }
+
+    T value_;
+};
+
+/// Function activations indexed by (function, calling context).
+class Cache
+{
+public:
+    using Context = std::vector<const CallICFGNode*>;
+
+    using Key = std::pair<const ICFGNode*, Context>;
+
+    bool enabled() const
+    {
+        return enabled_;
+    }
+    bool verifying() const
+    {
+        return verify_;
+    }
+    /// Start an analysis pass: drop every entry and counter.
+    void beginPass(bool enabled);
+    /// Print this pass's counters.
+    void endPass(const char* label);
+
+    /// Count a request; returns this function and calling context's request count.
+    std::size_t request(const Key& key);
+    /// A stored activation whose inputs equal the current cells, or null.
+    std::shared_ptr<Entry> lookup(const Key& key, std::uint64_t generation);
+    /// Answer an activation: register inputs, write outputs, replay effects.
+    void replay(Entry& entry, const FunObjVar* fun);
+    /// Keep a recorded activation.
+    void store(const Key& key, std::unique_ptr<Entry> entry);
+    /// Verify mode: compare a fresh recording with the entry that matched.
+    void verify(const FunObjVar* fun, const Entry& stored, const Entry& fresh);
+    void dropped(bool poisoned)
+    {
+        ++(poisoned ? poisoned_ : generationChanged_);
+    }
+
+private:
+    struct KeyHash
+    {
+        std::size_t operator()(const Key& key) const;
+    };
+    struct FunctionCounters
+    {
+        std::uint64_t requests = 0, hits = 0, covered = 0, recorded = 0, verified = 0;
+    };
+    /// The table whose input first differed, per failed comparison.
+    std::map<std::string, std::uint64_t> blockers_;
+
+    std::unordered_map<Key, std::vector<std::shared_ptr<Entry>>, KeyHash> buckets_;
+    std::unordered_map<Key, std::size_t, KeyHash> requests_;
+    std::map<const FunObjVar*, FunctionCounters> functions_;
+    std::uint64_t lookups_ = 0, hits_ = 0, stored_ = 0, evicted_ = 0, poisoned_ = 0,
+                  generationChanged_ = 0, compared_ = 0, verified_ = 0, mismatches_ = 0;
+    std::size_t ways_ = 2;
+    std::size_t retentionBudget_ = 640u * 1024 * 1024;
+    std::size_t retainedBytes_ = 0;
+    std::size_t budgetDrops_ = 0;
+    std::uint64_t clock_ = 0;
+    bool enabled_ = false;
+    bool verify_ = false;
+};
+
+} // namespace summary
+} // namespace SVF
+
+#endif // SVF_AE_SUMMARY_CACHE_H

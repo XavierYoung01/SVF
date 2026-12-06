@@ -31,6 +31,7 @@
 
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/NumericalDomain.h"
+#include "AE/Svfexe/SummaryCache.h"
 #include "Graphs/PAG.h"
 #include "Util/GeneralType.h"
 
@@ -133,7 +134,8 @@ public:
     void collectCheckPoint();
     void checkPointAllSet();
 
-    Set<const CallICFGNode*> checkpoints; // for CI check
+    /// For CI check (journaled for the summary cache).
+    summary::JournaledSet<Set<const CallICFGNode*>> checkpoints{"checkpoints", 35};
 
 private:
     u32_t getStringElementSize(const ValVar* var, const ICFGNode* node);

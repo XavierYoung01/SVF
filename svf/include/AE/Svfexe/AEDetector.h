@@ -28,6 +28,7 @@
 #pragma once
 #include <optional>
 #include "AE/Svfexe/QueryLedger.h"
+#include "AE/Svfexe/SummaryCache.h"
 #include <functional>
 #include <Graphs/PAG.h>
 #include "AE/Core/AddressDomain.h"
@@ -257,6 +258,18 @@ public:
     {
         if (observer_ || !reportFindings_)
             return;
+        // A summary-cache effect; the ledger alarm below is part of it.
+        summary::Journal::get().effect([this, node, info, stmt]
+        {
+            addBugToReporter(node, info, stmt);
+        }, [&]
+        {
+            return static_cast<std::uint64_t>(std::hash<std::string>{}(
+                                                  "bug-overflow|" + std::to_string(node->getId()) + "|" +
+                                                  std::to_string(stmt ? stmt->getEdgeID() : 0) + "|" +
+                                                  info.bufferSize.toString() + "|" + info.accessOffset.toString()));
+        });
+        summary::Journal::Quiet quiet;
         QueryLedger::instance().alarm(node, stmt, "buffer-overflow");
 
         GenericBug::EventStack eventStack;
@@ -345,7 +358,7 @@ private:
     AbstractInterpretation* analysis_ = nullptr;
     RangeObserver observer_;
     std::vector<const GepObjVar*> gepTargets_;
-    Map<const GepObjVar*, Interval> gepObjOffsetFromBase; ///< Maps GEP objects to their offsets from the base.
+    summary::JournaledMap<Map<const GepObjVar*, Interval>> gepObjOffsetFromBase{"gep-offsets", 25};
     Map<std::string, std::vector<std::pair<u32_t, u32_t>>> extAPIBufOverflowCheckRules; ///< Rules for checking buffer overflows in external APIs.
     Set<std::string> bugLoc; ///< Set of locations where bugs have been reported.
     SVFBugReport recoder; ///< Recorder for abstract execution bugs.
@@ -388,6 +401,16 @@ public:
     {
         if (!reportFindings_)
             return;
+        summary::Journal::get().effect([this, node, stmt]
+        {
+            addBugToReporter(node, stmt);
+        }, [&]
+        {
+            return static_cast<std::uint64_t>(std::hash<std::string>{}(
+                                                  "bug-null|" + std::to_string(node->getId()) + "|" +
+                                                  std::to_string(stmt ? stmt->getEdgeID() : 0)));
+        });
+        summary::Journal::Quiet quiet;
         QueryLedger::instance().alarm(node, stmt, "null-dereference");
         GenericBug::EventStack eventStack;
         SVFBugEvent sourceInstEvent(SVFBugEvent::EventType::SourceInst, node);

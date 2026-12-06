@@ -89,14 +89,15 @@ protected:
                     const SVFType* accessType = nullptr, u64_t alignment = 0) override;
     void recordMemoryDefinition(const ObjVar& object, const ICFGNode* node) override;
     /// Memory-definition support per node (integrated reuse moves it aside).
-    Map<const ICFGNode*, NodeBS>& memorySupport()
+    using MemorySupport = summary::JournaledMap<Map<const ICFGNode*, NodeBS>>;
+    MemorySupport& memorySupport()
     {
         return memoryDefinitionSupport_;
     }
 
 private:
     std::unique_ptr<SparseObjGraph> objRoutes_;
-    Map<const ICFGNode*, NodeBS> memoryDefinitionSupport_;
+    MemorySupport memoryDefinitionSupport_{"memory-support", 30};
 };
 
 } // namespace SVF

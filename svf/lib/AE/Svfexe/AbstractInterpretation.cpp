@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <memory>
 #include <set>
+#include <utility>
 
 using namespace SVF;
 using namespace SVFUtil;
@@ -270,7 +271,22 @@ FIFOWorkList<const FunObjVar*> AbstractInterpretation::collectProgEntryFuns()
 /// Program entry - entry policy is selected by -ae-fun-entry.
 void AbstractInterpretation::analyse()
 {
+    // Summaries cover the native sparse interpreter and its eager relational
+    // overlay. The integrated and on-demand modes keep state outside the
+    // journaled tables, so they run without the cache.
+    static unsigned pass = 0;
+    const std::string label = std::to_string(++pass);
+    componentMemo_.activations.beginPass(Options::AESparsity() == AESparsity::Sparse &&
+                                    !RelationalOptions::Integrated() &&
+                                    RelationalOptions::Demand().empty());
     analyzeFromAllProgEntries();
+    componentMemo_.activations.endPass(label.c_str());
+}
+
+std::uint64_t AbstractInterpretation::summaryGeneration() const
+{
+    return (static_cast<std::uint64_t>(svfir->getTotalNodeNum()) << 32) ^
+           static_cast<std::uint64_t>(adapter_.memoryLayout().cells().size());
 }
 
 void AbstractInterpretation::analyseWithoutReporting()
@@ -843,7 +859,36 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller)
 {
     activeCallContext_.push_back(caller);
-    auto it = preAnalysis->getFuncToWTO().find(funEntry->getFun());
+    const FunObjVar* fun = funEntry->getFun();
+    summary::Cache& cache = componentMemo_.activations;
+    summary::Journal& journal = summary::Journal::get();
+    // A called activation whose recorded inputs all equal the current cells
+    // is answered from its summary. Roots run once and are not summarised;
+    // neither are a context's first two activations.
+    bool record = false;
+    std::shared_ptr<const summary::Entry> matched;
+    std::uint64_t generation = 0;
+    std::optional<summary::Cache::Key> key;
+    if (cache.enabled() && caller)
+    {
+        generation = summaryGeneration();
+        key.emplace(funEntry, activeCallContext_);
+        const auto requests = cache.request(*key);
+        const auto entry = cache.lookup(*key, generation);
+        if (entry && !cache.verifying())
+        {
+            cache.replay(*entry, fun);
+            activeCallContext_.pop_back();
+            return;
+        }
+        matched = entry;
+        record = entry || requests >= 3;
+    }
+    journal.noteActivation(fun);
+    if (record)
+        journal.push();
+
+    auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
 
     // Push all top-level WTO components into the worklist in WTO order
@@ -860,10 +905,27 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
             const ICFGNode* head = singleton ? singleton->getICFGNode()
                                    : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
-            lastExecutedContexts_.insert_or_assign(head, activeCallContext_);
+            componentMemo_.lastContexts.insert_or_assign(head, activeCallContext_);
         }
         else
             componentCovered(comp);
+    }
+    if (record)
+    {
+        // An activation that grew the PAG or the memory layout read a smaller
+        // field set than a replay would see; it is not kept.
+        const bool sameGeneration = summaryGeneration() == generation;
+        std::unique_ptr<summary::Entry> entry = journal.pop(sameGeneration);
+        if (!entry)
+            cache.dropped(sameGeneration);
+        else
+        {
+            entry->generation = generation;
+            if (matched)
+                cache.verify(fun, *matched, *entry);
+            else
+                cache.store(*key, std::move(entry));
+        }
     }
     activeCallContext_.pop_back();
 }
@@ -872,19 +934,19 @@ std::optional<AbstractInterpretation::ComponentInput>
 AbstractInterpretation::probeComponentInput(const ICFGNode* node)
 {
     std::optional<State> output;
-    const auto previous = abstractTrace_.find(node);
+    const auto previous = std::as_const(abstractTrace_).find(node);
     if (previous != abstractTrace_.end())
         output = previous->second;
 
     std::optional<NodeBS> previousDefinitions;
-    const auto definition = definedValues_.find(node);
+    const auto definition = std::as_const(definedValues_).find(node);
     if (definition != definedValues_.end())
         previousDefinitions = definition->second;
 
     std::optional<ComponentInput> input;
     if (mergeStatesFromPredecessors(node))
     {
-        const auto current = definedValues_.find(node);
+        const auto current = std::as_const(definedValues_).find(node);
         input = ComponentInput{state(node),
                                current == definedValues_.end() ? NodeBS{} :
                                current->second, {}, current != definedValues_.end()};
@@ -949,11 +1011,12 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                 collectComponentScalarInputs(node, input->state);
         }
     }
-    const auto key = std::make_pair(head, activeCallContext_);
-    const auto previous = preIterationInputs_.find(key);
-    if (previous != preIterationInputs_.end() &&
-            lastExecutedContexts_.find(head) != lastExecutedContexts_.end() &&
-            lastExecutedContexts_.at(head) == activeCallContext_ &&
+    const summary::Cache::Key key{head, activeCallContext_};
+    const auto previous = std::as_const(componentMemo_.inputs).find(key);
+    const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
+    if (previous != componentMemo_.inputs.end() &&
+            lastContexts.find(head) != lastContexts.end() &&
+            lastContexts.at(head) == activeCallContext_ &&
             input->hasDefinedValues == previous->second.hasDefinedValues &&
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
@@ -965,7 +1028,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                                                   input->memorySupport, input->hasDefinedValues});
         inputInstalled = true;
     }
-    preIterationInputs_.insert_or_assign(key, std::move(*input));
+    componentMemo_.inputs.insert_or_assign(key, std::move(*input));
     return false;
 }
 

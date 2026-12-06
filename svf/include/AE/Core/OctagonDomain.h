@@ -141,6 +141,7 @@ public:
     void canonicalize() override;
 
     const OctagonConfig& config() const;
+    std::size_t allocatedBoundSlots() const;
     OctagonStorageStats storageStats() const;
 
     /// Explicitly converts the operation policy while retaining the represented
