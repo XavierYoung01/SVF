@@ -259,7 +259,7 @@ public:
         if (observer_ || !reportFindings_)
             return;
         // A summary-cache effect; the ledger alarm below is part of it.
-        summary::Journal::get().effect([this, node, info, stmt]
+        summary::Journal::effect([this, node, info, stmt]
         {
             addBugToReporter(node, info, stmt);
         }, [&]
@@ -401,7 +401,7 @@ public:
     {
         if (!reportFindings_)
             return;
-        summary::Journal::get().effect([this, node, stmt]
+        summary::Journal::effect([this, node, stmt]
         {
             addBugToReporter(node, stmt);
         }, [&]

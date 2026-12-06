@@ -90,9 +90,9 @@ public:
         return journal;
     }
 
-    bool recording() const
+    static bool recording()
     {
-        return !frames_.empty();
+        return recording_;
     }
     std::size_t level() const
     {
@@ -115,15 +115,16 @@ public:
     {
         frames_.emplace_back();
         frames_.back().id = ++nextId_;
+        recording_ = true;
     }
     /// Pop the top frame. With capture, return its inputs, outputs and effects.
     std::unique_ptr<Entry> pop(bool capture);
 
     /// A whole-table read or write: the activation cannot be summarised.
-    void poison()
+    static void poison()
     {
         if (recording())
-            frames_.back().poisoned = true;
+            get().frames_.back().poisoned = true;
     }
 
     bool signatures() const
@@ -137,13 +138,16 @@ public:
 
     /// Record an effect in the top frame (suppressed inside another effect).
     template <typename Run, typename Signature>
-    void effect(Run&& run, Signature&& signature)
+    static void effect(Run&& run, Signature&& signature)
     {
-        if (!recording() || suppress_ > 0)
+        if (!recording())
             return;
-        frames_.back().effects.push_back(
+        auto& journal = get();
+        if (journal.suppress_ > 0)
+            return;
+        journal.frames_.back().effects.push_back(
             std::make_shared<const Effect>(Effect{
-                std::forward<Run>(run), signatures_ ? signature() : 0}));
+                std::forward<Run>(run), journal.signatures_ ? signature() : 0}));
     }
 
     void replayEffect(const SharedEffect& effect)
@@ -164,22 +168,26 @@ public:
     class Quiet
     {
     public:
-        Quiet() : journal_(Journal::get())
+        Quiet() : journal_(recording() ? &Journal::get() : nullptr)
         {
-            ++journal_.suppress_;
+            if (journal_)
+                ++journal_->suppress_;
         }
         ~Quiet()
         {
-            --journal_.suppress_;
+            if (journal_)
+                --journal_->suppress_;
         }
         Quiet(const Quiet&) = delete;
         Quiet& operator=(const Quiet&) = delete;
 
     private:
-        Journal& journal_;
+        Journal* journal_;
     };
 
 private:
+    // The analysis and its journal are single-threaded.
+    static inline bool recording_ = false;
     std::vector<Frame> frames_;
     std::uint64_t nextId_ = 0;
     std::uint64_t sequence_ = 0;
@@ -340,9 +348,9 @@ protected:
     /// A read of a cell: an input unless the frame wrote it first.
     void noteRead(const Key& key) const
     {
-        Journal& journal = Journal::get();
-        if (!journal.recording())
+        if (!Journal::recording())
             return;
+        Journal& journal = Journal::get();
         Log& log = logAt(journal.level());
         if (log.find(key) == log.end())
             log.emplace(key, Record{true, false, journal.nextSequence(), nullptr});
@@ -352,9 +360,9 @@ protected:
     /// before this write as its input.
     void noteWrite(const Key& key) const
     {
-        Journal& journal = Journal::get();
-        if (!journal.recording())
+        if (!Journal::recording())
             return;
+        Journal& journal = Journal::get();
         const std::size_t top = journal.level();
         Log& log = logAt(top);
         auto found = log.find(key);
@@ -392,6 +400,8 @@ protected:
 
     void noteTouch(const Key& key) const
     {
+        if (!Journal::recording())
+            return;
         noteRead(key);
         noteWrite(key);
     }
@@ -624,32 +634,32 @@ public:
     }
     iterator begin()
     {
-        Journal::get().poison();
+        Journal::poison();
         return map_.begin();
     }
     const_iterator begin() const
     {
-        Journal::get().poison();
+        Journal::poison();
         return map_.begin();
     }
     std::size_t size() const
     {
-        Journal::get().poison();
+        Journal::poison();
         return map_.size();
     }
     bool empty() const
     {
-        Journal::get().poison();
+        Journal::poison();
         return map_.empty();
     }
     void clear()
     {
-        Journal::get().poison();
+        Journal::poison();
         map_.clear();
     }
     const Base& raw() const
     {
-        Journal::get().poison();
+        Journal::poison();
         return map_;
     }
     operator const Base&() const
@@ -727,27 +737,27 @@ public:
     }
     const_iterator begin() const
     {
-        Journal::get().poison();
+        Journal::poison();
         return set_.begin();
     }
     std::size_t size() const
     {
-        Journal::get().poison();
+        Journal::poison();
         return set_.size();
     }
     bool empty() const
     {
-        Journal::get().poison();
+        Journal::poison();
         return set_.empty();
     }
     void clear()
     {
-        Journal::get().poison();
+        Journal::poison();
         set_.clear();
     }
     const Base& raw() const
     {
-        Journal::get().poison();
+        Journal::poison();
         return set_;
     }
     operator const Base&() const

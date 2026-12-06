@@ -20,7 +20,7 @@ static const Option<bool> SummaryCacheOption(
     "ae-summary-cache",
     "Answer a function activation from an earlier one in the same calling context "
     "when every analysis cell it reads is unchanged (exact; replays its queries)",
-    true);
+    false);
 
 std::unique_ptr<Entry> Journal::pop(bool capture)
 {
@@ -53,6 +53,7 @@ std::unique_ptr<Entry> Journal::pop(bool capture)
             outer.activations[fun] += count;
     }
     frames_.pop_back();
+    recording_ = !frames_.empty();
     return entry;
 }
 

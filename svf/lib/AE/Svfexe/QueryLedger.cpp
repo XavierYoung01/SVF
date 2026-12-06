@@ -64,7 +64,7 @@ template <typename Run>
 void recordLedgerEffect(Run&& run, char what, const ICFGNode* node, const SVFStmt* stmt,
                         const char* kind)
 {
-    summary::Journal::get().effect(std::forward<Run>(run), [&]
+    summary::Journal::effect(std::forward<Run>(run), [&]
     {
         return static_cast<std::uint64_t>(std::hash<std::string>{}(
                                               std::string(1, what) + "|" + std::to_string(node->getId()) + "|" +

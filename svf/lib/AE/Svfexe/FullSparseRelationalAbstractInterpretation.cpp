@@ -797,7 +797,7 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
     std::function<void(const BufOverflowDetector::RangeObservation&, const ComponentContext&)> observe;
     observe = [&](const BufOverflowDetector::RangeObservation& access, const ComponentContext& context)
     {
-        summary::Journal::get().effect([&observe, access, context]
+        summary::Journal::effect([&observe, access, context]
         {
             observe(access, context);
         }, [&]
@@ -819,7 +819,10 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
     if (observeAccesses)
         addDetector(std::make_unique<BufOverflowDetector>(*this, [&](const auto& access)
         {
-            observe(access, activeCallContext_);
+            if (summary::Journal::recording())
+                observe(access, activeCallContext_);
+            else
+                accesses.observe(access, activeCallContext_);
         }));
 
     if (eager)

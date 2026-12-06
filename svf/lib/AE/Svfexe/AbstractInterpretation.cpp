@@ -861,7 +861,6 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     activeCallContext_.push_back(caller);
     const FunObjVar* fun = funEntry->getFun();
     summary::Cache& cache = componentMemo_.activations;
-    summary::Journal& journal = summary::Journal::get();
     // A called activation whose recorded inputs all equal the current cells
     // is answered from its summary. Roots run once and are not summarised;
     // neither are a context's first two activations.
@@ -884,9 +883,10 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         matched = entry;
         record = entry || requests >= 3;
     }
-    journal.noteActivation(fun);
+    if (summary::Journal::recording())
+        summary::Journal::get().noteActivation(fun);
     if (record)
-        journal.push();
+        summary::Journal::get().push();
 
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
@@ -915,7 +915,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         // An activation that grew the PAG or the memory layout read a smaller
         // field set than a replay would see; it is not kept.
         const bool sameGeneration = summaryGeneration() == generation;
-        std::unique_ptr<summary::Entry> entry = journal.pop(sameGeneration);
+        std::unique_ptr<summary::Entry> entry = summary::Journal::get().pop(sameGeneration);
         if (!entry)
             cache.dropped(sameGeneration);
         else
