@@ -26,6 +26,7 @@
  // Author: Jiawei Wang, Xiao Cheng, Jiawei Yang, Jiawei Ren, Yulei Sui
  */
 #include "AETestDriver.h"
+#include "AE/Svfexe/AEParTrace.h"
 
 #include "SVF-LLVM/PAGBuilder.h"
 #include "SVF-LLVM/PackingSourceBuilder.h"
@@ -68,14 +69,19 @@ int main(int argc, char** argv)
     if (runAEDomainTests())
         return 0;
 
+    partrace::mark("options_parsed");
     LLVMModuleSet::getLLVMModuleSet()->buildSVFModule(moduleNameVec);
+    partrace::mark("module_built");
     PAGBuilder builder;
     PAG* pag = builder.build();
+    partrace::mark("pag_built");
     // Run Andersen's to resolve indirect calls, then update PAG with resolved targets.
     // The Andersen singleton will be reused inside AbstractInterpretation::runOnModule().
     AndersenWaveDiff* ander = AndersenWaveDiff::createAndersenWaveDiff(pag);
     builder.updateCallGraph(ander->getCallGraph());
+    partrace::mark("andersen_done");
     AbstractInterpretation& ae = AbstractInterpretation::getAEInstance();
+    partrace::mark("ae_constructed");
     if (Options::BufferOverflowCheck())
         ae.addDetector(std::make_unique<BufOverflowDetector>());
     if (Options::NullDerefCheck())
@@ -86,7 +92,9 @@ int main(int argc, char** argv)
         packingSource = buildPackingSource(*LLVMModuleSet::getLLVMModuleSet(), *ander);
         ae.setPackingSource(packingSource);
     }
+    partrace::mark("run_begin");
     ae.runOnModule();
+    partrace::mark("run_end");
     if (RelationalOptions::ReachErrorQueries())
     {
         // SV-COMP style assertions: a call to an error function is an "assert"
@@ -104,6 +112,8 @@ int main(int argc, char** argv)
                 }
     }
     QueryLedger::instance().write();
+    partrace::mark("ledger_written");
+    partrace::report();
 
     AndersenWaveDiff::releaseAndersenWaveDiff();
     LLVMModuleSet::releaseLLVMModuleSet();

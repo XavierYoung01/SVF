@@ -9,6 +9,7 @@
 // phis of their target block. Function entries and returns also carry every
 // pack as an interface input (PackSSA formal-in/actual-out).
 #include "AE/Svfexe/FullSparseRelationalAbstractInterpretation.h"
+#include "AE/Svfexe/AEParTrace.h"
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/DuetPacking.h"
 #include "AE/Svfexe/PublishedPacking.h"
@@ -1087,6 +1088,8 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
 
 const OctagonDomain* FullSparseRelationalAbstractInterpretation::value(PackSSA::VersionID version) const
 {
+    if (partrace::enabled() && ssa_ && version < ssa_->versions().size())
+        partrace::read(ssa_->versions()[version].node);
     const auto it = values_.find(version);
     return it == values_.end() ? nullptr : &it->second;
 }

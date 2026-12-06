@@ -21,6 +21,7 @@
 //===---------------------------------------------------------------------===//
 
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
+#include "AE/Svfexe/AEParTrace.h"
 
 #include "Graphs/SVFG.h"
 #include "Graphs/SparseObjGraph.h"
@@ -55,26 +56,31 @@ const ICFGNode* SemiSparseAbstractInterpretation::getICFGNode(const ValVar* var)
 
 SVF::Interval SemiSparseAbstractInterpretation::getInterval(const ValVar* var, const ICFGNode*)
 {
+    partrace::read(getICFGNode(var));
     return Base::getInterval(var, getICFGNode(var));
 }
 
 SVF::Interval SemiSparseAbstractInterpretation::getDefinedInterval(const ValVar* var, const ICFGNode*)
 {
+    partrace::read(getICFGNode(var));
     return Base::getDefinedInterval(var, getICFGNode(var));
 }
 
 SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* var, const ICFGNode*)
 {
+    partrace::read(getICFGNode(var));
     return Base::getAddressSet(var, getICFGNode(var));
 }
 
 bool SemiSparseAbstractInterpretation::hasAbsValue(const ValVar* var, const ICFGNode*) const
 {
+    partrace::read(getICFGNode(var));
     return Base::hasAbsValue(var, getICFGNode(var));
 }
 
 bool SemiSparseAbstractInterpretation::numericalValueMayBeUninitialized(const ValVar* var, const ICFGNode*) const
 {
+    partrace::read(getICFGNode(var));
     return Base::numericalValueMayBeUninitialized(var, getICFGNode(var));
 }
 
@@ -131,6 +137,8 @@ void SemiSparseAbstractInterpretation::updateFlowState(const ICFGNode* node, Sta
 
 void SemiSparseAbstractInterpretation::copyAbstractState(const ICFGNode* source, const ICFGNode* destination)
 {
+    partrace::read(source);
+    partrace::write(destination);
     State incoming = state(source);
     forgetScalarValues(incoming);
     updateFlowState(destination, std::move(incoming));
@@ -144,6 +152,7 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     {
         const ICFGNode* predecessor = edge->getSrcNode();
         if (!hasAbsState(predecessor)) continue;
+        partrace::readControl(predecessor);
         const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
         if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
         if (SVFUtil::isa<RetCFGEdge>(edge) && Options::HandleRecur() != TOP &&
@@ -341,6 +350,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     {
         const auto* sourceNode = edge->getSrcNode();
         const ICFGNode* source = sourceNode->getICFGNode();
+        partrace::read(source);
         const State* input =
             source == node ? (previous ? &*previous : nullptr)
             : (hasAbsState(source) ? &state(source) : nullptr);

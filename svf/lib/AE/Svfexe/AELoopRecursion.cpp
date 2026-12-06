@@ -32,6 +32,7 @@
 
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AE/Svfexe/AEParTrace.h"
 #include "Graphs/PAG.h"
 #include "Util/Options.h"
 #include "WPA/Andersen.h"
@@ -261,28 +262,46 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         return;
     }
 
+    struct CycleDepth
+    {
+        CycleDepth() { partrace::enterCycle(); }
+        ~CycleDepth() { partrace::leaveCycle(); }
+    } cycleDepth;
     bool increasing = true;
     const u32_t widenDelay = Options::WidenDelay();
     std::unique_ptr<SVF::AbstractDomain> previous;
     for (u32_t iteration = 0;; ++iteration)
     {
-        if (mergeStatesFromPredecessors(cycle_head))
+        bool reached;
+        {
+            partrace::Scope traceScope(cycle_head, partrace::Merge);
+            reached = mergeStatesFromPredecessors(cycle_head);
+        }
+        if (reached)
             handleICFGNode(cycle_head);
 
-        auto current = cloneCycleHeadState(cycle);
-        if (!previous || iteration < widenDelay)
-            previous = std::move(current);
-        else if (increasing)
         {
-            if (widenCycleState(*previous, *current, cycle))
-                increasing = false;
-            previous = cloneCycleHeadState(cycle);
-        }
-        else
-        {
-            if (narrowCycleState(*previous, *current, cycle))
+            partrace::Scope traceScope(cycle_head, partrace::Cycle);
+            // Widening and narrowing read the previous iteration's head value.
+            partrace::read(cycle_head);
+            auto current = cloneCycleHeadState(cycle);
+            bool stop = false;
+            if (!previous || iteration < widenDelay)
+                previous = std::move(current);
+            else if (increasing)
+            {
+                if (widenCycleState(*previous, *current, cycle))
+                    increasing = false;
+                previous = cloneCycleHeadState(cycle);
+            }
+            else
+            {
+                stop = narrowCycleState(*previous, *current, cycle);
+                if (!stop)
+                    previous = cloneCycleHeadState(cycle);
+            }
+            if (stop)
                 break;
-            previous = cloneCycleHeadState(cycle);
         }
 
         for (const ICFGWTOComp* comp : cycle->getWTOComponents())
