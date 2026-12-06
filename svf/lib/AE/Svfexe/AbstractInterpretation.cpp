@@ -38,12 +38,38 @@
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <memory>
+#include <string>
 #include <set>
 #include <utility>
 
 using namespace SVF;
 using namespace SVFUtil;
+
+namespace
+{
+/// AE_PAR_COUNT=1: counts that decide the parallel design (parallel-dep
+/// DESIGN.md): PAG/layout growth during the fixpoint, and transfers that
+/// change the control part of a state (bottom or lifetimes). Off by default;
+/// nothing else changes.
+struct ParCount
+{
+    bool on = std::getenv("AE_PAR_COUNT") != nullptr;
+    std::uint64_t visits = 0, growthVisits = 0, growthNodes = 0, growthLaterActivation = 0;
+    std::uint64_t lastGrowthVisit = 0;
+    // [0] internal call node, [1] external call node, [2] other node
+    std::uint64_t kindVisits[3] = {0, 0, 0};
+    std::uint64_t toBottom[3] = {0, 0, 0}, fromBottom[3] = {0, 0, 0}, lifetimes[3] = {0, 0, 0};
+    std::map<const FunObjVar*, std::uint64_t> activations;
+    std::map<std::string, std::uint64_t> growthFunctions, lifetimeFunctions, bottomFunctions;
+};
+ParCount& parCount()
+{
+    static ParCount count;
+    return count;
+}
+} // namespace
 
 SVF::AddressSet AbstractInterpretation::blackHoleAddressSet() const
 {
@@ -281,6 +307,28 @@ void AbstractInterpretation::analyse()
                                     RelationalOptions::Demand().empty());
     analyzeFromAllProgEntries();
     componentMemo_.activations.endPass(label.c_str());
+    ParCount& count = parCount();
+    if (count.on)
+    {
+        SVFUtil::outs() << "AE_PAR_COUNT pass=" << label << " visits=" << count.visits
+                        << " growth_visits=" << count.growthVisits << " growth_pag_nodes=" << count.growthNodes
+                        << " growth_later_activation=" << count.growthLaterActivation
+                        << " last_growth_visit=" << count.lastGrowthVisit;
+        const char* kinds[3] = {"call", "ext", "other"};
+        for (int k = 0; k < 3; ++k)
+            SVFUtil::outs() << " " << kinds[k] << "_visits=" << count.kindVisits[k] << " " << kinds[k]
+                            << "_to_bottom=" << count.toBottom[k] << " " << kinds[k] << "_from_bottom="
+                            << count.fromBottom[k] << " " << kinds[k] << "_lifetimes=" << count.lifetimes[k];
+        SVFUtil::outs() << '\n';
+        for (const auto* table : {&count.growthFunctions, &count.bottomFunctions, &count.lifetimeFunctions})
+        {
+            SVFUtil::outs() << "AE_PAR_COUNT_FUNS " << (table == &count.growthFunctions ? "growth"
+                            : table == &count.bottomFunctions ? "to_bottom" : "lifetimes");
+            for (const auto& [name, n] : *table)
+                SVFUtil::outs() << " " << name << "=" << n;
+            SVFUtil::outs() << '\n';
+        }
+    }
 }
 
 std::uint64_t AbstractInterpretation::summaryGeneration() const
@@ -832,13 +880,75 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     stat->getBlockTrace()++;
     stat->getICFGNodeTrace()++;
 
+    ParCount& count = parCount();
+    const auto* callSite = SVFUtil::dyn_cast<CallICFGNode>(node);
+    const int kind = !callSite ? 2 : isExtCall(callSite) ? 1 : 0;
+    std::uint64_t generation = 0, pagNodes = 0;
+    bool bottomBefore = false;
+    std::optional<LifetimeDomain> controlBefore;
+    if (count.on)
+    {
+        ++count.visits;
+        ++count.kindVisits[kind];
+        generation = summaryGeneration();
+        pagNodes = svfir->getTotalNodeNum();
+        bottomBefore = state(node).isBottom();
+        controlBefore.emplace(state(node).lifetimes());
+    }
+    // Growth is counted over the statements and external models only; an
+    // internal call's callee visits count for themselves.
+    const auto noteGrowth = [&]()
+    {
+        if (!count.on || summaryGeneration() == generation)
+            return;
+        ++count.growthVisits;
+        count.growthNodes += svfir->getTotalNodeNum() - pagNodes;
+        count.lastGrowthVisit = count.visits;
+        const FunObjVar* fun = node->getFun();
+        if (fun && count.activations[fun] > 1)
+            ++count.growthLaterActivation;
+        ++count.growthFunctions[fun ? fun->getName() : "<global>"];
+        generation = summaryGeneration();
+        pagNodes = svfir->getTotalNodeNum();
+    };
+
     for (const SVFStmt* stmt : node->getSVFStmts())
         handleSVFStatement(stmt);
 
     // Handle call sites
     if (const CallICFGNode* callNode = SVFUtil::dyn_cast<CallICFGNode>(node))
     {
-        handleCallSite(callNode);
+        if (kind == 1)
+        {
+            handleCallSite(callNode);
+            noteGrowth();
+        }
+        else
+        {
+            noteGrowth();
+            handleCallSite(callNode);
+            generation = summaryGeneration();
+            pagNodes = svfir->getTotalNodeNum();
+        }
+    }
+    noteGrowth();
+    if (count.on)
+    {
+        const State& after = state(node);
+        const std::string name = node->getFun() ? node->getFun()->getName() : "<global>";
+        if (!bottomBefore && after.isBottom())
+        {
+            ++count.toBottom[kind];
+            ++count.bottomFunctions[name];
+        }
+        if (bottomBefore && !after.isBottom())
+            ++count.fromBottom[kind];
+        if (!after.isBottom() && !bottomBefore &&
+                after.lifetimes().isEquivalentTo(*controlBefore) != CheckResult::True)
+        {
+            ++count.lifetimes[kind];
+            ++count.lifetimeFunctions[name];
+        }
     }
 
     // Run detectors
@@ -860,6 +970,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
 {
     activeCallContext_.push_back(caller);
     const FunObjVar* fun = funEntry->getFun();
+    if (parCount().on)
+        ++parCount().activations[fun];
     summary::Cache& cache = componentMemo_.activations;
     // A called activation whose recorded inputs all equal the current cells
     // is answered from its summary. Roots run once and are not summarised;
