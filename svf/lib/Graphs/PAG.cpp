@@ -27,6 +27,7 @@
  *      Author: Yulei Sui
  */
 
+#include "AE/Svfexe/ParallelRuntime.h"
 #include "Util/Options.h"
 #include "Graphs/PAG.h"
 #include "Graphs/CHG.h"
@@ -536,6 +537,8 @@ NodeID PAG::getGepObjVar(const BaseObjVar* baseObj, const APOffset& apOffset)
     OffsetToGepVarMap::iterator iter = GepObjVarMap.find(std::make_pair(base, newLS));
     if (iter == GepObjVarMap.end())
     {
+        // A parallel AE phase stops every other thread before the PAG grows.
+        par::GrowthGuard growth(par::growthFields(base));
         NodeID gepId = NodeIDAllocator::get()->allocateGepObjectId(base, apOffset, Options::MaxFieldLimit());
         return addGepObjNode(baseObj, newLS, gepId);
     }
@@ -573,6 +576,7 @@ NodeID PAG::addGepObjNode(const BaseObjVar* baseObj, const APOffset& apOffset, c
 NodeBS& PAG::getAllFieldsObjVars(const BaseObjVar* obj)
 {
     NodeID base = obj->getId();
+    par::noteGrowthRead(par::growthFields(base));
     return memToFieldsMap[base];
 }
 

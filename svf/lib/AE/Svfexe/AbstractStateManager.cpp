@@ -1070,6 +1070,11 @@ void AbstractInterpretation::inferHeapCellTypes()
 AbstractInterpretation::StaticMemoryCell&
 AbstractInterpretation::staticMemoryCell(const ObjVar& object) const
 {
+    // Filled lazily; a parallel phase fills it under a lock (references to
+    // elements of the node-based map stay valid).
+    std::unique_lock<std::mutex> lock(staticMemoryMutex_, std::defer_lock);
+    if (par::active())
+        lock.lock();
     auto entry = staticMemoryCells_.find(&object);
     if (entry != staticMemoryCells_.end())
         return entry->second;
@@ -1108,6 +1113,11 @@ const SVFType* AbstractInterpretation::accessCellType(const ObjVar& object,
         const SVFType* access, u64_t alignment) const
 {
     auto& cell = staticMemoryCell(object);
+    if (par::active())
+        // The one-entry memo is a pure function of its key; threads compute it.
+        return !cell.heapType ? cell.boxType :
+               (access && alignment >= access->getByteSize() &&
+                (!access->isPointerTy() || access == cell.heapType) ? cell.heapType : nullptr);
     if (!cell.hasAccess || cell.access != access || cell.alignment != alignment)
     {
         // An aligned heap slot can use the inferred stored type.

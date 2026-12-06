@@ -826,10 +826,15 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
     if (observeAccesses)
         addDetector(std::make_unique<BufOverflowDetector>(*this, [&](const auto& access)
         {
-            if (summary::Journal::recording())
-                observe(access, activeCallContext_);
+            // The context is the running event's. An observation is an effect
+            // (Reviewer's condition (b)): inside an event it waits for the commit.
+            const ComponentContext& context = callContext();
+            if (par::shouldDefer())
+                par::defer([&accesses, access, context] { accesses.observe(access, context); });
+            else if (summary::Journal::recording())
+                observe(access, context);
             else
-                accesses.observe(access, activeCallContext_);
+                accesses.observe(access, context);
         }));
 
     if (eager)

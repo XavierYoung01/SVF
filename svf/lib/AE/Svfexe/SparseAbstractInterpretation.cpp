@@ -248,6 +248,19 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
 
 FullSparseAbstractInterpretation::~FullSparseAbstractInterpretation() = default;
 
+void FullSparseAbstractInterpretation::addNodeReadHints(const ICFGNode* node,
+        std::vector<std::uint32_t>& reads)
+{
+    Base::addNodeReadHints(node, reads);
+    for (const auto* edge : objRoutes_->getInputs(node))
+    {
+        const auto* source = edge->getSrcNode();
+        reads.push_back(source->getICFGNode()->getId());
+        if (source->branch)
+            reads.push_back(source->branch->getSrcNode()->getId());
+    }
+}
+
 FullSparseAbstractInterpretation::State FullSparseAbstractInterpretation::
 propagatedState(const State& source) const
 {

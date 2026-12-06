@@ -42,12 +42,15 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "AE/Svfexe/ParallelRuntime.h"
 
 namespace SVF
 {
@@ -291,11 +294,31 @@ struct LogHash<Map, std::void_t<typename Map::hasher>>
 
 /// Journal bookkeeping for one table, keyed like the table. Derived supplies
 /// current(key) -> optional value and store(key, optional value).
+/// An equality that may hide a difference in representation (Reviewer's
+/// condition (a)): during a parallel phase such a table accepts a read only if
+/// it still resolves to the same version.
+template <typename Equal, typename = void>
+struct ParSameVersion : std::false_type
+{
+};
+template <typename Equal>
+struct ParSameVersion<Equal, std::void_t<decltype(Equal::parSameVersion)>>
+    : std::integral_constant<bool, Equal::parSameVersion>
+{
+};
+
 template <typename Derived, typename Key, typename Value, typename Hash, typename Equal>
-class JournalCore : public TableBase
+class JournalCore : public TableBase, public par::TableHandle
 {
 public:
-    using TableBase::TableBase;
+    JournalCore(const char* name, int priority) : TableBase(name, priority)
+    {
+        par::registerTable(this);
+    }
+    ~JournalCore() override
+    {
+        par::unregisterTable(this);
+    }
 
 protected:
     struct Record
@@ -542,6 +565,385 @@ public:
 
 private:
     mutable std::vector<Level> levels_;
+
+    // ---- Parallel phase (ParallelRuntime.h, DESIGN.md §6b) ----------------
+    // During a phase the table itself (the derived class's container) is
+    // frozen. Writes become versions at positions; an event reads through its
+    // own view, and every read of a key it has not written is logged with the
+    // version it resolved to. At the end of the phase the latest version of
+    // every key is written back.
+protected:
+    using ValuePtr = std::shared_ptr<const std::optional<Value>>;
+    struct ParVersion
+    {
+        par::PosPtr pos;
+        ValuePtr value;
+        const par::Event* writer;
+        std::uint32_t attempt;
+    };
+    struct ParCell
+    {
+        std::vector<ParVersion> versions;
+        std::uint64_t stamp = 0;
+    };
+    struct ParStripe
+    {
+        std::mutex mutex;
+        std::unordered_map<Key, ParCell, Hash> cells;
+    };
+    static constexpr std::size_t parStripes = 64;
+    mutable std::unique_ptr<ParStripe[]> stripes_;
+
+    struct ParKnown
+    {
+        bool loaded = false;
+        bool written = false;
+        bool touched = false;
+        bool readBase = false;
+        ValuePtr read;
+    };
+    struct ParRead
+    {
+        Key key;
+        par::PosPtr at;
+        ValuePtr value;      ///< null: read the frozen table
+        par::PosPtr version; ///< position of the version read (null: frozen table)
+        std::uint64_t stamp;
+    };
+    struct ParPublished
+    {
+        Key key;
+        par::PosPtr pos;
+        const par::Event* writer;
+        std::uint32_t attempt;
+    };
+
+public:
+    class ParState;
+
+protected:
+    ParStripe& parStripe(const Key& key) const
+    {
+        std::size_t hash = Hash{}(key);
+        hash ^= hash >> 17;
+        hash *= 0x9e3779b97f4a7c15ULL;
+        return stripes_[(hash >> 32) % parStripes];
+    }
+
+    /// The running event's state for this table, or null outside events.
+    ParState* parState() const
+    {
+        if (!par::active())
+            return nullptr;
+        par::Event* event = par::current();
+        if (!event)
+        {
+            par::noteBypass();
+            return nullptr;
+        }
+        return static_cast<ParState*>(&par::state(*event, *this));
+    }
+
+    static bool sameValue(const std::optional<Value>& left, const std::optional<Value>& right)
+    {
+        if (left.has_value() != right.has_value())
+            return false;
+        return !left || Equal{}(*left, *right);
+    }
+
+    /// Load key into the view and log the read (once per segment).
+    void parLoad(ParState& state, const Key& key) const
+    {
+        ParKnown& known = state.known[key];
+        if (known.loaded || known.written)
+            return;
+        const par::PosPtr& at = par::current()->segment;
+        ValuePtr value;
+        par::PosPtr version;
+        std::uint64_t stamp = 0;
+        {
+            ParStripe& stripe = parStripe(key);
+            std::lock_guard<std::mutex> lock(stripe.mutex);
+            auto cell = stripe.cells.find(key);
+            if (cell != stripe.cells.end())
+            {
+                stamp = cell->second.stamp;
+                const auto& versions = cell->second.versions;
+                for (auto it = versions.rbegin(); it != versions.rend(); ++it)
+                    if (par::compare(*it->pos, *at) < 0)
+                    {
+                        value = it->value;
+                        version = it->pos;
+                        break;
+                    }
+            }
+        }
+        if (value)
+            Derived::viewPut(state.view, key, *value);
+        else
+            self().copyBase(state.view, key);
+        known.loaded = true;
+        known.readBase = !value;
+        known.read = value;
+        // A version inside the reading event was committed into it before
+        // this segment opened; only reads that resolve outside are checked.
+        if (!version || !par::within(*version, *par::current()->pos))
+            parLog(state, ParRead{key, at, std::move(value), std::move(version), stamp});
+    }
+    /// Every outside read of a key inside one event must resolve to the same
+    /// version, so a second read of the same version is not logged again.
+    static void parLog(ParState& state, ParRead&& read)
+    {
+        auto [entry, fresh] = state.logIndex.try_emplace(read.key, state.log.size());
+        if (!fresh)
+        {
+            const ParRead& first = state.log[entry->second];
+            if (first.version == read.version && first.value == read.value)
+                return;
+        }
+        state.log.push_back(std::move(read));
+    }
+    void parWrite(ParState& state, const Key& key) const
+    {
+        state.known[key].written = true;
+    }
+    void parTouch(ParState& state, const Key& key) const
+    {
+        parLoad(state, key);
+        state.known[key].touched = true;
+    }
+
+    void parPublish(ParState& state, const par::Event& event, const par::PosPtr& pos) const
+    {
+        for (auto& [key, known] : state.known)
+        {
+            if (!known.written && !known.touched)
+                continue;
+            std::optional<Value> now = Derived::viewTake(state.view, key);
+            if (!known.written && !ParSameVersion<Equal>::value)
+            {
+                const bool same = known.readBase ? self().matchesCurrent(key, now)
+                                  : sameValue(*known.read, now);
+                if (same)
+                    continue;
+            }
+            auto value = std::make_shared<const std::optional<Value>>(std::move(now));
+            ParStripe& stripe = parStripe(key);
+            {
+                std::lock_guard<std::mutex> lock(stripe.mutex);
+                ParCell& cell = stripe.cells[key];
+                auto at = std::upper_bound(cell.versions.begin(), cell.versions.end(), *pos,
+                                           [](const par::Pos& p, const ParVersion& v)
+                {
+                    return par::compare(p, *v.pos) < 0;
+                });
+                cell.versions.insert(at, ParVersion{pos, std::move(value), &event, event.attempt});
+                ++cell.stamp;
+                // The event's older version of key is dead: every reader
+                // before pos inside the event has finished, and a reader
+                // outside it that used the older one fails its check.
+                auto [entry, fresh] = state.publishedIndex.try_emplace(key, state.published.size());
+                if (!fresh)
+                {
+                    const ParPublished& old = state.published[entry->second];
+                    for (auto it = cell.versions.begin(); it != cell.versions.end(); ++it)
+                        if (it->pos == old.pos)
+                        {
+                            cell.versions.erase(it);
+                            break;
+                        }
+                    state.published[entry->second] = ParPublished{key, pos, &event, event.attempt};
+                    continue;
+                }
+            }
+            state.published.push_back(ParPublished{key, pos, &event, event.attempt});
+        }
+        state.known.clear();
+        Derived::viewClear(state.view);
+    }
+
+    bool parValidate(const ParState& state, const char*& why) const
+    {
+        for (const ParRead& read : state.log)
+        {
+            ParStripe& stripe = parStripe(read.key);
+            std::lock_guard<std::mutex> lock(stripe.mutex);
+            auto cell = stripe.cells.find(read.key);
+            const ParVersion* now = nullptr;
+            if (cell != stripe.cells.end())
+            {
+                if (cell->second.stamp == read.stamp)
+                    continue;
+                const auto& versions = cell->second.versions;
+                for (auto it = versions.rbegin(); it != versions.rend(); ++it)
+                    if (par::compare(*it->pos, *read.at) < 0)
+                    {
+                        now = &*it;
+                        break;
+                    }
+            }
+            else if (read.stamp == 0)
+                continue;
+            bool same;
+            if (ParSameVersion<Equal>::value)
+                same = now ? read.value == now->value : !read.value;
+            else if (!now)
+                same = !read.value || self().matchesCurrent(read.key, *read.value);
+            else if (read.value && read.value == now->value)
+                same = true;
+            else if (!read.value)
+                same = self().matchesCurrent(read.key, *now->value);
+            else
+                same = sameValue(*read.value, *now->value);
+            if (!same)
+            {
+                why = this->name();
+                if (par::debug())
+                {
+                    std::string text = std::string("AE_PAR_FAIL ") + this->name() + " at=" + par::str(*read.at) +
+                                       " read=" + (read.version ? par::str(*read.version) : std::string("base")) +
+                                       " now=" + (now ? par::str(*now->pos) : std::string("base")) +
+                                       " stamp=" + std::to_string(read.stamp);
+                    par::debugLine(text);
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void parWithdraw(std::vector<ParPublished>& published) const
+    {
+        for (const ParPublished& entry : published)
+        {
+            ParStripe& stripe = parStripe(entry.key);
+            std::lock_guard<std::mutex> lock(stripe.mutex);
+            auto cell = stripe.cells.find(entry.key);
+            if (cell == stripe.cells.end())
+                continue;
+            auto& versions = cell->second.versions;
+            for (auto it = versions.begin(); it != versions.end(); ++it)
+                if (it->writer == entry.writer && it->attempt == entry.attempt && it->pos == entry.pos)
+                {
+                    versions.erase(it);
+                    ++cell->second.stamp;
+                    break;
+                }
+        }
+        published.clear();
+    }
+
+    /// Versions inside scope older than the latest one published here are
+    /// dead once this state's event committed: every reader before it has.
+    void parTrim(const std::vector<ParPublished>& published, const par::Pos& scope) const
+    {
+        for (const ParPublished& entry : published)
+        {
+            ParStripe& stripe = parStripe(entry.key);
+            std::lock_guard<std::mutex> lock(stripe.mutex);
+            auto cell = stripe.cells.find(entry.key);
+            if (cell == stripe.cells.end())
+                continue;
+            auto& versions = cell->second.versions;
+            const par::Pos* latest = nullptr;
+            for (const auto& version : versions)
+                if ((scope.path.empty() || par::within(*version.pos, scope)) &&
+                        par::compare(*version.pos, *entry.pos) <= 0)
+                    latest = version.pos.get();
+            if (!latest)
+                continue;
+            versions.erase(std::remove_if(versions.begin(), versions.end(),
+                                          [&](const ParVersion& version)
+            {
+                return (scope.path.empty() || par::within(*version.pos, scope)) &&
+                       par::compare(*version.pos, *latest) < 0;
+            }), versions.end());
+        }
+    }
+
+public:
+    class ParState final : public par::TableState
+    {
+    public:
+        explicit ParState(const JournalCore& table) : table_(table) {}
+        void closeSegment(const par::Event& event, const par::PosPtr& pos) override
+        {
+            table_.parPublish(*this, event, pos);
+        }
+        bool validate(const char*& why) const override
+        {
+            return table_.parValidate(*this, why);
+        }
+        void moveInto(par::TableState& parentState, const par::Pos& scope, bool root) override
+        {
+            if (!root)
+            {
+                auto& parent = static_cast<ParState&>(parentState);
+                for (ParRead& read : log)
+                    if (!read.version || !par::within(*read.version, scope))
+                        parLog(parent, std::move(read));
+                // trim() already removed the parent's older version of each key.
+                for (const ParPublished& entry : published)
+                {
+                    auto [index, fresh] = parent.publishedIndex.try_emplace(entry.key, parent.published.size());
+                    if (fresh)
+                        parent.published.push_back(entry);
+                    else
+                        parent.published[index->second] = entry;
+                }
+            }
+            log.clear();
+            logIndex.clear();
+            published.clear();
+            publishedIndex.clear();
+        }
+        void withdraw() override
+        {
+            table_.parWithdraw(published);
+            publishedIndex.clear();
+        }
+        void trim(const par::Pos& scope) override
+        {
+            table_.parTrim(published, scope);
+        }
+        std::size_t logSize() const override
+        {
+            return log.size();
+        }
+
+        typename Derived::View view;
+        std::unordered_map<Key, ParKnown, Hash> known;
+        std::vector<ParRead> log;
+        std::unordered_map<Key, std::size_t, Hash> logIndex;
+        std::vector<ParPublished> published; ///< one entry per key: its latest version
+        std::unordered_map<Key, std::size_t, Hash> publishedIndex;
+
+    private:
+        const JournalCore& table_;
+    };
+
+    std::unique_ptr<par::TableState> makeState() const override
+    {
+        return std::make_unique<ParState>(*this);
+    }
+    void beginPhase() override
+    {
+        stripes_ = std::make_unique<ParStripe[]>(parStripes);
+    }
+    void endPhase() override
+    {
+        if (!stripes_)
+            return;
+        for (std::size_t i = 0; i < parStripes; ++i)
+            for (auto& [key, cell] : stripes_[i].cells)
+                if (!cell.versions.empty())
+                    const_cast<Derived&>(self()).store(key, *cell.versions.back().value);
+        stripes_.reset();
+    }
+    const char* tableName() const override
+    {
+        return this->name();
+    }
 };
 
 /// A journaled associative table with the std::map / Map interface used by
@@ -568,97 +970,164 @@ public:
 
     const_iterator find(const key_type& key) const
     {
+        if (auto* state = this->parState())
+        {
+            this->parLoad(*state, key);
+            return std::as_const(state->view).find(key);
+        }
         this->noteRead(key);
         return map_.find(key);
     }
     iterator find(const key_type& key)
     {
+        if (auto* state = this->parState())
+        {
+            this->parTouch(*state, key);
+            return state->view.find(key);
+        }
         this->noteTouch(key);
         return map_.find(key);
     }
     std::size_t count(const key_type& key) const
     {
+        if (auto* state = this->parState())
+        {
+            this->parLoad(*state, key);
+            return state->view.count(key);
+        }
         this->noteRead(key);
         return map_.count(key);
     }
     const mapped_type& at(const key_type& key) const
     {
+        if (auto* state = this->parState())
+        {
+            this->parLoad(*state, key);
+            return std::as_const(state->view).at(key);
+        }
         this->noteRead(key);
         return map_.at(key);
     }
     mapped_type& at(const key_type& key)
     {
+        if (auto* state = this->parState())
+        {
+            this->parTouch(*state, key);
+            return state->view.at(key);
+        }
         this->noteTouch(key);
         return map_.at(key);
     }
     mapped_type& operator[](const key_type& key)
     {
+        if (auto* state = this->parState())
+        {
+            this->parTouch(*state, key);
+            return state->view[key];
+        }
         this->noteTouch(key);
         return map_[key];
     }
     template <typename M>
     std::pair<iterator, bool> insert_or_assign(const key_type& key, M&& value)
     {
+        if (auto* state = this->parState())
+        {
+            this->parWrite(*state, key);
+            return state->view.insert_or_assign(key, std::forward<M>(value));
+        }
         this->noteWrite(key);
         return map_.insert_or_assign(key, std::forward<M>(value));
     }
     template <typename... Args>
     std::pair<iterator, bool> try_emplace(const key_type& key, Args&&... args)
     {
+        if (auto* state = this->parState())
+        {
+            this->parTouch(*state, key);
+            return state->view.try_emplace(key, std::forward<Args>(args)...);
+        }
         this->noteTouch(key);
         return map_.try_emplace(key, std::forward<Args>(args)...);
     }
     template <typename... Args>
     std::pair<iterator, bool> emplace(const key_type& key, Args&&... args)
     {
+        if (auto* state = this->parState())
+        {
+            this->parTouch(*state, key);
+            return state->view.emplace(key, std::forward<Args>(args)...);
+        }
         this->noteTouch(key);
         return map_.emplace(key, std::forward<Args>(args)...);
     }
     std::size_t erase(const key_type& key)
     {
+        if (auto* state = this->parState())
+        {
+            this->parTouch(*state, key);
+            this->parWrite(*state, key);
+            return state->view.erase(key);
+        }
         this->noteTouch(key);
         return map_.erase(key);
     }
     iterator erase(iterator position)
     {
+        if (auto* state = this->parState())
+        {
+            this->parTouch(*state, position->first);
+            this->parWrite(*state, position->first);
+            return state->view.erase(position);
+        }
         this->noteTouch(position->first);
         return map_.erase(position);
     }
     iterator end()
     {
+        if (auto* state = this->parState())
+            return state->view.end();
         return map_.end();
     }
     const_iterator end() const
     {
+        if (auto* state = this->parState())
+            return std::as_const(state->view).end();
         return map_.end();
     }
     iterator begin()
     {
+        par::wholeTable(this->name());
         Journal::poison();
         return map_.begin();
     }
     const_iterator begin() const
     {
+        par::wholeTable(this->name());
         Journal::poison();
         return map_.begin();
     }
     std::size_t size() const
     {
+        par::wholeTable(this->name());
         Journal::poison();
         return map_.size();
     }
     bool empty() const
     {
+        par::wholeTable(this->name());
         Journal::poison();
         return map_.empty();
     }
     void clear()
     {
+        par::wholeTable(this->name());
         Journal::poison();
         map_.clear();
     }
     const Base& raw() const
     {
+        par::wholeTable(this->name());
         Journal::poison();
         return map_;
     }
@@ -667,11 +1136,41 @@ public:
         return raw();
     }
 
+    using View = Base;
+
 private:
     bool matchesCurrent(const key_type& key, const std::optional<mapped_type>& value) const
     {
         const auto it = map_.find(key);
         return it == map_.end() ? !value : value && Equal{}(it->second, *value);
+    }
+    static void viewPut(View& view, const key_type& key, const std::optional<mapped_type>& value)
+    {
+        if (value)
+            view.insert_or_assign(key, *value);
+        else
+            view.erase(key);
+    }
+    static std::optional<mapped_type> viewTake(View& view, const key_type& key)
+    {
+        auto it = view.find(key);
+        if (it == view.end())
+            return std::nullopt;
+        std::optional<mapped_type> value(std::move(it->second));
+        view.erase(it);
+        return value;
+    }
+    static void viewClear(View& view)
+    {
+        view.clear();
+    }
+    void copyBase(View& view, const key_type& key) const
+    {
+        const auto it = map_.find(key);
+        if (it == map_.end())
+            view.erase(key);
+        else
+            view.insert_or_assign(key, it->second);
     }
 
     std::optional<mapped_type> current(const key_type& key) const
@@ -713,50 +1212,77 @@ public:
 
     std::size_t count(const key_type& key) const
     {
+        if (auto* state = this->parState())
+        {
+            this->parLoad(*state, key);
+            return state->view.count(key);
+        }
         this->noteRead(key);
         return set_.count(key);
     }
     const_iterator find(const key_type& key) const
     {
+        if (auto* state = this->parState())
+        {
+            this->parLoad(*state, key);
+            return std::as_const(state->view).find(key);
+        }
         this->noteRead(key);
         return set_.find(key);
     }
     std::pair<iterator, bool> insert(const key_type& key)
     {
+        if (auto* state = this->parState())
+        {
+            this->parTouch(*state, key);
+            return state->view.insert(key);
+        }
         this->noteTouch(key);
         return set_.insert(key);
     }
     std::size_t erase(const key_type& key)
     {
+        if (auto* state = this->parState())
+        {
+            this->parTouch(*state, key);
+            return state->view.erase(key);
+        }
         this->noteTouch(key);
         return set_.erase(key);
     }
     const_iterator end() const
     {
+        if (auto* state = this->parState())
+            return std::as_const(state->view).end();
         return set_.end();
     }
     const_iterator begin() const
     {
+        par::wholeTable(this->name());
         Journal::poison();
         return set_.begin();
     }
     std::size_t size() const
     {
+        par::wholeTable(this->name());
         Journal::poison();
         return set_.size();
     }
     bool empty() const
     {
+        par::wholeTable(this->name());
         Journal::poison();
         return set_.empty();
     }
     void clear()
     {
+        par::wholeTable(this->name());
         Journal::poison();
         set_.clear();
     }
     const Base& raw() const
     {
+        par::wholeTable(this->name());
         Journal::poison();
         return set_;
     }
@@ -765,10 +1291,36 @@ public:
         return raw();
     }
 
+    using View = Base;
+
 private:
     bool matchesCurrent(const key_type& key, const std::optional<bool>& value) const
     {
         return value == current(key);
+    }
+    static void viewPut(View& view, const key_type& key, const std::optional<bool>& value)
+    {
+        if (value)
+            view.insert(key);
+        else
+            view.erase(key);
+    }
+    static std::optional<bool> viewTake(View& view, const key_type& key)
+    {
+        if (view.erase(key))
+            return true;
+        return std::nullopt;
+    }
+    static void viewClear(View& view)
+    {
+        view.clear();
+    }
+    void copyBase(View& view, const key_type& key) const
+    {
+        if (set_.count(key))
+            view.insert(key);
+        else
+            view.erase(key);
     }
 
     std::optional<bool> current(const key_type& key) const
@@ -803,20 +1355,51 @@ public:
 
     operator T() const
     {
+        if (auto* state = this->parState())
+        {
+            this->parLoad(*state, 0);
+            return *state->view;
+        }
         this->noteRead(0);
         return value_;
     }
     JournaledValue& operator=(T value)
     {
+        if (auto* state = this->parState())
+        {
+            this->parWrite(*state, 0);
+            state->view = std::move(value);
+            return *this;
+        }
         this->noteWrite(0);
         value_ = std::move(value);
         return *this;
     }
 
+    using View = std::optional<T>;
+
 private:
     bool matchesCurrent(char, const std::optional<T>& value) const
     {
         return value && value_ == *value;
+    }
+    static void viewPut(View& view, char, const std::optional<T>& value)
+    {
+        view = value;
+    }
+    static std::optional<T> viewTake(View& view, char)
+    {
+        std::optional<T> value = std::move(view);
+        view.reset();
+        return value;
+    }
+    static void viewClear(View& view)
+    {
+        view.reset();
+    }
+    void copyBase(View& view, char) const
+    {
+        view = value_;
     }
 
     std::optional<T> current(char) const

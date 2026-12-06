@@ -59,6 +59,8 @@ private:
     using Values = std::map<PackSSA::VersionID, OctagonDomain>;
     struct OctagonEqual
     {
+        /// Equivalent packs can differ in representation, which widening sees.
+        static constexpr bool parSameVersion = true;
         bool operator()(const OctagonDomain& left, const OctagonDomain& right) const
         {
             return left.isEquivalentTo(right) == CheckResult::True;
