@@ -21,6 +21,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <atomic>
 #include "AE/Core/AddressDomain.h"
 
 #include <cstdlib>
@@ -179,6 +180,7 @@ void FiniteLocationSet::insert(Location location)
     {
         if (shared->use_count() != 1)
             *shared = std::make_shared<Buffer>(**shared);
+        std::atomic_thread_fence(std::memory_order_acquire); // D4: a use count of 1 seen after another thread released its copy
         (*shared)->insert((*shared)->begin() + index, location);
     }
     else
@@ -957,6 +959,7 @@ void AddressDomain::eraseValue(Variable variable)
         return;
     if (iterator->page.use_count() != 1)
         iterator->page = std::make_shared<ValuePage>(*iterator->page);
+    std::atomic_thread_fence(std::memory_order_acquire); // D4: a use count of 1 seen after another thread released its copy
     std::optional<ValueSlot>& slot =
         iterator->page->values[variable.id() % ValuesPerPage];
     if (!slot)
@@ -988,6 +991,7 @@ AddressDomain::SmallValues& AddressDomain::writableSmallValues()
 {
     if (smallValues_.use_count() != 1)
         smallValues_ = std::make_shared<SmallValues>(*smallValues_);
+    std::atomic_thread_fence(std::memory_order_acquire); // D4: a use count of 1 seen after another thread released its copy
     return *smallValues_;
 }
 
@@ -1004,6 +1008,7 @@ AddressDomain::ValuePage& AddressDomain::writablePage(std::size_t pageIndex)
                        iterator, {pageIndex, std::make_shared<ValuePage>()});
     else if (iterator->page.use_count() != 1)
         iterator->page = std::make_shared<ValuePage>(*iterator->page);
+    std::atomic_thread_fence(std::memory_order_acquire); // D4: a use count of 1 seen after another thread released its copy
     return *iterator->page;
 }
 

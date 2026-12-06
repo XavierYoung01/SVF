@@ -180,6 +180,18 @@ void ImpactAccesses::observe(const Observation& access, const Context& callers)
 {
     // The sparse traversal includes a null entry marker before real calls.
     const auto first = !callers.empty() && !callers.front() ? std::next(callers.begin()) : callers.begin();
+    static const bool dump = std::getenv("AE_IMPACT_DUMP_OBS") != nullptr; // debug: one line per observation
+    if (dump)
+    {
+        auto id = [](const auto* p) { return p ? std::to_string(p->getId()) : std::string("-"); };
+        const std::string gep = access.gep ? std::to_string(access.gep->getEdgeID()) : std::string("-");
+        std::string line = "AE_OBS " + id(access.node) + " " + gep + " " + id(access.pointer) + " " +
+                           id(access.count) + " " + id(access.allocation) + " " + id(access.target) + " " +
+                           access.baseOffset.toString() + " " + access.relativeLastByte.toString() + " ctx";
+        for (auto it = first; it != callers.end(); ++it)
+            line += " " + id(*it);
+        SVFUtil::errs() << line << "\n";
+    }
     const auto [item, fresh] = records.emplace(Key{access.node, access.gep, access.pointer,
             access.count, access.allocation, access.target, Context(first, callers.end())}, access);
     if (!fresh)

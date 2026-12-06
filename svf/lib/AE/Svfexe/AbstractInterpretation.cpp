@@ -307,6 +307,8 @@ void AbstractInterpretation::analyse()
                                     RelationalOptions::Demand().empty());
     analyzeFromAllProgEntries();
     componentMemo_.activations.endPass(label.c_str());
+    if (par::threads() > 0)
+        par::printStats();
     ParCount& count = parCount();
     if (count.on)
     {
@@ -391,7 +393,16 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
                 updateInterval(argument, unknownInterval(argument), globalNode);
         }
         copyAbstractState(globalNode, funEntry);
-        handleFunction(funEntry, nullptr);
+        if (par::threads() > 0)
+        {
+            prepareParallelPhase();
+            par::runPhase(activeCallContext_, [this, funEntry]
+            {
+                handleFunction(funEntry, nullptr);
+            });
+        }
+        else
+            handleFunction(funEntry, nullptr);
     }
 }
 
@@ -877,8 +888,17 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 
     beginAbstractState(node);
 
-    stat->getBlockTrace()++;
-    stat->getICFGNodeTrace()++;
+    if (par::shouldDefer())
+        par::defer([this]
+    {
+        stat->getBlockTrace()++;
+        stat->getICFGNodeTrace()++;
+    });
+    else
+    {
+        stat->getBlockTrace()++;
+        stat->getICFGNodeTrace()++;
+    }
 
     ParCount& count = parCount();
     const auto* callSite = SVFUtil::dyn_cast<CallICFGNode>(node);
@@ -968,7 +988,7 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
  */
 void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller)
 {
-    activeCallContext_.push_back(caller);
+    callContext().push_back(caller);
     const FunObjVar* fun = funEntry->getFun();
     if (parCount().on)
         ++parCount().activations[fun];
@@ -980,7 +1000,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     std::shared_ptr<const summary::Entry> matched;
     std::uint64_t generation = 0;
     std::optional<summary::Cache::Key> key;
-    if (cache.enabled() && caller)
+    if (cache.enabled() && caller && !par::active())
     {
         generation = summaryGeneration();
         key.emplace(funEntry, activeCallContext_);
@@ -989,7 +1009,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         if (entry && !cache.verifying())
         {
             cache.replay(*entry, fun);
-            activeCallContext_.pop_back();
+            callContext().pop_back();
             return;
         }
         matched = entry;
@@ -1009,19 +1029,15 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     while (!worklist.empty())
     {
         const ICFGWTOComp* comp = worklist.pop();
-
-        bool inputInstalled = false;
-        if (!isInputCoveredByPreIteration(comp, inputInstalled))
+        if (par::active())
+            par::submit([this, comp, caller]
         {
-            handleWTOComponent(comp, caller, inputInstalled);
-            const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
-            const ICFGNode* head = singleton ? singleton->getICFGNode()
-                                   : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
-            componentMemo_.lastContexts.insert_or_assign(head, activeCallContext_);
-        }
+            handleTopComponent(comp, caller);
+        }, componentHints(comp));
         else
-            componentCovered(comp);
+            handleTopComponent(comp, caller);
     }
+    par::drain();
     if (record)
     {
         // An activation that grew the PAG or the memory layout read a smaller
@@ -1039,7 +1055,22 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                 cache.store(*key, std::move(entry));
         }
     }
-    activeCallContext_.pop_back();
+    callContext().pop_back();
+}
+
+void AbstractInterpretation::handleTopComponent(const ICFGWTOComp* comp, const CallICFGNode* caller)
+{
+    bool inputInstalled = false;
+    if (!isInputCoveredByPreIteration(comp, inputInstalled))
+    {
+        handleWTOComponent(comp, caller, inputInstalled);
+        const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+        const ICFGNode* head = singleton ? singleton->getICFGNode()
+                               : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+        componentMemo_.lastContexts.insert_or_assign(head, callContext());
+    }
+    else
+        componentCovered(comp);
 }
 
 std::optional<AbstractInterpretation::ComponentInput>
@@ -1123,12 +1154,12 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                 collectComponentScalarInputs(node, input->state);
         }
     }
-    const summary::Cache::Key key{head, activeCallContext_};
+    const summary::Cache::Key key{head, callContext()};
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
     if (previous != componentMemo_.inputs.end() &&
             lastContexts.find(head) != lastContexts.end() &&
-            lastContexts.at(head) == activeCallContext_ &&
+            lastContexts.at(head) == callContext() &&
             input->hasDefinedValues == previous->second.hasDefinedValues &&
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
@@ -1316,6 +1347,132 @@ bool AbstractInterpretation::mergeStatesFromPredecessors(
     abstractTrace_.insert_or_assign(node, std::move(merged));
     definedValues_[node] = std::move(defined);
     return true;
+}
+
+void AbstractInterpretation::addNodeReadHints(const ICFGNode* node, std::vector<std::uint32_t>& reads)
+{
+    for (const ICFGEdge* edge : node->getInEdges())
+        reads.push_back(edge->getSrcNode()->getId());
+    for (const SVFStmt* stmt : node->getSVFStmts())
+    {
+        const auto add = [&](const SVFVar* var)
+        {
+            if (const auto* value = SVFUtil::dyn_cast<ValVar>(var))
+                if (const ICFGNode* def = value->getICFGNode())
+                    reads.push_back(def->getId());
+        };
+        if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(stmt))
+            for (u32_t index = 0; index < multi->getOpVarNum(); ++index)
+                add(multi->getOpVar(index));
+        else
+            add(stmt->getSrcNode());
+        if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
+            for (const auto& offset : gep->getOffsetVarAndGepTypePairVec())
+                add(offset.first);
+        if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(stmt))
+            add(branch->getCondition());
+    }
+}
+
+const std::vector<std::uint32_t>& AbstractInterpretation::calleeClosure(const FunObjVar* fun)
+{
+    // hintMutex_ is held by the caller.
+    auto found = calleeClosure_.find(fun);
+    if (found != calleeClosure_.end())
+        return found->second;
+    if (functionNodes_.empty())
+        for (const auto& [id, node] : *icfg)
+            if (const FunObjVar* owner = node->getFun())
+                functionNodes_[owner].push_back(id);
+    std::vector<std::uint32_t> nodes;
+    Set<const FunObjVar*> seen{fun};
+    std::vector<const FunObjVar*> pending{fun};
+    while (!pending.empty())
+    {
+        const FunObjVar* next = pending.back();
+        pending.pop_back();
+        const auto& own = functionNodes_[next];
+        nodes.insert(nodes.end(), own.begin(), own.end());
+        if (const CallGraphNode* graphNode = callGraph->getCallGraphNode(next))
+            for (const auto* edge : graphNode->getOutEdges())
+            {
+                const FunObjVar* callee = edge->getDstNode()->getFunction();
+                if (callee && !callee->isDeclaration() && seen.insert(callee).second)
+                    pending.push_back(callee);
+            }
+    }
+    std::sort(nodes.begin(), nodes.end());
+    nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
+    return calleeClosure_.emplace(fun, std::move(nodes)).first->second;
+}
+
+const par::Hints& AbstractInterpretation::componentHints(const ICFGWTOComp* comp)
+{
+    std::lock_guard<std::mutex> lock(hintMutex_);
+    auto found = hintCache_.find(comp);
+    if (found != hintCache_.end())
+        return found->second;
+    par::Hints hints;
+    std::vector<const ICFGWTOComp*> pending{comp};
+    while (!pending.empty())
+    {
+        const ICFGWTOComp* next = pending.back();
+        pending.pop_back();
+        const ICFGNode* node = nullptr;
+        if (const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(next))
+            node = singleton->getICFGNode();
+        else
+        {
+            const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(next);
+            node = cycle->head()->getICFGNode();
+            for (const auto* child : cycle->getWTOComponents())
+                pending.push_back(child);
+        }
+        hints.writes.push_back(node->getId());
+        hints.reads.push_back(node->getId());
+        addNodeReadHints(node, hints.reads);
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+        {
+            if (isExtCall(call))
+                continue;
+            hints.writes.push_back(call->getRetICFGNode()->getId());
+            std::vector<const FunObjVar*> callees;
+            if (const FunObjVar* callee = call->getCalledFunction())
+                callees.push_back(callee);
+            else if (callGraph->hasIndCSCallees(call))
+                for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
+                    callees.push_back(callee);
+            for (const FunObjVar* callee : callees)
+            {
+                if (callee->isDeclaration())
+                    continue;
+                const auto& closure = calleeClosure(callee);
+                hints.reads.insert(hints.reads.end(), closure.begin(), closure.end());
+                hints.writes.insert(hints.writes.end(), closure.begin(), closure.end());
+            }
+        }
+    }
+    for (auto* list : {&hints.reads, &hints.writes})
+    {
+        std::sort(list->begin(), list->end());
+        list->erase(std::unique(list->begin(), list->end()), list->end());
+    }
+    return hintCache_.emplace(comp, std::move(hints)).first->second;
+}
+
+void AbstractInterpretation::prepareParallelPhase()
+{
+    // Lazily filled structures are filled now, so that events only read them:
+    // the field sets of every base object and the hosted argument strings.
+    for (const auto& [id, var] : *svfir)
+        if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(var))
+            (void)svfir->getAllFieldsObjVars(base);
+    (void)hostedArgvStrings();
+    if (componentMemo_.activations.enabled())
+    {
+        SVFUtil::errs() << "AE_PAR: run the parallel phase with -ae-summary-cache=false (G3)\n";
+        std::abort();
+    }
 }
 
 // Loop / recursion handling (handleLoopOrRecursion + cycle helpers +

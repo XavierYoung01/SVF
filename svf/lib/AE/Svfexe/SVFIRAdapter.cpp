@@ -21,6 +21,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "AE/Svfexe/ParallelRuntime.h"
 #include <cassert>
 #include <cstdlib>
 #include "AE/Svfexe/SVFIRAdapter.h"
@@ -148,7 +149,10 @@ void SVFIRAdapter::registerObject(const ObjVar& object) const
 {
     const Location key = location(object);
     if (!memoryLayout_.contains(key))
+    {
+        par::GrowthGuard growth(par::growthLayout(key.id()));
         memoryLayout_.extend(key, contentVariable(object));
+    }
 }
 
 bool SVFIRAdapter::contains(const ValVar& value) const

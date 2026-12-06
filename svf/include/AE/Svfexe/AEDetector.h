@@ -258,6 +258,11 @@ public:
     {
         if (observer_ || !reportFindings_)
             return;
+        if (par::shouldDefer())
+        {
+            par::defer([this, node, info, stmt] { addBugToReporter(node, info, stmt); });
+            return;
+        }
         // A summary-cache effect; the ledger alarm below is part of it.
         summary::Journal::effect([this, node, info, stmt]
         {
@@ -357,7 +362,6 @@ private:
     AbstractInterpretation& analysis() const;
     AbstractInterpretation* analysis_ = nullptr;
     RangeObserver observer_;
-    std::vector<const GepObjVar*> gepTargets_;
     summary::JournaledMap<Map<const GepObjVar*, Interval>> gepObjOffsetFromBase{"gep-offsets", 25};
     Map<std::string, std::vector<std::pair<u32_t, u32_t>>> extAPIBufOverflowCheckRules; ///< Rules for checking buffer overflows in external APIs.
     Set<std::string> bugLoc; ///< Set of locations where bugs have been reported.
@@ -401,6 +405,11 @@ public:
     {
         if (!reportFindings_)
             return;
+        if (par::shouldDefer())
+        {
+            par::defer([this, node, stmt] { addBugToReporter(node, stmt); });
+            return;
+        }
         summary::Journal::effect([this, node, stmt]
         {
             addBugToReporter(node, stmt);

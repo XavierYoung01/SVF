@@ -79,6 +79,9 @@ public:
     using State = typename Base::State;
     FullSparseAbstractInterpretation();
     ~FullSparseAbstractInterpretation() override;
+public:
+    void addNodeReadHints(const ICFGNode* node, std::vector<std::uint32_t>& reads) override;
+
 protected:
     bool mergeStatesFromPredecessors(const ICFGNode* node) override;
     std::optional<ComponentInput> probeComponentInput(const ICFGNode*) override;

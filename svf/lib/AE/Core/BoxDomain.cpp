@@ -21,6 +21,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <atomic>
 #include "AE/Core/BoxDomain.h"
 
 #include <algorithm>
@@ -915,7 +916,10 @@ BoxDomain::BoundStore::Page BoxDomain::BoundStore::newPage() const
 void BoxDomain::BoundStore::detach(Page& page) const
 {
     if (page.use_count() == 1)
+    {
+        std::atomic_thread_fence(std::memory_order_acquire); // D4: a use count of 1 seen after another thread released its copy
         return;
+    }
     auto copy = newPage();
     std::copy_n(page.get(), width_, copy.get());
     page = std::move(copy);

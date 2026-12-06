@@ -1,6 +1,7 @@
 //===- QueryLedger.cpp -- Per-query outcomes of the AE detectors ---------===//
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "AE/Svfexe/QueryLedger.h"
+#include "AE/Svfexe/ParallelRuntime.h"
 #include "AE/Svfexe/SummaryCache.h"
 #include "Graphs/ICFG.h"
 #include "SVFValues/SVFStatements.h"
@@ -77,6 +78,11 @@ void QueryLedger::visit(const ICFGNode* node, const SVFStmt* stmt, const char* k
 {
     if (!enabled() || !node)
         return;
+    if (par::shouldDefer())
+    {
+        par::defer([node, stmt, kind] { QueryLedger::instance().visit(node, stmt, kind); });
+        return;
+    }
     recordLedgerEffect([node, stmt, kind]
     {
         QueryLedger::instance().visit(node, stmt, kind);
@@ -97,6 +103,11 @@ void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* k
 {
     if (!enabled() || !node)
         return;
+    if (par::shouldDefer())
+    {
+        par::defer([node, stmt, kind] { QueryLedger::instance().alarm(node, stmt, kind); });
+        return;
+    }
     recordLedgerEffect([node, stmt, kind]
     {
         QueryLedger::instance().alarm(node, stmt, kind);

@@ -21,6 +21,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <atomic>
 #include "AE/Core/BoxAddressDomain.h"
 
 #include <cstdlib>
@@ -945,6 +946,7 @@ LifetimeDomain::LocationIDs& LifetimeDomain::writableExceptions()
 {
     if (exceptions_.use_count() != 1)
         exceptions_ = std::make_shared<LocationIDs>(*exceptions_);
+    std::atomic_thread_fence(std::memory_order_acquire); // D4: a use count of 1 seen after another thread released its copy
     return *exceptions_;
 }
 
@@ -1132,6 +1134,7 @@ void InitializationDomain::assign(Variable variable, InitializationState state)
         it = pages_->insert(it, {key, std::make_shared<Page>()});
     else if (it->page.use_count() != 1)
         it->page = std::make_shared<Page>(*it->page);
+    std::atomic_thread_fence(std::memory_order_acquire); // D4: a use count of 1 seen after another thread released its copy
     const unsigned stored = state == default_ ? 0 : static_cast<unsigned>(state);
     auto& page = *it->page;
     page.uninitialized = (page.uninitialized & ~bit) | ((stored & 1U) ? bit : 0);

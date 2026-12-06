@@ -456,7 +456,8 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         return;
 
     auto& ae = analysis();
-    gepTargets_.clear();
+    // Local: events on several threads run detectors at once.
+    std::vector<const GepObjVar*> gepTargets_;
     for (const auto location : gepAddrs)
         if (const auto* object = ae.objectAt(location))
             if (const auto* target = SVFUtil::dyn_cast<GepObjVar>(object))

@@ -266,6 +266,8 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
     std::unique_ptr<SVF::AbstractDomain> previous;
     for (u32_t iteration = 0;; ++iteration)
     {
+        if (iteration > 0)
+            par::checkpoint();
         if (mergeStatesFromPredecessors(cycle_head))
             handleICFGNode(cycle_head);
 
@@ -286,6 +288,12 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         }
 
         for (const ICFGWTOComp* comp : cycle->getWTOComponents())
-            handleWTOComponent(comp, caller);
+            if (par::active())
+                par::submit([this, comp, caller]
+            {
+                handleWTOComponent(comp, caller);
+            }, componentHints(comp));
+            else
+                handleWTOComponent(comp, caller);
     }
 }

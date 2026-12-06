@@ -46,8 +46,10 @@
 #include "Util/SVFBugReport.h"
 #include "Util/WorkList.h"
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 namespace SVF
@@ -390,6 +392,16 @@ protected:
     void handleWTOComponent(const ICFGWTOComp* comp, const CallICFGNode* caller,
                             bool inputInstalled = false);
     bool isInputCoveredByPreIteration(const ICFGWTOComp* comp, bool& inputInstalled);
+    /// A top-level component of an activation: memo probe, then the component.
+    void handleTopComponent(const ICFGWTOComp* comp, const CallICFGNode* caller);
+    /// Parallel phase (ParallelRuntime.h): scheduling hints of a component,
+    /// node ids it is expected to read and may write. Hints change only how
+    /// much work is redone, never a result.
+    const par::Hints& componentHints(const ICFGWTOComp* comp);
+    virtual void addNodeReadHints(const ICFGNode* node, std::vector<std::uint32_t>& reads);
+    const std::vector<std::uint32_t>& calleeClosure(const FunObjVar* fun);
+    /// Prepare shared structures for a parallel phase (lazy caches filled).
+    void prepareParallelPhase();
     /// A top-level component skipped because its input is covered.
     virtual void componentCovered(const ICFGWTOComp*) {}
     struct ComponentInput
@@ -553,6 +565,7 @@ protected:
     };
     StaticMemoryCell& staticMemoryCell(const ObjVar& object) const;
     mutable Map<const ObjVar*, StaticMemoryCell> staticMemoryCells_;
+    mutable std::mutex staticMemoryMutex_;
     Map<NodeID, const SVFType*> heapCellTypes_;
     Map<NodeID, const SVFType*> heapRecordLayouts_;
     BoxStorageConfig boxStorage_;
@@ -571,6 +584,18 @@ protected:
         summary::JournaledMap<Map<const ICFGNode*, ComponentContext>> lastContexts{"memo-contexts", 10};
     } componentMemo_;
     ComponentContext activeCallContext_;
+    /// The running event's calling context in a parallel phase, else the member.
+    ComponentContext& callContext()
+    {
+        if (par::active())
+            if (par::Event* event = par::current())
+                return event->context;
+        return activeCallContext_;
+    }
+    std::mutex hintMutex_;
+    std::unordered_map<const ICFGWTOComp*, par::Hints> hintCache_;
+    std::unordered_map<const FunObjVar*, std::vector<std::uint32_t>> calleeClosure_;
+    std::unordered_map<const FunObjVar*, std::vector<std::uint32_t>> functionNodes_;
     summary::JournaledMap<Map<const ICFGNode*, NodeBS>> definedValues_{"defined", 20};
 
     bool shouldApplyNarrowing(const FunObjVar* fun);

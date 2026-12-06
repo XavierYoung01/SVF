@@ -27,6 +27,7 @@
 #include "AE/Core/AbstractDomain.h"
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/BoxDomain.h"
+#include "AE/Svfexe/ParallelRuntime.h"
 
 #include <cstdlib>
 #include <cassert>
@@ -190,12 +191,17 @@ public:
 
     bool contains(Location location) const
     {
-        return cells_->count(location) != 0;
+        if (cells_->count(location) != 0)
+            return true;
+        // A parallel phase checks that no earlier event adds the cell.
+        par::noteGrowthRead(par::growthLayout(location.id()));
+        return false;
     }
     void extend(Location location, Variable content);
     Variable contentOf(Location location) const;
     const std::map<Location, Variable>& cells() const
     {
+        par::noteGrowthReadAll();
         return *cells_;
     }
 
