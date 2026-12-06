@@ -1,12 +1,9 @@
 //===- DuetPacking.cpp -- DUET dependency packing on the native IR --------===//
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// Event rules follow the earlier relational frontend (StatementRelationPacking
-// ::packDuet): binary events merge only when they relate exactly two
-// variables, branch conditions and explicit assumptions merge every variable
-// they read; all members must share one known scope. The native IR has no
-// memory SSA, so loads and stores always go through Andersen points-to sets.
-// Packs are grown greedily in statement order under the width cap.
+// DUET's inferFrames.ml:274–301 supplies the assignment, predicate and
+// visibility rules. Events use native IR coordinates and Andersen points-to
+// sets. Packs are grown in statement order when a finite width is requested.
 #include "AE/Svfexe/DuetPacking.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "AE/Svfexe/RelationalOptions.h"
@@ -38,6 +35,56 @@ bool isBoolean(const SVFVar* value)
 {
     const auto* type = value && value->getType() ? SVFUtil::dyn_cast<SVFIntegerType>(value->getType()) : nullptr;
     return type && type->toString() == "i1";
+}
+
+const SVFStmt* uniqueDefinition(const SVFVar* value)
+{
+    if (!value || value->getInEdges().size() != 1)
+        return nullptr;
+    return *value->getInEdges().begin();
+}
+
+const SVFVar* extendedBoolean(const SVFVar* value)
+{
+    const auto* definition = uniqueDefinition(value);
+    const auto* copy = definition ? SVFUtil::dyn_cast<CopyStmt>(definition) : nullptr;
+    if (copy && (copy->isZext() || copy->isSext()) && isBoolean(copy->getRHSVar()))
+        return copy->getRHSVar();
+    return nullptr;
+}
+
+// Recover DUET's predicate uses (inferFrames.ml:287–299) from LLVM's
+// integer encoding, including a zero test after inlining an assertion.
+const SVFVar* predicate(const SVFVar* value)
+{
+    while (value)
+    {
+        if (const auto* operand = extendedBoolean(value))
+        {
+            value = operand;
+            continue;
+        }
+        const auto* definition = uniqueDefinition(value);
+        const auto* cmp = definition ? SVFUtil::dyn_cast<CmpStmt>(definition) : nullptr;
+        if (!cmp || (cmp->getPredicate() != CmpStmt::ICMP_EQ &&
+                     cmp->getPredicate() != CmpStmt::ICMP_NE))
+            break;
+        const SVFVar* boolean = nullptr;
+        for (unsigned index = 0; index < 2; ++index)
+        {
+            const auto* zero = SVFUtil::dyn_cast<ConstIntValVar>(cmp->getOpVar(index));
+            if (!zero || !zero->getIntegerLiteral().fitsSigned64 || zero->getSExtValue() != 0)
+                continue;
+            const auto* other = cmp->getOpVar(1 - index);
+            boolean = isBoolean(other) ? other : extendedBoolean(other);
+            if (boolean)
+                break;
+        }
+        if (!boolean)
+            break;
+        value = boolean;
+    }
+    return value;
 }
 
 // The address of a stack object stays inside its function.
@@ -185,14 +232,14 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
             event.variables.emplace(adapter_.contentVariable(*object), it->second);
         }
     };
-    const auto submit = [&](const Event& event, bool assume)
+    const auto submit = [&](const Event& event)
     {
         ++statistics_.events;
         const auto& variables = event.variables;
         // Closure: every dependency among known coordinates, whatever their scope.
         const bool eligible = closure ? variables.size() > 1 :
                               event.resolved && variables.size() > 1 &&
-                              (assume || variables.size() == 2) &&
+                              variables.size() == 2 &&
                               variables.begin()->second != Scope::Unknown &&
                               std::all_of(variables.begin(), variables.end(), [&](const auto& member)
         {
@@ -206,7 +253,7 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
                 record.variables.push_back(member.first);
             if (!eligible)
                 record.reason = !event.resolved ? "unresolved" :
-                                (!assume && variables.size() > 2) ? "more-than-2-vars" :
+                                variables.size() > 2 ? "more-than-2-vars" :
                                 variables.begin()->second == Scope::Unknown ? "unknown-scope" : "mixed-scope";
             trace_->push_back(std::move(record));
         }
@@ -225,7 +272,7 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
         std::vector<const SVFVar*> pending{guard};
         while (!pending.empty())
         {
-            const SVFVar* value = pending.back();
+            const SVFVar* value = closure ? pending.back() : predicate(pending.back());
             pending.pop_back();
             if (!value || !seen.insert(value).second)
                 continue;
@@ -254,6 +301,35 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
         return event;
     };
 
+    const auto submitGuard = [&](const SVFVar* guard)
+    {
+        std::vector<const SVFVar*> pending{guard};
+        std::set<const SVFVar*> seen;
+        while (!pending.empty())
+        {
+            const auto* value = closure ? pending.back() : predicate(pending.back());
+            pending.pop_back();
+            if (!seen.insert(value).second)
+                continue;
+            const auto event = collectGuard(value);
+            // inferFrames.ml:287–295 first tries the whole predicate, then
+            // descends into And/Or only when it exceeds the two-variable limit.
+            if (!closure && event.variables.size() > 2 && isBoolean(value))
+            {
+                const auto* definition = uniqueDefinition(value);
+                const auto* binary = definition ? SVFUtil::dyn_cast<BinaryOPStmt>(definition) : nullptr;
+                if (binary && (binary->getOpcode() == BinaryOPStmt::And ||
+                               binary->getOpcode() == BinaryOPStmt::Or))
+                {
+                    for (const auto* operand : binary->getOpndVars())
+                        pending.push_back(operand);
+                    continue;
+                }
+            }
+            submit(event);
+        }
+    };
+
     std::vector<const SVFStmt*> statements;
     for (auto kind : {SVFStmt::BinaryOp, SVFStmt::UnaryOp, SVFStmt::Copy, SVFStmt::Phi,
                       SVFStmt::Select, SVFStmt::Call, SVFStmt::Ret, SVFStmt::Load,
@@ -275,7 +351,7 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
         if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
         {
             if (branch->isConditional())
-                submit(collectGuard(branch->getCondition()), true);
+                submitGuard(branch->getCondition());
             continue;
         }
         if (const auto* call = SVFUtil::dyn_cast<CallPE>(statement))
@@ -285,7 +361,7 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
                 Event binding;
                 addValue(binding, call->getRes());
                 addValue(binding, call->getOpVar(index));
-                submit(binding, false);
+                submit(binding);
             }
             continue;
         }
@@ -296,7 +372,7 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
                 Event copy;
                 addValue(copy, phi->getRes());
                 addValue(copy, phi->getOpVar(index));
-                submit(copy, false);
+                submit(copy);
             }
             continue;
         }
@@ -355,13 +431,20 @@ RelationPacking DuetPacking::pack(std::size_t width, bool closure) const
             addValue(event, assign->getLHSVar());
             addValue(event, assign->getRHSVar());
         }
-        submit(event, false);
+        submit(event);
     }
     current = nullptr;
     for (auto it = ir_.getICFG()->begin(); it != ir_.getICFG()->end(); ++it)
         if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
             if (const auto* function = call->getCalledFunction(); function && call->arg_size() == 1)
-                if (function->getName() == "llvm.assume" || function->getName() == "__VERIFIER_assume")
-                    submit(collectGuard(call->getArgument(0)), true);
+            {
+                const auto& name = function->getName();
+                // translateCil.ml:427–439 maps these one-argument calls to
+                // Assume/Assert, both handled by inferFrames.ml:297–299.
+                if (name == "llvm.assume" || name == "__VERIFIER_assume" ||
+                        (!closure && (name == "assume" || name == "assume_abort_if_not" ||
+                                      name == "assert" || name == "__VERIFIER_assert")))
+                    submitGuard(call->getArgument(0));
+            }
     return packs.packs();
 }
