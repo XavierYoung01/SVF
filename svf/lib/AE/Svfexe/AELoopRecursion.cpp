@@ -283,7 +283,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         {
             partrace::Scope traceScope(cycle_head, partrace::Cycle);
             // Widening and narrowing read the previous iteration's head value.
-            partrace::read(cycle_head);
+            partrace::read(cycle_head, partrace::Head);
             auto current = cloneCycleHeadState(cycle);
             bool stop = false;
             if (!previous || iteration < widenDelay)

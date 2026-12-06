@@ -780,6 +780,32 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
                     << " packs=" << all.size() << '\n';
     SVFUtil::outs() << "AE_RELATIONAL_PACKSSA versions=" << ssa_->versions().size()
                     << " defining_nodes=" << definedNodes_ << '\n';
+    if (const char* dump = std::getenv("AE_PAR_DUMP"))
+    {
+        // Pack versions for the trace's def-use span model:
+        // P <version> <pack> <kind> <icfg node or -1> <operand versions>,
+        // where an edge version's operand is the version after its branch.
+        std::ofstream out(std::string(dump) + ".packssa");
+        for (const auto& v : ssa_->versions())
+        {
+            out << "P\t" << v.id << '\t' << v.pack << '\t' << static_cast<int>(v.kind) << '\t'
+                << (v.node ? static_cast<long long>(v.node->getId()) : -1LL) << '\t';
+            bool first = true;
+            if (v.kind == PackSSA::Kind::Phi)
+                for (const auto& operand : v.operands)
+                {
+                    out << (first ? "" : ",") << operand.version;
+                    first = false;
+                }
+            else if (v.kind == PackSSA::Kind::Edge && v.edge)
+            {
+                const auto& after = ssa_->after(v.edge->getSrcNode());
+                if (const auto source = after.find(v.pack); source != after.end())
+                    out << source->second;
+            }
+            out << '\n';
+        }
+    }
 }
 
 RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(bool eager)
@@ -1096,7 +1122,7 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
 const OctagonDomain* FullSparseRelationalAbstractInterpretation::value(PackSSA::VersionID version) const
 {
     if (partrace::enabled() && ssa_ && version < ssa_->versions().size())
-        partrace::read(ssa_->versions()[version].node);
+        partrace::read(ssa_->versions()[version].node, partrace::Pack, static_cast<std::uint32_t>(version));
     const auto it = values_.find(version);
     return it == values_.end() ? nullptr : &it->second;
 }
@@ -1195,6 +1221,7 @@ SVF::Interval FullSparseRelationalAbstractInterpretation::getInterval(const ObjV
 bool FullSparseRelationalAbstractInterpretation::isBranchEdgeFeasibleAt(
     const IntraCFGEdge* edge, const ICFGNode* predecessor)
 {
+    partrace::ClassScope traceGuard(partrace::Guard);
     if (!Base::isBranchEdgeFeasibleAt(edge, predecessor))
         return false;
 
@@ -1556,6 +1583,7 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
         for (const auto& [pack, version] : defined)
         {
             partrace::UnitScope traceUnit(version);
+            partrace::ClassScope traceClass(partrace::PackPhi);
             const auto source = after.find(pack);
             const OctagonDomain* from = source == after.end() ? nullptr : value(source->second);
             OctagonDomain result = from ? *from : emptyPack();
@@ -1605,6 +1633,7 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
         partrace::UnitScope traceUnit(version);
         std::optional<OctagonDomain> joined;
         const auto kind = versions.at(version).kind;
+        partrace::ClassScope traceClass(partrace::PackPhi, kind == PackSSA::Kind::Phi);
         if (kind == PackSSA::Kind::FormalIn || kind == PackSSA::Kind::ActualOut)
             joined = interfaceValue(node, pack, version);
         else
@@ -2021,6 +2050,7 @@ FullSparseRelationalAbstractInterpretation::Values FullSparseRelationalAbstractI
     const ICFGNode* head) const
 {
     Values snapshot;
+    partrace::ClassScope traceClass(partrace::HeadSnap);
     for (const auto& [pack, version] : ssa_->after(head))
     {
         (void)pack;

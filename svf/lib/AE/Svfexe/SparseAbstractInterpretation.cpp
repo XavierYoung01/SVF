@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -137,7 +138,7 @@ void SemiSparseAbstractInterpretation::updateFlowState(const ICFGNode* node, Sta
 
 void SemiSparseAbstractInterpretation::copyAbstractState(const ICFGNode* source, const ICFGNode* destination)
 {
-    partrace::read(source);
+    partrace::read(source, partrace::Copy);
     partrace::write(destination);
     State incoming = state(source);
     forgetScalarValues(incoming);
@@ -250,6 +251,24 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
 {
     SVFGBuilder builder(true);
     builder.buildFullSVFG(preAnalysis->getPointerAnalysis());
+    if (const char* dump = std::getenv("AE_PAR_DUMP"))
+    {
+        // Memory def-use of the SVFG for the trace's def-use span model:
+        // V <svfg id> <icfg id or -1> <R real | T phi/argument/memory-region>
+        // G <src> <dst> for every indirect (memory) edge.
+        std::ofstream out(std::string(dump) + ".svfg");
+        const SVFG* svfg = builder.getSVFG();
+        for (const auto& [id, vnode] : *svfg)
+        {
+            const bool transparent = SVFUtil::isa<MRSVFGNode, PHIVFGNode, ArgumentVFGNode>(vnode);
+            const ICFGNode* at = vnode->getICFGNode();
+            out << "V\t" << id << '\t' << (at ? static_cast<long long>(at->getId()) : -1LL) << '\t'
+                << (transparent ? 'T' : 'R') << '\n';
+            for (const SVFGEdge* edge : vnode->getInEdges())
+                if (SVFUtil::isa<IndirectSVFGEdge>(edge))
+                    out << "G\t" << edge->getSrcID() << '\t' << id << '\n';
+        }
+    }
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
                      *svfir);
@@ -352,7 +371,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     {
         const auto* sourceNode = edge->getSrcNode();
         const ICFGNode* source = sourceNode->getICFGNode();
-        partrace::read(source);
+        partrace::read(source, partrace::Mem);
         const State* input =
             source == node ? (previous ? &*previous : nullptr)
             : (hasAbsState(source) ? &state(source) : nullptr);
