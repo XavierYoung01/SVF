@@ -49,7 +49,7 @@ public:
     std::optional<LinearExpression> storeExpression(const SVFStmt* stmt, Variable target,
             std::size_t pack) const;
     using Assumptions = std::multimap<std::size_t, LinearConstraint>;
-    Assumptions branch(const IntraCFGEdge* edge) const;
+    Assumptions branch(const IntraCFGEdge* edge, bool normalizeBoolean = false) const;
     Assumptions nodeAssumptions(const ICFGNode* node) const;
     /// Phi assignments of target's block executed on edge (one list per pack),
     /// and phi targets whose operand is not relational on that edge.

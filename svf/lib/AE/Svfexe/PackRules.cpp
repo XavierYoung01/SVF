@@ -156,7 +156,77 @@ std::optional<LinearExpression> PackRules::expression(const SVFStmt* stmt, std::
     return std::nullopt;
 }
 
-PackRules::Assumptions PackRules::branch(const IntraCFGEdge* edge) const
+namespace
+{
+const SVFStmt* uniqueDefinition(const SVFVar* value)
+{
+    return value->getInEdges().size() == 1 ? *value->getInEdges().begin() : nullptr;
+}
+
+bool isBoolean(const SVFVar* value)
+{
+    const auto* type = value->getType() ? SVFUtil::dyn_cast<SVFIntegerType>(value->getType()) : nullptr;
+    return type && type->getBitWidth() == 1;
+}
+
+// Trace only encodings that determine the truth of a single comparison.
+const CmpStmt* branchComparison(const SVFVar* condition, bool& taken)
+{
+    while (isBoolean(condition))
+    {
+        const auto* definition = uniqueDefinition(condition);
+        if (!definition)
+            break;
+        if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(definition))
+        {
+            const auto predicate = cmp->getPredicate();
+            if (predicate == CmpStmt::ICMP_EQ || predicate == CmpStmt::ICMP_NE)
+            {
+                const SVFVar* boolean = nullptr;
+                for (unsigned i = 0; i < 2; ++i)
+                {
+                    const auto* zero = SVFUtil::dyn_cast<ConstIntValVar>(cmp->getOpVar(i));
+                    if (!zero || SVFIRAdapter::integerConstant(*zero) != Rational(0))
+                        continue;
+                    const auto* other = cmp->getOpVar(1 - i);
+                    const auto* otherDef = uniqueDefinition(other);
+                    const auto* copy = otherDef ? SVFUtil::dyn_cast<CopyStmt>(otherDef) : nullptr;
+                    if (copy && copy->isZext() && isBoolean(copy->getRHSVar()))
+                        boolean = copy->getRHSVar();
+                }
+                if (boolean)
+                {
+                    condition = boolean;
+                    taken = taken == (predicate == CmpStmt::ICMP_NE);
+                    continue;
+                }
+            }
+            return cmp;
+        }
+
+        const auto* binary = SVFUtil::dyn_cast<BinaryOPStmt>(definition);
+        if (!binary || binary->getOpcode() != BinaryOPStmt::Xor)
+            break;
+        const SVFVar* operand = nullptr;
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            const auto* bit = SVFUtil::dyn_cast<ConstIntValVar>(binary->getOpVar(i));
+            if (bit && bit->getIntegerLiteral().bitWidth == 1)
+            {
+                operand = binary->getOpVar(1 - i);
+                taken ^= bit->getZExtValue() == 1;
+                break;
+            }
+        }
+        if (!operand)
+            break;
+        condition = operand;
+    }
+    return nullptr;
+}
+}
+
+PackRules::Assumptions PackRules::branch(const IntraCFGEdge* edge, bool normalizeBoolean) const
 {
     Assumptions result;
     if (source_)
@@ -168,14 +238,27 @@ PackRules::Assumptions PackRules::branch(const IntraCFGEdge* edge) const
     const SVFVar* condition = edge ? edge->getCondition() : nullptr;
     if (!condition)
         return result;
-    const bool taken = edge->getSuccessorCondValue() != 0;
-    for (const SVFStmt* definition : condition->getInEdges())
+    bool taken = edge->getSuccessorCondValue() != 0;
+    const CmpStmt* normalized = nullptr;
+    if (normalizeBoolean)
     {
-        const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(definition);
-        if (!cmp)
-            continue;
+        const auto& statements = edge->getSrcNode()->getSVFStmts();
+        const auto* branch = statements.empty() ? nullptr : SVFUtil::dyn_cast<BranchStmt>(statements.back());
+        if (!branch || branch->getNumSuccessors() != 2 ||
+                branch->getSuccessorCondValue(0) != 1 || branch->getSuccessorCondValue(1) != 0)
+            return result;
+        normalized = branchComparison(condition, taken);
+        if (!normalized)
+            return result;
+    }
+    const auto addComparison = [&](const CmpStmt* cmp)
+    {
         const SVFVar* a = cmp->getOpVar(0);
         const SVFVar* b = cmp->getOpVar(1);
+        // The Box encoding of i1 uses 0/1, which disagrees with signed
+        // ordering of LLVM i1. Wrapped Boolean tests are handled above.
+        if (normalizeBoolean && (isBoolean(a) || isBoolean(b)))
+            return;
         const auto& first = packsOf(a);
         const auto& candidates = first.empty() ? packsOf(b) : first;
         for (const auto pack : candidates)
@@ -209,8 +292,16 @@ PackRules::Assumptions PackRules::branch(const IntraCFGEdge* edge) const
                 break; // unsigned and floating comparisons
             }
         }
-        break;
-    }
+    };
+    if (normalized)
+        addComparison(normalized);
+    else
+        for (const SVFStmt* definition : condition->getInEdges())
+            if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(definition))
+            {
+                addComparison(cmp);
+                break;
+            }
     return result;
 }
 

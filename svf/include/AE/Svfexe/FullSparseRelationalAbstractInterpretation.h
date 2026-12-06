@@ -42,6 +42,7 @@ public:
 protected:
     void handleSVFStatement(const SVFStmt* stmt) override;
     bool mergeStatesFromPredecessors(const ICFGNode* node) override;
+    bool isBranchEdgeFeasibleAt(const IntraCFGEdge* edge, const ICFGNode* predecessor) override;
     std::unique_ptr<SVF::AbstractDomain> cloneCycleHeadState(const ICFGCycleWTO* cycle) override;
     bool widenCycleState(const SVF::AbstractDomain& previous, const SVF::AbstractDomain& current,
                          const ICFGCycleWTO* cycle) override;
@@ -64,6 +65,7 @@ private:
     PackRules rules_;
     std::unique_ptr<PackSSA> ssa_;
     Values values_;
+    std::map<const IntraCFGEdge*, PackRules::Assumptions> edgeAssumptions_;
     const ICFGNode* current_ = nullptr;
     std::map<const SVF::AbstractDomain*, Values> snapshots_;
     std::map<Variable, const ObjVar*> contentObjects_;

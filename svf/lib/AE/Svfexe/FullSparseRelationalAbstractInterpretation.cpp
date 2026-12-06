@@ -530,6 +530,7 @@ void FullSparseRelationalAbstractInterpretation::packAttribution(
 void FullSparseRelationalAbstractInterpretation::resetPackState()
 {
     values_.clear();
+    edgeAssumptions_.clear();
     contentObjects_.clear();
     interface_.clear();
     modifiedAtReturn_.clear();
@@ -651,8 +652,11 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
             if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming))
             {
                 PackSSA::PackSet edgeDefs;
-                for (const auto& [pack, constraint] : rules_.branch(edge))
+                auto assumptions = rules_.branch(edge, true);
+                for (const auto& [pack, constraint] : assumptions)
                     edgeDefs.insert(pack);
+                if (!assumptions.empty())
+                    edgeAssumptions_.emplace(edge, std::move(assumptions));
                 const auto phis = rules_.edgePhis(edge, node);
                 for (const auto& [p, assignments] : phis.relational)
                     edgeDefs.insert(p);
@@ -1142,6 +1146,51 @@ SVF::Interval FullSparseRelationalAbstractInterpretation::getInterval(const ObjV
     return reduced(adapter_.contentVariable(*var), native, node);
 }
 
+bool FullSparseRelationalAbstractInterpretation::isBranchEdgeFeasibleAt(
+    const IntraCFGEdge* edge, const ICFGNode* predecessor)
+{
+    if (!Base::isBranchEdgeFeasibleAt(edge, predecessor))
+        return false;
+
+    // Use the reaching pack at the branch itself. Sparse memory pulls may
+    // also ask Box about the edge from the earlier definition site.
+    if (predecessor != edge->getSrcNode())
+        return true;
+    const auto guards = edgeAssumptions_.find(edge);
+    if (guards == edgeAssumptions_.end())
+        return true;
+
+    const auto& after = ssa_->after(predecessor);
+    for (auto it = guards->second.begin(); it != guards->second.end();)
+    {
+        const auto pack = it->first;
+        const auto end = guards->second.upper_bound(pack);
+        const auto source = after.find(pack);
+        const auto* from = source == after.end() ? nullptr : value(source->second);
+        if (from)
+        {
+            if (from->isBottom())
+                return false;
+
+            // A disequality need not be representable as an octagon.
+            // Its edge is still empty if the difference is exactly zero.
+            OctagonDomain restricted = *from;
+            for (; it != end; ++it)
+            {
+                const auto& constraint = it->second;
+                if (constraint.kind() == ConstraintKind::NotEqual &&
+                        restricted.bound(constraint.expression()).isZero())
+                    return false;
+                restricted.assume(constraint);
+            }
+            if (restricted.isBottom())
+                return false;
+        }
+        it = end;
+    }
+    return true;
+}
+
 bool FullSparseRelationalAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
     if (!Base::mergeStatesFromPredecessors(node))
@@ -1453,18 +1502,21 @@ void FullSparseRelationalAbstractInterpretation::mergePacks(const ICFGNode* node
         if (defined.empty())
             continue;
         const auto& after = ssa_->after(edge->getSrcNode());
-        const auto assumptions = rules_.branch(edge);
+        const auto guards = edgeAssumptions_.find(edge);
         const auto phis = rules_.edgePhis(edge, node);
         for (const auto& [pack, version] : defined)
         {
             const auto source = after.find(pack);
             const OctagonDomain* from = source == after.end() ? nullptr : value(source->second);
             OctagonDomain result = from ? *from : OctagonDomain::top();
-            const auto constraints = assumptions.equal_range(pack);
-            for (auto it = constraints.first; it != constraints.second; ++it)
+            if (guards != edgeAssumptions_.end())
             {
-                result.assume(it->second);
-                ++assumptions_;
+                const auto constraints = guards->second.equal_range(pack);
+                for (auto it = constraints.first; it != constraints.second; ++it)
+                {
+                    result.assume(it->second);
+                    ++assumptions_;
+                }
             }
             const auto relational = phis.relational.find(pack);
             if (relational != phis.relational.end())
