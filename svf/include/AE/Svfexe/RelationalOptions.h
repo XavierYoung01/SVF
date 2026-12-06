@@ -1,8 +1,7 @@
 //===- RelationalOptions.h -- Options of the relational overlay ----------===//
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// Command-line options of the packed relational analysis on the native
-// interpreter (D-043). Box analysis does not read them.
+// Options for the packed relational overlay and opt-in runtime models.
 #ifndef SVF_AE_RELATIONAL_OPTIONS_H
 #define SVF_AE_RELATIONAL_OPTIONS_H
 
@@ -29,8 +28,10 @@ struct RelationalOptions
     static const Option<bool> ClosureAllOps;
     static const Option<bool> ClosureBooleans;
     static const Option<bool> AllocSize;
-    /// strlen prototype (#327): strlen results bounded by object size - offset - 1,
-    /// and every strlen call checked as a read of its string and terminator.
+    static const Option<bool> LibcValueModels;
+    static const Option<bool> HostedArgv;
+    static const Option<bool> GetoptBounds;
+    /// Check every strlen read, then apply the capacity bound on proved reads.
     static const Option<bool> StrlenBound;
     /// Integrated mode: reuse pass-1 Box states in forced functions (#430).
     static const Option<bool> IntegratedReuse;

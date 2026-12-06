@@ -560,10 +560,12 @@ protected:
             setCurrentBBAndValueForPAGEdge(edge);
     }
     /// Add Load edge
-    inline void addLoadEdge(NodeID src, NodeID dst)
+    inline LoadStmt* addLoadEdge(NodeID src, NodeID dst)
     {
-        if(LoadStmt *edge = pag->addLoadStmt(src, dst))
+        auto* edge = pag->addLoadStmt(src, dst);
+        if (edge)
             setCurrentBBAndValueForPAGEdge(edge);
+        return edge;
     }
     /// Add Store edge
     inline void addStoreEdge(NodeID src, NodeID dst)

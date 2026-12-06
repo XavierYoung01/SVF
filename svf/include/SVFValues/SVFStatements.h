@@ -31,6 +31,7 @@
 #ifndef INCLUDE_PAG_SVFSTATEMENT_H_
 #define INCLUDE_PAG_SVFSTATEMENT_H_
 
+#include <optional>
 #include "Graphs/GenericGraph.h"
 #include "MemoryModel/AccessPath.h"
 #include "Util/GeneralType.h"
@@ -383,6 +384,8 @@ private:
     AddrStmt(const AddrStmt&);       ///< place holder
     void operator=(const AddrStmt&); ///< place holder
 
+    bool hostedArgv_ = false;
+    std::optional<u32_t> hostedArgvFirstUntouched_;
     std::vector<SVFVar*> arrSize;	///< Array size of the allocated memory
 
 public:
@@ -406,6 +409,14 @@ public:
     AddrStmt(SVFVar* s, SVFVar* d) : AssignStmt(s, d, SVFStmt::Addr) {}
 
     virtual const std::string toString() const override;
+
+    void markHostedArgv(std::optional<u32_t> firstUntouched)
+    {
+        hostedArgv_ = true;
+        hostedArgvFirstUntouched_ = firstUntouched;
+    }
+    bool isHostedArgv() const { return hostedArgv_; }
+    std::optional<u32_t> hostedArgvFirstUntouched() const { return hostedArgvFirstUntouched_; }
 
     inline void addArrSize(SVFVar* size)   //TODO:addSizeVar
     {
@@ -570,6 +581,7 @@ class LoadStmt: public AssignStmt
     friend class GraphDBClient;
 
 private:
+    bool getoptOptind_ = false;
     LoadStmt(const LoadStmt&);       ///< place holder
     void operator=(const LoadStmt&); ///< place holder
 
@@ -592,6 +604,9 @@ public:
 
     /// constructor
     LoadStmt(SVFVar* s, SVFVar* d) : AssignStmt(s, d, SVFStmt::Load) {}
+
+    void markGetoptOptind() { getoptOptind_ = true; }
+    bool isGetoptOptind() const { return getoptOptind_; }
 
     const ValVar* getRHSVar() const;
     const ValVar* getLHSVar() const;

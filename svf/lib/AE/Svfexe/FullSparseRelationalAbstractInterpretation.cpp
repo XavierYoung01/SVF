@@ -2087,9 +2087,65 @@ void FullSparseRelationalAbstractInterpretation::skipRecursionWithTop(const Call
             }
 }
 
+bool FullSparseRelationalAbstractInterpretation::hostedArgvIndexBelowArgc(
+        const GepStmt* gep, const AddrStmt* address, const ICFGNode* node, bool strict)
+{
+    if (Base::hostedArgvIndexBelowArgc(gep, address, node, strict))
+        return true;
+    const auto& indices = gep->getOffsetVarAndGepTypePairVec();
+    if (!ssa_ || indices.size() != 1 ||
+            !SVFUtil::isa<SVFPointerType>(indices.front().second) ||
+            !gep->getAccessPath().gepSrcPointeeType()->isPointerTy() ||
+            gep->getAccessPath().getIndexBitWidth() < 32 ||
+            node->getFun() != address->getICFGNode()->getFun())
+        return false;
+
+    const auto* index = indices.front().first;
+    const auto* argc = SVFUtil::dyn_cast<ValVar>(address->getArrSize().front());
+    if (!index || !argc || !adapter_.contains(*argc))
+        return false;
+
+    // An LLVM pointer index is signed. A sign extension preserves its value,
+    // and the guard usually mentions the source of that extension.
+    const ValVar* source = index;
+    if (index->getInEdges().size() == 1)
+        if (const auto* cast = SVFUtil::dyn_cast<CopyStmt>(*index->getInEdges().begin()))
+            if (cast->getCopyKind() == CopyStmt::SEXT)
+                source = SVFUtil::cast<ValVar>(cast->getRHSVar());
+
+    const Variable count = adapter_.variable(*argc);
+    for (const ValVar* candidate : {index, source})
+    {
+        if (!adapter_.contains(*candidate))
+            continue;
+        const Variable slot = adapter_.variable(*candidate);
+        for (std::size_t member : rules_.packsOf(count))
+        {
+            if (!rules_.contains(slot, member))
+                continue;
+            const auto* pack = readPack(node, member);
+            if (!pack || pack->isBottom())
+                continue;
+            const Interval indexBound = pack->bound(LinearExpression(slot));
+            const Interval boxBound = getInterval(candidate, node);
+            const bool nonnegative =
+                (indexBound.lower().isFinite() && indexBound.lower().value() >= Rational(0)) ||
+                (!boxBound.isBottom() && boxBound.lower().isFinite() &&
+                 boxBound.lower().value() >= Rational(0));
+            const Interval delta = pack->bound(LinearExpression(slot) - LinearExpression(count));
+            if (nonnegative && delta.upper().isFinite() && delta.upper().value() <= Rational(strict ? -1 : 0))
+                return true;
+        }
+    }
+    return false;
+}
+
 bool FullSparseRelationalAbstractInterpretation::relationalOffsetBelowSize(const GepStmt* gep, const AddrStmt* address,
         const ICFGNode* node)
 {
+    if (address->isHostedArgv())
+        return hostedArgvIndexBelowArgc(gep, address, node, false);
+
     // Size(o) prototype (D-049): the byte count of a heap allocation is its
     // single size operand s, an SSA value. If the GEP base is the allocation's
     // own result and the allocation node lies on no cycle, s cannot change

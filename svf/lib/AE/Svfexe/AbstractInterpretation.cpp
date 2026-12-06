@@ -308,9 +308,19 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         // Selected roots have no caller transfer to define their arguments.
         // Inputs are unknown values, unlike uninitialized object contents.
         // Match upstream's type-directed policy for external pointer inputs.
+        const SVFVar* hostedArgc = nullptr;
+        if (RelationalOptions::HostedArgv())
+            for (const auto* edge : funEntry->getOutEdges())
+                for (const auto* stmt : edge->getDstNode()->getSVFStmts())
+                    if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt);
+                            address && address->isHostedArgv())
+                        hostedArgc = address->getArrSize().front();
         for (const SVFVar* argument : funEntry->getFormalParms())
         {
-            if (argument->getType()->isPointerTy())
+            if (argument == hostedArgc)
+                updateInterval(argument, Interval::closed(Rational(0),
+                    Rational(std::numeric_limits<std::int32_t>::max())), globalNode);
+            else if (argument->getType()->isPointerTy())
                 updateAddressSet(argument, blackHoleAddressSet(), globalNode);
             else
                 updateInterval(argument, unknownInterval(argument), globalNode);
@@ -1605,6 +1615,11 @@ void AbstractInterpretation::updateStateOnCmp(const CmpStmt* cmp)
 void AbstractInterpretation::updateStateOnLoad(const LoadStmt* load)
 {
     const ICFGNode* node = load->getICFGNode();
+    if (const auto modeled = utils->hostedArgvContents(load))
+    {
+        updateAddressSet(load->getLHSVar(), *modeled, node);
+        return;
+    }
     SVF::Interval interval;
     SVF::AddressSet addresses;
     bool numericalMayBeUninitialized = false;

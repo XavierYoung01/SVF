@@ -49,6 +49,13 @@ bool upperAtLeast(const Interval& interval, u32_t size)
            (interval.upper().isFinite() && interval.upper().value() >= Rational(size));
 }
 
+bool isLibcCtypeTable(const BaseObjVar* obj)
+{
+    return RelationalOptions::LibcValueModels() && obj &&
+           (obj->getName() == "__svf_libc_ctype_table_a" ||
+            obj->getName() == "__svf_libc_ctype_table_b");
+}
+
 Interval accessOffsetForObject(const BufOverflowDetector& detector, const SVFVar* object,
                                const Interval& offset)
 {
@@ -93,7 +100,13 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                 // Update the GEP object offset from its base
                 const AddressSet lhsVal = ae.getAddressSet(gep->getLHSVar(), node);
                 const AddressSet objAddrs = ae.getAddressSet(gep->getRHSVar(), node);
-                const Interval gepOffset = ae.getGepByteOffset(gep);
+                const bool ctypeTable = std::any_of(objAddrs.begin(), objAddrs.end(),
+                    [&](Location location)
+                    {
+                        const auto* object = ae.objectAt(location);
+                        return object && isLibcCtypeTable(svfir->getBaseObject(object->getId()));
+                    });
+                const Interval gepOffset = ae.getGepByteOffset(gep, ctypeTable);
                 updateGepObjOffsetFromBase(node, lhsVal, objAddrs, gepOffset);
                 bool hasUnknownSizeTarget = objAddrs.hasUnknownObject();
                 for (const auto& addr : objAddrs)
@@ -162,9 +175,31 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         SVFUtil::errs() << "AE_SIZE_CAND gep=" << gep->getEdgeID() << " node=" << node->getId()
                                         << " alloc=" << (allocation ? 1 : 0) << " base=" << SVFUtil::isa<BaseObjVar>(object)
                                         << " size=" << size << " off=" << accessOffset.toString() << '\n';
-                    if (upperAtLeast(accessOffset, lower) &&
-                            !(allocation && SVFUtil::isa<BaseObjVar>(object) &&
-                              ae.relationalOffsetBelowSize(gep, allocation, node)))
+                    bool outOfBounds = upperAtLeast(accessOffset, lower) ||
+                        (ctypeTable && (accessOffset.isBottom() || !accessOffset.lower().isFinite() ||
+                                       accessOffset.lower().value() < Rational(0)));
+                    if (allocation && allocation->isHostedArgv())
+                    {
+                        const auto& indices = gep->getOffsetVarAndGepTypePairVec();
+                        if (!SVFUtil::isa<BaseObjVar>(object) || indices.size() != 1 ||
+                                !SVFUtil::isa<SVFPointerType>(indices.front().second) ||
+                                !gep->getAccessPath().gepSrcPointeeType()->isPointerTy())
+                            outOfBounds = true;
+                        else
+                        {
+                            const auto* index = indices.front().first;
+                            const auto constant = gep->getAccessPath().constantIndex(index);
+                            const Interval indexRange = constant ? integerInterval(*constant) :
+                                ae.getInterval(index, node);
+                            outOfBounds = (outOfBounds || indexRange.isBottom() ||
+                                !indexRange.lower().isFinite() ||
+                                indexRange.lower().value() < Rational(0)) &&
+                                !ae.hostedArgvIndexBelowArgc(gep, allocation, node, false);
+                        }
+                    }
+                    else if (outOfBounds && allocation && SVFUtil::isa<BaseObjVar>(object))
+                        outOfBounds = !ae.relationalOffsetBelowSize(gep, allocation, node);
+                    if (outOfBounds)
                     {
                         addBugToReporter(stmt->getICFGNode(),
                         {Interval::closed(Rational(lower), Rational(size)), accessOffset}, stmt);
@@ -371,68 +406,14 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
     {
         // strlen reads bytes 0..len (len = the terminator index).
         const ValVar* string = call->getArgument(0);
-        if (!canSafelyAccessMemory(string, ae.getUtils()->getStrlen(string, call), call, &info))
-            addBugToReporter(call, info);
+        const auto length = ae.getUtils()->getStrlen(string, call);
+        if (!ae.getUtils()->checkedStrlenCap(string, call, length) && !observer_)
+            addBugToReporter(call, {Interval::top(), length});
     }
     else
     {
         // Handle other cases
     }
-}
-
-std::optional<s64_t> BufOverflowDetector::stringLengthCap(const ValVar* value, const ICFGNode* node)
-{
-    PAG* svfir = PAG::getPAG();
-    auto& ae = AbstractInterpretation::getAEInstance();
-    const AddressSet addresses = ae.getAddressSet(value, node);
-    if (addresses.isBottom() || !addresses.isFinite() || addresses.empty())
-        return std::nullopt;
-    std::optional<s64_t> cap;
-    for (Location location : addresses)
-    {
-        const ObjVar* object = ae.objectAt(location);
-        if (location.isNull() || !object || ae.isFreedMemory(location, node))
-            return std::nullopt;
-        const auto* base = svfir->getBaseObject(object->getId());
-        if (!base || base->isBlackHoleObj())
-            return std::nullopt;
-        s64_t size = 0;
-        if (base->isConstantByteSize())
-            size = base->getByteSizeOfObj();
-        else
-        {
-            const ICFGNode* addrNode = base->getICFGNode();
-            bool found = false;
-            if (addrNode)
-            for (const SVFStmt* stmt : addrNode->getSVFStmts())
-                if (const auto* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt))
-                {
-                    const auto bounds = ae.getAllocaInstByteSize(addrStmt);
-                    if (bounds.upperBound == std::numeric_limits<decltype(bounds.upperBound)>::max())
-                        return std::nullopt;
-                    size = bounds.upperBound;
-                    found = true;
-                }
-            if (!found)
-                return std::nullopt;
-        }
-        s64_t offset = 0;
-        if (const auto* gep = SVFUtil::dyn_cast<GepObjVar>(object))
-        {
-            if (!hasGepObjOffsetFromBase(gep))
-                return std::nullopt;
-            const Interval o = getGepObjOffsetFromBase(gep);
-            std::int64_t lowest = 0;
-            if (o.isBottom() || !o.lower().isFinite() || !o.lower().value().tryToInt64(lowest))
-                return std::nullopt;
-            offset = lowest;
-        }
-        else if (!SVFUtil::isa<BaseObjVar>(object))
-            return std::nullopt;
-        const s64_t bound = size - offset - 1;
-        cap = cap ? std::max(*cap, bound) : bound;
-    }
-    return cap;
 }
 
 /**

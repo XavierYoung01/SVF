@@ -250,15 +250,9 @@ void AbsExtAPI::initExtFunMap()
         assert(callNode->arg_size() >= 1 && "strlen expects one argument");
         const SVFVar* retVar = callNode->getRetICFGNode()->getActualRet();
         Interval length = getStrlen(callNode->getArgument(0), callNode);
-        // strlen prototype: on executions where this strlen reads inside its
-        // object (the call is itself checked), the length is at most the object
-        // size - offset - 1.
         if (RelationalOptions::StrlenBound() && callNode->getCalledFunction()->getName() == "strlen")
-            for (const auto& detector : ae->getDetectors())
-                if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
-                    if (const auto cap = const_cast<BufOverflowDetector*>(overflow)->stringLengthCap(callNode->getArgument(0), callNode);
-                            cap && *cap >= 0)
-                        length.meetWith(Interval::closed(Rational(0), Rational(*cap)));
+            if (const auto cap = checkedStrlenCap(callNode->getArgument(0), callNode, length))
+                length.meetWith(Interval::closed(Rational(0), Rational(*cap)));
         ae->updateInterval(retVar, length, callNode);
     };
     func_map["strlen"] = sse_strlen;
@@ -393,6 +387,81 @@ std::string AbsExtAPI::strRead(const ValVar* rhs, const ICFGNode* node)
         str0.push_back(static_cast<char>(value.singletonValue().toInt64()));
     }
     return str0;
+}
+
+std::optional<SVF::AddressSet> AbsExtAPI::hostedArgvContents(const LoadStmt* load)
+{
+    if (!RelationalOptions::HostedArgv() || !load->getLHSVar()->isPointer())
+        return std::nullopt;
+    const auto* pointer = load->getRHSVar();
+    const auto* gep = pointer->getInEdges().size() == 1 ?
+                      SVFUtil::dyn_cast<GepStmt>(*pointer->getInEdges().begin()) : nullptr;
+    const auto* node = load->getICFGNode();
+    const auto bases = ae->getAddressSet(gep ? gep->getRHSVar() : pointer, node);
+    if (!bases.isSingleton())
+        return std::nullopt;
+    const auto* object = ae->objectAt(*bases.begin());
+    const auto* vector = object ? SVFUtil::dyn_cast<BaseObjVar>(object) : nullptr;
+    if (!vector || !vector->getICFGNode())
+        return std::nullopt;
+    const AddrStmt* startup = nullptr;
+    for (const auto* stmt : vector->getICFGNode()->getSVFStmts())
+        if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt))
+            if (address->hostedArgvFirstUntouched() && address->getRHSVar() == vector)
+                startup = address;
+    if (!startup || startup->getICFGNode()->getFun() != node->getFun())
+        return std::nullopt;
+
+    const auto* argc = startup->getArrSize().front();
+    const auto firstUntouched = *startup->hostedArgvFirstUntouched();
+    if (gep)
+    {
+        const auto& path = gep->getAccessPath();
+        const auto& indices = gep->getOffsetVarAndGepTypePairVec();
+        if (indices.size() != 1 || !indices.front().first ||
+                !SVFUtil::isa<SVFPointerType>(indices.front().second) ||
+                !path.gepSrcPointeeType()->isPointerTy())
+            return std::nullopt;
+        const auto* index = indices.front().first;
+        const auto* copy = index->getInEdges().size() == 1 ?
+                           SVFUtil::dyn_cast<CopyStmt>(*index->getInEdges().begin()) : nullptr;
+        if (copy && copy->getCopyKind() == CopyStmt::SEXT)
+            index = SVFUtil::cast<ValVar>(copy->getRHSVar());
+        if (firstUntouched != 0)
+        {
+            const auto constant = path.constantIndex(indices.front().first);
+            const auto* type = SVFUtil::dyn_cast<SVFIntegerType>(index->getType());
+            if (!constant && !type)
+                return std::nullopt;
+            const Interval slot = constant ? integerInterval(*constant) :
+                wrapIntegerInterval(ae->getInterval(index, node),
+                                    std::min(path.getIndexBitWidth(), type->getBitWidth()), true);
+            if (slot.isBottom() || !slot.lower().isFinite() ||
+                    slot.lower().value() < Rational(firstUntouched))
+                return std::nullopt;
+        }
+        if (index == argc && path.getIndexBitWidth() >= 32)
+            return SVF::AddressSet::singleton(SVF::Location::null());
+        if (!ae->hostedArgvIndexBelowArgc(gep, startup, node, true))
+            return std::nullopt;
+    }
+    else
+    {
+        const auto count = ae->getInterval(argc, node);
+        if (firstUntouched || count.isBottom() || !count.lower().isFinite() ||
+                count.lower().value() < Rational(1))
+            return std::nullopt;
+    }
+
+    SVF::AddressSet strings = SVF::AddressSet::bottom();
+    for (const auto* stmt : icfg->getGlobalICFGNode()->getSVFStmts())
+        if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt))
+        {
+            const auto* storage = address->getRHSVar();
+            if (storage->getName() == "__svf_hosted_arg_a" || storage->getName() == "__svf_hosted_arg_b")
+                strings.insert(ae->locationOf(storage));
+        }
+    return strings.size() == 2 ? std::optional(strings) : std::nullopt;
 }
 
 void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
@@ -537,6 +606,63 @@ Interval AbsExtAPI::getStringLastByte(const CallICFGNode* call,
             width = Interval(Bound::finite(Rational(1)), Bound::plusInfinity());
     }
     return subtract(multiply(add(length, integerInterval(1)), width), integerInterval(1));
+}
+
+std::optional<s64_t> AbsExtAPI::checkedStrlenCap(const ValVar* value, const ICFGNode* node,
+                                                  const Interval& scannedLength)
+{
+    if (scannedLength.isBottom() || !scannedLength.lower().isFinite() ||
+            scannedLength.lower().value() < Rational(0) || !scannedLength.upper().isFinite())
+        return std::nullopt;
+    const AddressSet addresses = ae->getAddressSet(value, node);
+    if (!addresses.isFinite() || addresses.empty())
+        return std::nullopt;
+
+    std::optional<s64_t> cap;
+    for (Location location : addresses)
+    {
+        const auto* target = ae->objectAt(location);
+        if (!target || svfir->isNullOrBlkObj(target->getId()) || ae->isFreedMemory(location, node))
+            return std::nullopt;
+        const auto* object = svfir->getBaseObject(target->getId());
+        if (!object)
+            return std::nullopt;
+
+        std::int64_t offset = 0;
+        if (const auto* field = SVFUtil::dyn_cast<GepObjVar>(target))
+        {
+            // Approximated GEP fields may stand for several offsets. Check a
+            // direct constant projection of the base, with no earlier offset.
+            if (value->getInEdges().size() != 1)
+                return std::nullopt;
+            const auto* gep = SVFUtil::dyn_cast<GepStmt>(*value->getInEdges().begin());
+            if (!gep || !gep->isConstantOffset())
+                return std::nullopt;
+            const auto bases = ae->getAddressSet(gep->getRHSVar(), node);
+            const auto byteOffset = ae->getGepByteOffset(gep, true);
+            if (!bases.isSingleton() || ae->objectAt(*bases.begin()) != object ||
+                    !byteOffset.isSingleton() || !byteOffset.singletonValue().tryToInt64(offset) ||
+                    offset < 0 || field->getConstantFieldIdx() != offset)
+                return std::nullopt;
+        }
+        else if (target != object)
+            return std::nullopt;
+
+        u32_t extent = 0;
+        if (object->isConstantByteSize())
+            extent = object->getByteSizeOfObj();
+        else if (const auto* allocationNode = object->getICFGNode())
+            for (const auto* stmt : allocationNode->getSVFStmts())
+                if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt);
+                        address && address->getRHSVar() == object && !address->isHostedArgv())
+                    extent = ae->getAllocaInstByteSize(address).lowerBound;
+
+        const s64_t available = static_cast<s64_t>(extent) - offset - 1;
+        if (available < 0 || scannedLength.upper().value() > Rational(available))
+            return std::nullopt;
+        cap = cap ? std::max(*cap, available) : available;
+    }
+    return cap;
 }
 
 Interval AbsExtAPI::getStrlen(const ValVar* var, const ICFGNode* node)

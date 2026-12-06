@@ -237,7 +237,7 @@ public:
     // ---- GEP / Load-Store / Type Helpers ------------------------------
 
     SVF::Interval getGepElementIndex(const GepStmt* gep);
-    SVF::Interval getGepByteOffset(const GepStmt* gep);
+    SVF::Interval getGepByteOffset(const GepStmt* gep, bool preserveSignedRange = false);
     SVF::AddressSet getGepObjAddrs(
         const ValVar* pointer, const SVF::Interval& offset,
         const ICFGNode* node);
@@ -300,6 +300,8 @@ protected:
     /// Semi-sparse subclass scatters the narrowed ValVars on non-fixpoint.
     /// Relational proof that a GEP on a heap allocation stays below its
     /// symbolic size (Size(o) prototype); the Box engine has none.
+    virtual bool hostedArgvIndexBelowArgc(const GepStmt*, const AddrStmt*,
+                                         const ICFGNode*, bool strict);
     virtual bool relationalOffsetBelowSize(const GepStmt*, const AddrStmt*, const ICFGNode*)
     {
         return false;

@@ -27,6 +27,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/NumericalDomain.h"
@@ -39,6 +40,7 @@ namespace SVF
 class AbstractInterpretation;
 class CallICFGNode;
 class ICFGNode;
+class LoadStmt;
 
 /**
  * @class AbsExtAPI
@@ -91,6 +93,7 @@ public:
      * @brief Handles an external API call.
      * @param call Pointer to the call ICFG node.
      */
+    std::optional<SVF::AddressSet> hostedArgvContents(const LoadStmt* load);
     void handleExtAPI(const CallICFGNode* call);
 
     // --- Shared primitives used by string/memory handlers ---
@@ -101,6 +104,9 @@ public:
     /// Check if an interval length is usable (not bottom, not unbounded).
     static bool isValidLength(const SVF::Interval& len);
 
+    /// Return a capacity bound after checking the entire read.
+    std::optional<s64_t> checkedStrlenCap(const ValVar* value, const ICFGNode* node,
+                                         const SVF::Interval& scannedLength);
     /// Calculate the length of a null-terminated string in abstract state.
     SVF::Interval getStrlen(const ValVar* strValue,
                             const ICFGNode* node);

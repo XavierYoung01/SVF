@@ -26,8 +26,14 @@ const Option<bool> RelationalOptions::ClosureBooleans(
     "ae-closure-booleans", "Closure: also link i1 values", false);
 const Option<bool> RelationalOptions::AllocSize(
     "ae-alloc-size", "Size(o) prototype: heap allocation size operands as pack coordinates, checked at GEPs", false);
+const Option<bool> RelationalOptions::LibcValueModels(
+    "ae-libc-values", "Use hosted GNU libc startup and value models", false);
+const Option<bool> RelationalOptions::HostedArgv(
+    "ae-hosted-argv", "Model the hosted main argument vector and its extent", false);
+const Option<bool> RelationalOptions::GetoptBounds(
+    "ae-getopt-bounds", "Model optind for a hosted GNU getopt sequence", false);
 const Option<bool> RelationalOptions::StrlenBound(
-    "ae-strlen-bound", "strlen prototype: bound strlen(p) by size - offset - 1 and check each strlen read", false);
+    "ae-strlen-bound", "Check strlen reads and bound results on proved in-object reads", false);
 const Option<bool> RelationalOptions::IntegratedReuse(
     "ae-integrated-reuse", "Integrated mode: forced functions reuse pass-1 Box states; only affected components re-run", false);
 const Option<bool> RelationalOptions::DumpPacks(

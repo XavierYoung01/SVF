@@ -32,6 +32,7 @@
 #include "AE/Svfexe/AbstractInterpretation.h"
 
 #include "Graphs/PAG.h"
+#include "AE/Svfexe/RelationalOptions.h"
 #include "Util/CheckedInt64.h"
 #include "Util/Options.h"
 
@@ -176,7 +177,7 @@ SVF::Interval AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
     return result.isBottom() ? SVF::Interval::singleton(SVF::Rational()) : result;
 }
 
-SVF::Interval AbstractInterpretation::getGepByteOffset(const GepStmt* gep)
+SVF::Interval AbstractInterpretation::getGepByteOffset(const GepStmt* gep, bool preserveSignedRange)
 {
     const ICFGNode* node = gep->getICFGNode();
     if (gep->isConstantOffset())
@@ -203,6 +204,41 @@ SVF::Interval AbstractInterpretation::getGepByteOffset(const GepStmt* gep)
                 elementSize =
                     gep->getAccessPath().gepSrcPointeeType()->getByteSize();
 
+            if (preserveSignedRange)
+            {
+                const auto constant = gep->getAccessPath().constantIndex(variable);
+                Interval index = constant ? finiteInterval(*constant, *constant) :
+                    getInterval(variable, node);
+                const auto* integer = SVFUtil::dyn_cast<SVFIntegerType>(variable->getType());
+                const auto width = gep->getAccessPath().getIndexBitWidth();
+                if (!constant && width && integer)
+                {
+                    index = wrapIntegerInterval(index, std::min(width, integer->getBitWidth()), true);
+                    // A widened character index keeps the source-width range
+                    // even when the native interval for its load is Top.
+                    for (const ValVar* input = variable; input->getInEdges().size() == 1;)
+                    {
+                        const auto* copy = SVFUtil::dyn_cast<CopyStmt>(*input->getInEdges().begin());
+                        if (!copy || (copy->getCopyKind() != CopyStmt::SEXT &&
+                                      copy->getCopyKind() != CopyStmt::ZEXT))
+                            break;
+                        input = SVFUtil::cast<ValVar>(copy->getRHSVar());
+                        const auto* source = SVFUtil::dyn_cast<SVFIntegerType>(input->getType());
+                        const bool sign = copy->getCopyKind() == CopyStmt::SEXT;
+                        if (!source || source->getBitWidth() > width ||
+                                (!sign && source->getBitWidth() == width))
+                            break;
+                        index.meetWith(integerRange(source->getBitWidth(), sign));
+                        if (!sign)
+                            break;
+                    }
+                }
+                if (index.isBottom())
+                    return Interval::top();
+                const auto elementBytes = finiteInterval(elementSize, elementSize);
+                result = SVF::add(result, SVF::multiply(index, elementBytes));
+                continue;
+            }
             s64_t lower;
             s64_t upper;
             if (const auto constant = gep->getAccessPath().constantIndex(variable))
@@ -284,6 +320,20 @@ AbstractInterpretation::getAllocaInstByteSize(const AddrStmt* address)
     const BaseObjVar* base = svfir->getBaseObject(object->getId());
     if (!base)
         return {0, Options::MaxFieldLimit()};
+    if (address->isHostedArgv())
+    {
+        const auto argc = getInterval(address->getArrSize().front(), node);
+        const u64_t width = address->getLHSVar()->getType()->getByteSize();
+        const auto bytes = [width](s64_t count)
+        {
+            const u64_t slots = static_cast<u64_t>(std::max<s64_t>(0, count)) + 1;
+            return static_cast<u32_t>(std::min<u64_t>(
+                slots * width, std::numeric_limits<u32_t>::max()));
+        };
+        const auto maxArgc = std::numeric_limits<std::int32_t>::max();
+        return {bytes(std::clamp<s64_t>(finiteEndpoint(argc.lower(), 0), 0, maxArgc)),
+                bytes(std::clamp<s64_t>(finiteEndpoint(argc.upper(), maxArgc), 0, maxArgc))};
+    }
     if (base->isConstantByteSize())
     {
         const u32_t size = base->getByteSizeOfObj();
@@ -317,6 +367,46 @@ SVF::Interval AbstractInterpretation::unknownInterval(const SVFVar* var) const
     // The upstream Box interpreter uses mathematical intervals for unknown
     // numerical inputs. Machine-range guards belong to relational execution.
     return SVF::Interval::top();
+}
+
+bool AbstractInterpretation::hostedArgvIndexBelowArgc(
+        const GepStmt* gep, const AddrStmt* address, const ICFGNode* node, bool strict)
+{
+    const auto& path = gep->getAccessPath();
+    const auto& indices = gep->getOffsetVarAndGepTypePairVec();
+    if (indices.size() != 1 || !indices.front().first ||
+            !SVFUtil::isa<SVFPointerType>(indices.front().second) ||
+            !path.gepSrcPointeeType()->isPointerTy() || path.getIndexBitWidth() < 32)
+        return false;
+
+    const auto* index = indices.front().first;
+    const auto* argc = address->getArrSize().front();
+    const auto* copy = index->getInEdges().size() == 1 ?
+                       SVFUtil::dyn_cast<CopyStmt>(*index->getInEdges().begin()) : nullptr;
+    if (copy && copy->getCopyKind() == CopyStmt::SEXT)
+        index = SVFUtil::cast<ValVar>(copy->getRHSVar());
+    if (index == argc)
+        return !strict;
+
+    const auto constant = path.constantIndex(indices.front().first);
+    const auto* integer = SVFUtil::dyn_cast<SVFIntegerType>(index->getType());
+    if (!constant && !integer)
+        return false;
+    const Interval slot = constant ? finiteInterval(*constant, *constant) :
+        wrapIntegerInterval(getInterval(index, node),
+                            std::min(path.getIndexBitWidth(), integer->getBitWidth()), true);
+    const Interval count = getInterval(argc, node);
+    if (!strict && RelationalOptions::GetoptBounds() &&
+            node->getFun() == address->getICFGNode()->getFun() && index->getInEdges().size() == 1)
+        if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(*index->getInEdges().begin());
+                load && load->isGetoptOptind())
+            return true;
+    if (slot.isBottom() || count.isBottom() || !slot.lower().isFinite() ||
+            slot.lower().value() < Rational(0) || !slot.upper().isFinite())
+        return false;
+    const auto lower = count.lower().isFinite() ?
+                       std::max(count.lower().value(), Rational(0)) : Rational(0);
+    return strict ? slot.upper().value() < lower : slot.upper().value() <= lower;
 }
 
 const SVF::AbstractDomain& AbstractInterpretation::

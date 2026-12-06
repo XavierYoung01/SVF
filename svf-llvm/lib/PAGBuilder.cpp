@@ -1099,7 +1099,14 @@ void PAGBuilder::visitAllocaInst(AllocaInst &inst)
 
     NodeID src = getObjectNode(&inst);
 
-    addAddrWithStackArraySz(src, dst, inst);
+    auto* address = addAddrWithStackArraySz(src, dst, inst);
+    if (inst.getMetadata("svf.hosted.argv"))
+    {
+        std::optional<u32_t> firstUntouched;
+        if (const auto* metadata = inst.getMetadata("svf.hosted.argv.first_untouched"))
+            firstUntouched = llvm::mdconst::extract<llvm::ConstantInt>(metadata->getOperand(0))->getZExtValue();
+        address->markHostedArgv(firstUntouched);
+    }
 
 }
 
@@ -1144,7 +1151,9 @@ void PAGBuilder::visitLoadInst(LoadInst &inst)
     if (NodeID fieldZero = getDirectAccessFieldZeroValVar(inst.getPointerOperand(), loadedTy))
         src = fieldZero;
 
-    addLoadEdge(src, dst);
+    if (auto* load = addLoadEdge(src, dst))
+        if (inst.getMetadata("svf.libc.optind"))
+            load->markGetoptOptind();
 }
 
 /*!

@@ -30,8 +30,13 @@
  */
 
 #include <queue>
+#include <limits>
+#include <optional>
 #include <algorithm>
 #include "Util/SVFUtil.h"
+#include "AE/Svfexe/RelationalOptions.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "SVF-LLVM/BasicTypes.h"
 #include "SVF-LLVM/LLVMUtil.h"
 #include "SVF-LLVM/CppUtil.h"
@@ -160,6 +165,356 @@ void LLVMModuleSet::buildSymbolTable() const
         (endSymInfoTime - startSymInfoTime) / TIMEINTERVAL;
 }
 
+namespace
+{
+
+llvm::GlobalVariable* externalStorage(llvm::Module& module, llvm::Type* type,
+                                      llvm::StringRef name,
+                                      llvm::GlobalVariable* before = nullptr)
+{
+    return new llvm::GlobalVariable(module, type, false,
+                                    llvm::GlobalValue::ExternalLinkage,
+                                    nullptr, name, before);
+}
+
+void installLibcValueModels(llvm::Module& module)
+{
+    const llvm::Triple triple = LLVMUtil::getTargetTriple(&module);
+    if (!triple.isOSLinux() || !triple.isGNUEnvironment())
+        return;
+
+    auto* pointer = llvm::PointerType::getUnqual(module.getContext());
+    for (const auto& stream : {std::pair{"stdin", "_IO_2_1_stdin_"},
+                               std::pair{"stdout", "_IO_2_1_stdout_"},
+                               std::pair{"stderr", "_IO_2_1_stderr_"}})
+    {
+        auto* slot = module.getGlobalVariable(stream.first);
+        if (!slot || !slot->isDeclaration() || slot->getValueType() != pointer)
+            continue;
+        auto* object = module.getNamedGlobal(stream.second);
+        if (!object)
+            object = externalStorage(module, llvm::Type::getInt8Ty(module.getContext()),
+                                     stream.second, slot);
+        slot->setInitializer(object);
+    }
+
+    auto* errorLocation = module.getFunction("__errno_location");
+    if (errorLocation && errorLocation->isDeclaration() && !errorLocation->isVarArg() &&
+            errorLocation->arg_empty() && errorLocation->getReturnType() == pointer)
+    {
+        auto* storage = externalStorage(module, llvm::Type::getInt32Ty(module.getContext()),
+                                        "__svf_libc_errno");
+        storage->setThreadLocal(true);
+        llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module.getContext(), "entry",
+                                  errorLocation));
+        builder.CreateRet(storage);
+    }
+
+    auto* ctype = module.getFunction("__ctype_b_loc");
+    const auto localeCanChange = [&]
+    {
+        for (const auto name : {"setlocale", "uselocale", "freelocale", "__freelocale"})
+            if (const auto* function = module.getNamedValue(name); function && !function->use_empty())
+                return true;
+        return false;
+    };
+    if (ctype && ctype->isDeclaration() && !ctype->isVarArg() && ctype->arg_empty() &&
+            ctype->getReturnType() == pointer && !localeCanChange())
+    {
+        auto* tableType = llvm::ArrayType::get(llvm::Type::getInt16Ty(module.getContext()), 384);
+        auto* slots = new llvm::GlobalVariable(module, pointer, false,
+                      llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(pointer), "__svf_libc_ctype_slot");
+        slots->setThreadLocal(true);
+        auto* tableA = externalStorage(module, tableType, "__svf_libc_ctype_table_a");
+        auto* tableB = externalStorage(module, tableType, "__svf_libc_ctype_table_b");
+        auto* tableModel = llvm::MDNode::get(module.getContext(), {});
+        tableA->setMetadata("svf.libc.ctype.table", tableModel);
+        tableB->setMetadata("svf.libc.ctype.table", tableModel);
+        auto* byte = llvm::Type::getInt8Ty(module.getContext());
+        auto* choice = externalStorage(module, byte, "__svf_libc_ctype_choice");
+        llvm::IRBuilder<> builder(llvm::BasicBlock::Create(module.getContext(), "entry", ctype));
+        const auto biased = [&](llvm::Value* table)
+        {
+            return builder.Insert(llvm::GetElementPtrInst::Create(
+                tableType, table, {builder.getInt32(0), builder.getInt32(128)}));
+        };
+        auto* first = biased(tableA);
+        auto* second = biased(tableB);
+        auto* pickFirst = builder.CreateICmpEQ(builder.CreateLoad(byte, choice), builder.getInt8(0));
+        builder.CreateStore(builder.CreateSelect(pickFirst, first, second), slots);
+        builder.CreateRet(slots);
+    }
+
+    for (const auto& name : {"gettext", "ngettext"})
+    {
+        auto* lookup = module.getFunction(name);
+        const bool plural = llvm::StringRef(name) == "ngettext";
+        if (!lookup || !lookup->isDeclaration() || lookup->isVarArg() ||
+                lookup->arg_size() != (plural ? 3 : 1) ||
+                lookup->getReturnType() != pointer ||
+                lookup->getArg(0)->getType() != pointer ||
+                (plural && (lookup->getArg(1)->getType() != pointer ||
+                            !lookup->getArg(2)->getType()->isIntegerTy())))
+            continue;
+        auto& context = module.getContext();
+        auto* byte = llvm::Type::getInt8Ty(context);
+        // Two representatives keep a translated result from being treated as
+        // one exact pointer across lookups. No catalog bytes are modeled.
+        auto* first = externalStorage(module, byte, "__svf_libc_translation_a");
+        auto* second = externalStorage(module, byte, "__svf_libc_translation_b");
+        auto* choice = externalStorage(module, byte, "__svf_libc_translation_choice");
+        llvm::IRBuilder<> builder(llvm::BasicBlock::Create(context, "entry", lookup));
+        auto* unknown = builder.CreateLoad(byte, choice);
+        auto* translation = builder.CreateSelect(
+                                builder.CreateICmpSLT(unknown, builder.getInt8(0)), first, second);
+        auto* msgid = lookup->getArg(0);
+        llvm::Value* fallback = msgid;
+        if (plural)
+            fallback = builder.CreateSelect(
+                builder.CreateICmpEQ(lookup->getArg(2),
+                llvm::ConstantInt::get(lookup->getArg(2)->getType(), 1)),
+                msgid, lookup->getArg(1));
+        auto* result = builder.CreateSelect(
+                           builder.CreateICmpEQ(unknown, builder.getInt8(0)), fallback, translation);
+        auto* null = llvm::ConstantPointerNull::get(pointer);
+        builder.CreateRet(builder.CreateSelect(builder.CreateICmpEQ(msgid, null), null, result));
+    }
+}
+
+bool findArgvWrites(llvm::Value* value, std::optional<uint32_t> slot,
+                    uint32_t& firstUntouched, llvm::SmallPtrSetImpl<llvm::Value*>& seen)
+{
+    if (!seen.insert(value).second)
+        return true;
+    for (llvm::User* user : value->users())
+    {
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user))
+        {
+            if (load->getPointerOperand() != value)
+                return false;
+        }
+        else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
+        {
+            if (!slot || store->getPointerOperand() != value ||
+                    store->getValueOperand() == value ||
+                    store->getValueOperand()->getType() != value->getType())
+                return false;
+            firstUntouched = std::max(firstUntouched, *slot + 1);
+        }
+        else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user))
+        {
+            std::optional<uint32_t> derived;
+            if (slot && gep->getNumIndices() == 1 && gep->getSourceElementType() == value->getType())
+                if (const auto* index = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+                        index && !index->isNegative() && index->getValue().getActiveBits() < 31)
+                {
+                    const uint64_t offset = *slot + index->getZExtValue();
+                    if (offset < std::numeric_limits<uint32_t>::max())
+                        derived = static_cast<uint32_t>(offset);
+                }
+            if (!findArgvWrites(gep, derived, firstUntouched, seen))
+                return false;
+        }
+        else if (llvm::isa<llvm::BitCastInst>(user))
+        {
+            if (!findArgvWrites(user, slot, firstUntouched, seen))
+                return false;
+        }
+        else
+            return false;
+    }
+    return true;
+}
+
+bool dominatedByPositiveArgc(llvm::Function& main, const llvm::Argument* argc,
+                             const llvm::LoadInst* load, const llvm::DominatorTree& dom)
+{
+    for (const auto& block : main)
+    {
+        const auto* branch = llvm::dyn_cast<llvm::BranchInst>(block.getTerminator());
+        if (!branch || !branch->isConditional())
+            continue;
+        const auto* comparison = llvm::dyn_cast<llvm::ICmpInst>(branch->getCondition());
+        if (!comparison)
+            continue;
+        auto predicate = comparison->getPredicate();
+        const llvm::Value* constant = comparison->getOperand(1);
+        if (comparison->getOperand(0) != argc)
+        {
+            if (comparison->getOperand(1) != argc)
+                continue;
+            predicate = comparison->getSwappedPredicate();
+            constant = comparison->getOperand(0);
+        }
+        const auto* bound = llvm::dyn_cast<llvm::ConstantInt>(constant);
+        if (!bound)
+            continue;
+        const bool positiveTrue = (bound->isZero() && (predicate == llvm::CmpInst::ICMP_SGT ||
+                                    predicate == llvm::CmpInst::ICMP_NE)) ||
+                                  (bound->isOne() && predicate == llvm::CmpInst::ICMP_SGE);
+        const bool positiveFalse = (bound->isZero() && (predicate == llvm::CmpInst::ICMP_SLE ||
+                                     predicate == llvm::CmpInst::ICMP_EQ)) ||
+                                   (bound->isOne() && predicate == llvm::CmpInst::ICMP_SLT);
+        if ((positiveTrue || positiveFalse) && dom.dominates(
+                llvm::BasicBlockEdge(&block, branch->getSuccessor(positiveFalse)), load->getParent()))
+            return true;
+    }
+    return false;
+}
+
+void installGetoptBounds(llvm::Module& module, llvm::Function& main,
+                         llvm::Argument* argc, llvm::Value* argv)
+{
+    const llvm::Triple triple = LLVMUtil::getTargetTriple(&module);
+    if (!triple.isOSLinux() || !triple.isGNUEnvironment())
+        return;
+    auto* optind = module.getGlobalVariable("optind");
+    auto* getopt = module.getFunction("getopt");
+    if (!optind || !optind->isDeclaration() || !optind->getValueType()->isIntegerTy(32) ||
+            !getopt || !getopt->isDeclaration() || getopt->use_empty())
+        return;
+
+    // Other parser entry points share glibc's private parser state.
+    for (const auto name : {"getopt_long", "getopt_long_only", "__posix_getopt"})
+        if (const auto* other = module.getNamedValue(name); other && !other->use_empty())
+            return;
+
+    bool zeroReset = false;
+    llvm::SmallVector<llvm::LoadInst*, 8> reads;
+    for (auto* user : optind->users())
+    {
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user);
+                load && load->getPointerOperand() == optind)
+        {
+            reads.push_back(load);
+            continue;
+        }
+        const auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+        const auto* reset = store ? llvm::dyn_cast<llvm::ConstantInt>(store->getValueOperand()) : nullptr;
+        if (!store || store->getPointerOperand() != optind || !reset ||
+                (!reset->isZero() && !reset->isOne()))
+            return;
+        zeroReset |= reset->isZero();
+    }
+
+    llvm::SmallVector<llvm::CallInst*, 4> calls;
+    for (auto* user : getopt->users())
+    {
+        auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+        if (!call || call->getCalledFunction() != getopt || call->getFunction() != &main ||
+                call->isTailCall() || call->arg_size() != 3 ||
+                call->getArgOperand(0) != argc || call->getArgOperand(1) != argv)
+            return;
+        calls.push_back(call);
+    }
+    if (calls.empty())
+        return;
+
+    auto& context = module.getContext();
+    if (!zeroReset)
+    {
+        llvm::DominatorTree dom(main);
+        for (auto* load : reads)
+            if (load->getFunction() == &main && dominatedByPositiveArgc(main, argc, load, dom) &&
+                    std::any_of(calls.begin(), calls.end(),
+                        [&](const auto* call) { return dom.dominates(call, load); }))
+                load->setMetadata("svf.libc.optind", llvm::MDNode::get(context, {}));
+    }
+    auto* type = llvm::Type::getInt32Ty(context);
+    optind->setInitializer(llvm::ConstantInt::get(type, 1));
+    auto* unknown = externalStorage(module, type, "__svf_libc_optind_choice");
+    for (auto* call : calls)
+    {
+        auto* original = call->getParent();
+        auto* resume = original->splitBasicBlock(call->getNextNode(), "getopt.resume");
+        original->getTerminator()->eraseFromParent();
+        auto* lower = llvm::BasicBlock::Create(context, "getopt.lower", &main, resume);
+        auto* upper = llvm::BasicBlock::Create(context, "getopt.upper", &main, resume);
+        auto* clamp = llvm::BasicBlock::Create(context, "getopt.clamp", &main, resume);
+        auto* store = llvm::BasicBlock::Create(context, "getopt.store", &main, resume);
+
+        llvm::IRBuilder<> builder(original);
+        builder.CreateCondBr(builder.CreateICmpSGE(argc, builder.getInt32(1)), lower, resume);
+        builder.SetInsertPoint(lower);
+        auto* raw = builder.CreateLoad(type, unknown);
+        auto* atLeastOne = builder.CreateSelect(builder.CreateICmpSGE(raw, builder.getInt32(1)),
+                                                raw, builder.getInt32(1));
+        builder.CreateBr(upper);
+        builder.SetInsertPoint(upper);
+        builder.CreateCondBr(builder.CreateICmpSLE(atLeastOne, argc), store, clamp);
+        builder.SetInsertPoint(clamp);
+        builder.CreateBr(store);
+        builder.SetInsertPoint(store);
+        auto* next = builder.CreatePHI(type, 2);
+        next->addIncoming(atLeastOne, upper);
+        next->addIncoming(argc, clamp);
+        builder.CreateStore(next, optind);
+        builder.CreateBr(resume);
+    }
+}
+
+void installHostedArgv(llvm::Module& module)
+{
+    auto* main = module.getFunction("main");
+    if (!main || main->isDeclaration() || !main->use_empty() ||
+            main->isVarArg() || main->arg_size() < 2 || main->arg_size() > 3 ||
+            !main->getReturnType()->isIntegerTy(32) ||
+            !main->getArg(0)->getType()->isIntegerTy(32) ||
+            !main->getArg(1)->getType()->isPointerTy())
+        return;
+
+    auto* argc = main->getArg(0);
+    auto* argv = main->getArg(1);
+    // Canonicalize the two entry arguments when an unoptimized input spills
+    // them exactly once into a local. Preserve other local variables and guards.
+    llvm::SmallVector<llvm::AllocaInst*, 2> spills;
+    for (auto& instruction : main->getEntryBlock())
+    {
+        auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+        if (!slot || !llvm::isAllocaPromotable(slot))
+            continue;
+        const llvm::StoreInst* initializer = nullptr;
+        bool multipleStores = false;
+        for (auto* user : slot->users())
+            if (const auto* store = llvm::dyn_cast<llvm::StoreInst>(user))
+            {
+                multipleStores |= initializer != nullptr;
+                initializer = store;
+            }
+        if (!multipleStores && initializer &&
+                (initializer->getValueOperand() == argc || initializer->getValueOperand() == argv))
+            spills.push_back(slot);
+    }
+    if (!spills.empty())
+    {
+        llvm::DominatorTree dom(*main);
+        llvm::PromoteMemToReg(spills, dom);
+    }
+
+    llvm::SmallPtrSet<llvm::Value*, 16> seen;
+    uint32_t firstUntouched = 0;
+    const bool writesKnown = findArgvWrites(argv, 0, firstUntouched, seen);
+    llvm::IRBuilder<> builder(&*main->getEntryBlock().getFirstInsertionPt());
+    auto* vector = builder.CreateAlloca(argv->getType(), argc, "__svf_hosted_argv");
+    // Keep argc as the symbolic extent operand. AE interprets this allocation
+    // as argc + 1 pointer slots, including the sentinel.
+    vector->setMetadata("svf.hosted.argv", llvm::MDNode::get(module.getContext(), {}));
+    if (writesKnown && !module.getNamedValue("__svf_hosted_arg_a") &&
+            !module.getNamedValue("__svf_hosted_arg_b"))
+    {
+        vector->setMetadata("svf.hosted.argv.first_untouched", llvm::MDNode::get(
+            module.getContext(), llvm::ConstantAsMetadata::get(builder.getInt32(firstUntouched))));
+        auto* unknownString = llvm::ArrayType::get(builder.getInt8Ty(), 0);
+        externalStorage(module, unknownString, "__svf_hosted_arg_a");
+        externalStorage(module, unknownString, "__svf_hosted_arg_b");
+    }
+    argv->replaceAllUsesWith(vector);
+    if (RelationalOptions::GetoptBounds())
+        installGetoptBounds(module, *main, argc, vector);
+}
+
+} // namespace
+
 void LLVMModuleSet::build()
 {
     if (!empty())
@@ -171,6 +526,16 @@ void LLVMModuleSet::build()
     if(preProcessed==false)
         prePassSchedule();
 
+    if (modules.size() == 2)
+        for (Module& module : modules)
+        {
+            if (module.getName().str() == ExtAPI::getExtAPI()->getExtBcPath())
+                continue;
+            if (RelationalOptions::LibcValueModels())
+                installLibcValueModels(module);
+            if (RelationalOptions::HostedArgv())
+                installHostedArgv(module);
+        }
     buildFunToFunMap();
     buildGlobalDefToRepMap();
 
