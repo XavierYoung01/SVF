@@ -143,7 +143,10 @@ public:
 private:
     // The transfer and detector have no intervening writes to the inspected
     // Box memory, argument value, or object lifetimes. Reset on every call.
-    std::optional<std::pair<const CallICFGNode*, Interval>> lastStrlenRead_;
+    using StrlenRead = std::optional<std::pair<const CallICFGNode*, Interval>>;
+    StrlenRead lastStrlenRead_;
+    /// lastStrlenRead_, or this thread's slot during a parallel phase.
+    StrlenRead& lastStrlenRead();
     u32_t getStringElementSize(const ValVar* var, const ICFGNode* node);
     Location getStringField(const ObjVar& object, u32_t index);
     Interval getStrncatLength(const CallICFGNode* call);

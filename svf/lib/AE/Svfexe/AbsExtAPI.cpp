@@ -35,6 +35,7 @@
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "Graphs/PAG.h"
 #include "Util/Options.h"
+#include "AE/Svfexe/ParallelRuntime.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -251,7 +252,7 @@ void AbsExtAPI::initExtFunMap()
         const SVFVar* retVar = callNode->getRetICFGNode()->getActualRet();
         Interval length = getStrlen(callNode->getArgument(0), callNode);
         if (callNode->getCalledFunction()->getName() == "strlen")
-            lastStrlenRead_.emplace(callNode, length);
+            lastStrlenRead().emplace(callNode, length);
         if (RelationalOptions::StrlenBound() && callNode->getCalledFunction()->getName() == "strlen")
             if (const auto cap = checkedStrlenCap(callNode->getArgument(0), callNode, length))
                 length.meetWith(Interval::closed(Rational(0), Rational(*cap)));
@@ -470,7 +471,7 @@ AbsExtAPI::ExtAPIType AbsExtAPI::classifyMemoryTransfer(const FunObjVar* fun)
 
 void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
 {
-    lastStrlenRead_.reset();
+    lastStrlenRead().reset();
     const FunObjVar* fun = call->getCalledFunction();
     assert(fun && "FunObjVar* is nullptr");
     const ExtAPIType extType = classifyMemoryTransfer(fun);
@@ -633,8 +634,26 @@ std::optional<s64_t> AbsExtAPI::checkedStrlenCap(const ValVar* value, const ICFG
     return cap;
 }
 
+AbsExtAPI::StrlenRead& AbsExtAPI::lastStrlenRead()
+{
+    // In a parallel phase the transfer and the detector of one visit run in
+    // the same event on one thread, with no other event in between.
+    if (par::active())
+    {
+        thread_local std::pair<const AbsExtAPI*, StrlenRead> slot{nullptr, std::nullopt};
+        if (slot.first != this)
+        {
+            slot.first = this;
+            slot.second.reset();
+        }
+        return slot.second;
+    }
+    return lastStrlenRead_;
+}
+
 Interval AbsExtAPI::strlenReadLength(const CallICFGNode* call)
 {
+    const StrlenRead& lastStrlenRead_ = lastStrlenRead();
     if (lastStrlenRead_ && lastStrlenRead_->first == call)
     {
         if (std::getenv("AE_VERIFY_STRLEN_SCAN") &&

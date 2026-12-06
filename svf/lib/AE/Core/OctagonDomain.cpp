@@ -22,11 +22,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "AE/Core/OctagonDomain.h"
+#include "AE/Svfexe/ParallelRuntime.h"
 #include "AE/Core/BoxDomain.h"
 
 #include <cstdlib>
 #include <cassert>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -64,9 +67,32 @@ public:
     using Version = std::uint64_t;
     struct ClosureCache
     {
-        Version version;
+        Version version = 0;
         unsigned policy = 0;
         std::unique_ptr<const OctagonStorage> closed;
+        /// Guards the one fill of closed during a parallel phase (T1, Room #1189).
+        std::mutex mutex;
+    };
+    /// The cache pointer. During a parallel phase a published storage is
+    /// copied and read by several threads, so copies load it atomically and
+    /// a missing entry is installed with a compare-and-swap.
+    struct SharedClosure
+    {
+        std::shared_ptr<ClosureCache> ptr;
+        SharedClosure() = default;
+        SharedClosure(const SharedClosure& other) : ptr(load(other)) {}
+        SharedClosure& operator=(const SharedClosure& other)
+        {
+            if (this != &other)
+                ptr = load(other);
+            return *this;
+        }
+        SharedClosure(SharedClosure&&) noexcept = default;
+        SharedClosure& operator=(SharedClosure&&) noexcept = default;
+        static std::shared_ptr<ClosureCache> load(const SharedClosure& other)
+        {
+            return par::active() ? std::atomic_load(&other.ptr) : other.ptr;
+        }
     };
 
     struct ScratchMatrixTag
@@ -109,7 +135,7 @@ public:
             closureCache();
         auto result = std::make_unique<OctagonStorage>(*this);
         if (!shareClosure)
-            result->closureCache_.reset();
+            result->closureCache_.ptr.reset();
         if (kind_ == OctagonStorageKind::ComponentDense &&
                 !componentCopyOnWrite)
             for (Component& component : result->components_)
@@ -120,9 +146,29 @@ public:
 
     ClosureCache& closureCache() const
     {
-        if (!closureCache_ || closureCache_->version != version_)
-            closureCache_ = std::make_shared<ClosureCache>(ClosureCache{version_, 0, nullptr});
-        return *closureCache_;
+        auto fresh = [this]
+        {
+            auto cache = std::make_shared<ClosureCache>();
+            cache->version = version_;
+            return cache;
+        };
+        std::shared_ptr<ClosureCache>& slot = closureCache_.ptr;
+        if (!par::active())
+        {
+            if (!slot || slot->version != version_)
+                slot = fresh();
+            return *slot;
+        }
+        // A published storage never changes its version, so its entry is
+        // installed once; the slot keeps the returned entry alive.
+        auto current = std::atomic_load(&slot);
+        while (!current || current->version != version_)
+        {
+            auto created = fresh();
+            if (std::atomic_compare_exchange_strong(&slot, &current, created))
+                current = std::move(created);
+        }
+        return *current;
     }
 
     void setBottom(bool value)
@@ -588,12 +634,12 @@ private:
     {
         ++version_;
         // A peer with the old matrix can still use the old cache entry.
-        if (closureCache_)
-            closureCache_.reset();
+        if (closureCache_.ptr)
+            closureCache_.ptr.reset();
     }
 
     Version version_ = 0;
-    mutable std::shared_ptr<ClosureCache> closureCache_;
+    mutable SharedClosure closureCache_;
 
     struct Component
     {
@@ -797,6 +843,8 @@ private:
         if (component.matrix.use_count() != 1)
             component.matrix =
                 std::make_shared<std::vector<Bound>>(*component.matrix);
+        // D4: a use count of 1 seen after another thread released its copy.
+        std::atomic_thread_fence(std::memory_order_acquire);
     }
 
     static std::vector<NumericKind> extractVariableKinds(
@@ -2655,6 +2703,9 @@ private:
         // The original matrix is still needed by widening. A normalized
         // read must leave it intact, including any absent constraints.
         auto& cache = state.closureCache();
+        std::unique_lock<std::mutex> lock(cache.mutex, std::defer_lock);
+        if (par::active())
+            lock.lock();
         const unsigned policy = (options_.strongClosure ? 1 : 0) |
                                 (options_.integerTightening ? 2 : 0);
         if (cache.closed && cache.policy == policy)
