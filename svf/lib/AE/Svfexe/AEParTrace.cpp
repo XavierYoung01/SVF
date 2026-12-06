@@ -183,6 +183,7 @@ struct Trace
     // AE_PAR_DUMP=<file>: every event with all its dependences (small programs).
     const char* dumpPath = std::getenv("AE_PAR_DUMP");
     bool path = std::getenv("AE_PAR_PATH") != nullptr || dumpPath != nullptr;
+    bool dumpHidden = std::getenv("AE_PAR_DUMP_HIDDEN") != nullptr;
     struct Dep
     {
         std::uint32_t event;
@@ -457,6 +458,11 @@ struct Trace
         if (!visible(id, l))
         {
             ++(data ? hiddenReads : hiddenControlReads);
+            // AE_PAR_DUMP_HIDDEN: also dump these reads (edge 5 data, 6 control),
+            // so a model can keep one state per node (the warm start) while the
+            // D and C spans stay per activation.
+            if (dumpPath && dumpHidden)
+                addDep(l.event, static_cast<std::uint8_t>((data ? 5 : 6) | (cls << 4)), detail);
             return;
         }
         if (dumpPath)
