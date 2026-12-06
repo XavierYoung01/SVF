@@ -213,6 +213,8 @@ SVF::Interval AbstractInterpretation::getGepByteOffset(const GepStmt* gep, bool 
                 const auto width = gep->getAccessPath().getIndexBitWidth();
                 if (!constant && width && integer)
                 {
+                    if (index.isBottom())
+                        index = Interval::top();
                     index = wrapIntegerInterval(index, std::min(width, integer->getBitWidth()), true);
                     // A widened character index keeps the source-width range
                     // even when the native interval for its load is Top.
