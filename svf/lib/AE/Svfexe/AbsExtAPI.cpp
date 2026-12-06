@@ -27,6 +27,7 @@
 //
 //
 #include "AE/Svfexe/AbsExtAPI.h"
+#include "AE/Svfexe/AEParTrace.h"
 #include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/RelationalOptions.h"
 #include "AE/Svfexe/AEDetector.h"
@@ -641,6 +642,8 @@ Interval AbsExtAPI::getStrlen(const ValVar* var, const ICFGNode* node)
     if (!targets.isFinite() || targets.empty())
         return unknown;
 
+    // Units: one field read; groups: one target string.
+    partrace::RegionScope traceRegion(partrace::Strlen);
     Interval result = Interval::bottom();
     for (Location target : targets)
     {
@@ -656,6 +659,7 @@ Interval AbsExtAPI::getStrlen(const ValVar* var, const ICFGNode* node)
         std::optional<u32_t> terminator;
         for (u32_t index = 0; index < Options::MaxFieldLimit(); ++index)
         {
+            partrace::UnitScope traceUnit(object->getId());
             const Location field = getStringField(*object, index);
             if (field.isNull())
                 break;
