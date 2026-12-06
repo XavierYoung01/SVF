@@ -775,7 +775,7 @@ const AddrStmt* AbstractInterpretation::hostedArgvAllocation(const ObjVar* objec
 {
     if (!RelationalOptions::HostedArgv() || !object)
         return nullptr;
-    const auto* base = svfir->getBaseObject(object->getId());
+    const auto* base = staticMemoryCell(*object).base;
     if (!base || !base->getICFGNode())
         return nullptr;
     for (const auto* stmt : base->getICFGNode()->getSVFStmts())
@@ -967,11 +967,13 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
 bool AbstractInterpretation::canStrongStore(
     const SVF::AddressSet& pointees, const ObjVar& object, const State& state)
 {
-    const BaseObjVar* base = svfir->getBaseObject(object.getId());
+    if (!pointees.isSingleton())
+        return false;
+    const BaseObjVar* base = staticMemoryCell(object).base;
     {
         const NodeID id = object.getId();
         const auto* pta = preAnalysis->getPointerAnalysis();
-        return pointees.isSingleton() && base && !svfir->isNullOrBlkObj(id) &&
+        return base && !svfir->isNullOrBlkObj(id) &&
                !pta->isHeapMemObj(id) && !base->isFieldInsensitive() &&
                !hostedArgvAllocation(base) &&
                !pta->isLocalVarInRecursiveFun(id) &&
@@ -1065,37 +1067,58 @@ void AbstractInterpretation::inferHeapCellTypes()
     }
 }
 
+AbstractInterpretation::StaticMemoryCell&
+AbstractInterpretation::staticMemoryCell(const ObjVar& object) const
+{
+    auto entry = staticMemoryCells_.find(&object);
+    if (entry != staticMemoryCells_.end())
+        return entry->second;
+
+    const BaseObjVar* base = svfir->getBaseObject(object.getId());
+    const auto heap = heapCellTypes_.find(base->getId());
+    const auto layout = heapRecordLayouts_.find(base->getId());
+    const SVFType* boxType = nullptr;
+    if (layout == heapRecordLayouts_.end() || !layout->second)
+        boxType = SVFIRAdapter::memoryCellType(object);
+    else
+    {
+        const auto* field = SVFUtil::dyn_cast<GepObjVar>(&object);
+        const auto index = field ? static_cast<size_t>(field->getConstantFieldIdx()) : 0;
+        const auto* info = layout->second->getTypeInfo();
+        const auto& fields = Options::ModelArrays() ? info->getFlattenElementTypes()
+                             : info->getFlattenFieldTypes();
+        if (index < fields.size())
+            boxType = fields[index];
+    }
+    return staticMemoryCells_.emplace(&object, StaticMemoryCell{
+        base, heap != heapCellTypes_.end() ? heap->second : nullptr, boxType}).first->second;
+}
+
 const SVFType* AbstractInterpretation::inferredHeapCellType(const ObjVar& object) const
 {
-    const BaseObjVar* base = svfir->getBaseObject(object.getId());
-    auto found = heapCellTypes_.find(base->getId());
-    return found != heapCellTypes_.end() ? found->second : nullptr;
+    return staticMemoryCell(object).heapType;
 }
 
 const SVFType* AbstractInterpretation::boxMemoryCellType(const ObjVar& object) const
 {
-    const BaseObjVar* base = svfir->getBaseObject(object.getId());
-    const auto layout = heapRecordLayouts_.find(base->getId());
-    if (layout == heapRecordLayouts_.end() || !layout->second)
-        return SVFIRAdapter::memoryCellType(object);
-    const auto* field = SVFUtil::dyn_cast<GepObjVar>(&object);
-    const auto index = field ? static_cast<size_t>(field->getConstantFieldIdx()) : 0;
-    const auto* info = layout->second->getTypeInfo();
-    const auto& fields = Options::ModelArrays() ? info->getFlattenElementTypes()
-                         : info->getFlattenFieldTypes();
-    return index < fields.size() ? fields[index] : nullptr;
+    return staticMemoryCell(object).boxType;
 }
 
 const SVFType* AbstractInterpretation::accessCellType(const ObjVar& object,
         const SVFType* access, u64_t alignment) const
 {
-    const SVFType* type = inferredHeapCellType(object);
-    // Alignment rules out partial overlap between same-width accesses to
-    // different slots even when the heap model summarizes the slots.
-    if (!type)
-        return boxMemoryCellType(object);
-    return access && alignment >= access->getByteSize() &&
-           (!access->isPointerTy() || access == type) ? type : nullptr;
+    auto& cell = staticMemoryCell(object);
+    if (!cell.hasAccess || cell.access != access || cell.alignment != alignment)
+    {
+        // An aligned heap slot can use the inferred stored type.
+        cell.accessType = !cell.heapType ? cell.boxType :
+            (access && alignment >= access->getByteSize() &&
+             (!access->isPointerTy() || access == cell.heapType) ? cell.heapType : nullptr);
+        cell.access = access;
+        cell.alignment = alignment;
+        cell.hasAccess = true;
+    }
+    return cell.accessType;
 }
 
 NodeBS AbstractInterpretation::overlappingStoreCells(
@@ -1107,7 +1130,7 @@ NodeBS AbstractInterpretation::overlappingStoreCells(
         return {};
     // There is no byte-span index for these field IDs. Include the whole base
     // when the starting cell cannot contain the write.
-    const BaseObjVar* base = svfir->getBaseObject(object.getId());
+    const BaseObjVar* base = staticMemoryCell(object).base;
     NodeBS fields = svfir->getAllFieldsObjVars(base);
     fields.set(base->getId());
     fields.set(object.getId());
@@ -1254,11 +1277,20 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
     const SVF::AddressSet pointees = getAddressSet(pointer, node);
     NodeBS weakened;
     NodeBS writtenHeapCells;
+    // Normalize the same input at most once per coordinate type.
+    std::vector<std::pair<Variable, State>> storedValues;
     const auto weakStore = [&](Variable content)
     {
-        State written = topState();
-        assignMemoryValue(written, content, interval, addresses);
-        denseState.joinValueFrom(content, written, content);
+        auto source = std::find_if(storedValues.begin(), storedValues.end(), [&](const auto& value)
+        {
+            return value.first.type() == content.type();
+        });
+        if (source == storedValues.end())
+        {
+            source = storedValues.emplace(storedValues.end(), content, topState());
+            assignMemoryValue(source->second, content, interval, addresses);
+        }
+        denseState.joinValueFrom(content, source->second, source->first);
     };
     auto write = [&](SVF::Location location)
     {
@@ -1268,13 +1300,14 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         if (!object || svfir->isNullOrBlkObj(object->getId()))
             return;
         const SVF::Variable content = memoryVariable(*object, denseState);
+        const auto& cellInfo = staticMemoryCell(*object);
         const SVFType* cellType = accessCellType(*object, accessType, alignment);
-        if (inferredHeapCellType(*object))
+        if (cellInfo.heapType)
         {
             // The scalar allocation has no byte partition for its modeled
             // slots. Update each representative that may alias the write.
             const bool exact = SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType);
-            const auto* base = svfir->getBaseObject(object->getId());
+            const auto* base = cellInfo.base;
             NodeBS aliases = svfir->getAllFieldsObjVars(base);
             aliases.set(base->getId());
             for (NodeID id : aliases)
@@ -1300,14 +1333,14 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
                         weakenMemoryCell(*affected, addresses, node);
             return;
         }
-        const auto cell = heapRecordLayouts_.find(svfir->getBaseObject(object->getId())->getId());
+        const auto cell = heapRecordLayouts_.find(cellInfo.base->getId());
         const auto* field = SVFUtil::dyn_cast<GepObjVar>(object);
         const bool aliasesFirstField = cell != heapRecordLayouts_.end() && cell->second &&
                                        (!field || field->getConstantFieldIdx() == 0);
         if (aliasesFirstField)
         {
             // Both modeled IDs denote the first member of this allocation.
-            const BaseObjVar* base = svfir->getBaseObject(object->getId());
+            const BaseObjVar* base = cellInfo.base;
             NodeBS aliases = svfir->getAllFieldsObjVars(base);
             aliases.set(base->getId());
             for (NodeID id : aliases)

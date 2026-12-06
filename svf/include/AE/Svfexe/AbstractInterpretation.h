@@ -510,6 +510,18 @@ protected:
     PAG* svfir{nullptr};
     AEWTO* preAnalysis{nullptr};
     SVFIRAdapter adapter_;
+    struct StaticMemoryCell
+    {
+        const BaseObjVar* base;
+        const SVFType* heapType;
+        const SVFType* boxType;
+        const SVFType* access = nullptr;
+        u64_t alignment = 0;
+        const SVFType* accessType = nullptr;
+        bool hasAccess = false;
+    };
+    StaticMemoryCell& staticMemoryCell(const ObjVar& object) const;
+    mutable Map<const ObjVar*, StaticMemoryCell> staticMemoryCells_;
     Map<NodeID, const SVFType*> heapCellTypes_;
     Map<NodeID, const SVFType*> heapRecordLayouts_;
     BoxStorageConfig boxStorage_;

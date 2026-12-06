@@ -499,9 +499,14 @@ private:
                                  Variable source, CoordinateInitialization guards);
     void joinBoxCoordinateFrom(Variable target, const BoxAddressDomain& sourceState,
                                Variable source, CoordinateInitialization guards);
+    bool retainsBoxCoordinate(Variable target, const BoxAddressDomain& incoming,
+                              Variable source, CoordinateInitialization guards) const;
     // The route has already materialized this canonical destination.
     bool retainsCanonicalBoxCoordinate(Variable coordinate, const BoxAddressDomain& incoming,
-                                       CoordinateInitialization source) const;
+                                       CoordinateInitialization source) const
+    {
+        return retainsBoxCoordinate(coordinate, incoming, coordinate, source);
+    }
     bool importFreshBoxCoordinate(Variable coordinate, const BoxAddressDomain& source,
                                   CoordinateInitialization guards, bool deferBound);
     void importFreshObjectBounds(const BoxAddressDomain& source,

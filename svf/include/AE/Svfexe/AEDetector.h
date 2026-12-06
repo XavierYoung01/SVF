@@ -179,9 +179,9 @@ public:
      * @param offset The interval value of the offset.
      */
     void updateGepObjOffsetFromBase(const ICFGNode* node,
-                                    AddressSet gepAddrs,
-                                    AddressSet objAddrs,
-                                    Interval offset);
+                                    const AddressSet& gepAddrs,
+                                    const AddressSet& objAddrs,
+                                    const Interval& offset);
 
     /**
      * @brief Detect buffer overflow issues within a node.
@@ -223,8 +223,9 @@ public:
      */
     Interval getGepObjOffsetFromBase(const GepObjVar* obj) const
     {
-        if (hasGepObjOffsetFromBase(obj))
-            return gepObjOffsetFromBase.at(obj);
+        auto offset = gepObjOffsetFromBase.find(obj);
+        if (offset != gepObjOffsetFromBase.end())
+            return offset->second;
         else
         {
             assert(false && "GepObjVar not found in gepObjOffsetFromBase");
@@ -343,6 +344,7 @@ private:
     AbstractInterpretation& analysis() const;
     AbstractInterpretation* analysis_ = nullptr;
     RangeObserver observer_;
+    std::vector<const GepObjVar*> gepTargets_;
     Map<const GepObjVar*, Interval> gepObjOffsetFromBase; ///< Maps GEP objects to their offsets from the base.
     Map<std::string, std::vector<std::pair<u32_t, u32_t>>> extAPIBufOverflowCheckRules; ///< Rules for checking buffer overflows in external APIs.
     Set<std::string> bugLoc; ///< Set of locations where bugs have been reported.

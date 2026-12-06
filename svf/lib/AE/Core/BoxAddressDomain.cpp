@@ -357,28 +357,28 @@ void BoxAddressDomain::importFreshObjectBounds(const BoxAddressDomain& source,
     box.objectContents_.importFresh(incoming.objectContents_, ids);
 }
 
-bool BoxAddressDomain::retainsCanonicalBoxCoordinate(Variable coordinate,
-        const BoxAddressDomain& incoming, CoordinateInitialization source) const
+bool BoxAddressDomain::retainsBoxCoordinate(Variable target,
+        const BoxAddressDomain& incoming, Variable source, CoordinateInitialization guards) const
 {
-    const auto current = coordinateInitialization(coordinate);
-    if (joinInitialization(current.numeric, source.numeric) != current.numeric ||
-            joinInitialization(current.address, source.address) != current.address)
+    const auto current = coordinateInitialization(target);
+    if (joinInitialization(current.numeric, guards.numeric) != current.numeric ||
+            joinInitialization(current.address, guards.address) != current.address)
         return false;
 
-    if (mayBeInitialized(source.numeric))
+    if (mayBeInitialized(guards.numeric))
     {
-        const auto* lhs = static_cast<const BoxDomain&>(*numerical_).storedBound(coordinate);
+        const auto* lhs = static_cast<const BoxDomain&>(*numerical_).storedBound(target);
         // An absent destination bound denotes Top and already contains the source.
         if (lhs)
         {
-            const auto* rhs = static_cast<const BoxDomain&>(*incoming.numerical_).storedBound(coordinate);
+            const auto* rhs = static_cast<const BoxDomain&>(*incoming.numerical_).storedBound(source);
             if (!rhs || (lhs != rhs && (Bound::compareLower(rhs->lower(), lhs->lower()) < 0 ||
                                          lhs->upper() < rhs->upper())))
                 return false;
         }
     }
-    return !mayBeInitialized(source.address) ||
-           incoming.addresses_.addressSet(coordinate).isSubsetOf(addresses_.addressSet(coordinate));
+    return !mayBeInitialized(guards.address) ||
+           incoming.addresses_.addressSet(source).isSubsetOf(addresses_.addressSet(target));
 }
 
 void BoxAddressDomain::joinBoxCoordinateFrom(Variable target,
@@ -452,8 +452,9 @@ void BoxAddressDomain::joinValueFrom(Variable target,
 
     if (canTransferTrackedBoxFrom(sourceState))
     {
-        joinBoxCoordinateFrom(target, sourceState, source,
-                                sourceState.coordinateInitialization(source));
+        const auto guards = sourceState.coordinateInitialization(source);
+        if (!retainsBoxCoordinate(target, sourceState, source, guards))
+            joinBoxCoordinateFrom(target, sourceState, source, guards);
         return;
     }
 

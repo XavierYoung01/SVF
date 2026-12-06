@@ -447,65 +447,62 @@ Interval BufOverflowDetector::getAccessOffset(SVF::NodeID objId, const SVF::GepS
  * @param offset The interval value of the offset.
  */
 void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
-        SVF::AddressSet gepAddrs,
-        SVF::AddressSet objAddrs,
-        SVF::Interval offset)
+        const SVF::AddressSet& gepAddrs,
+        const SVF::AddressSet& objAddrs,
+        const SVF::Interval& offset)
 {
-    auto& ae = analysis();
     (void)node;
-
-    if (!gepAddrs.isFinite() || !objAddrs.isFinite())
+    if (!gepAddrs.isFinite() || !objAddrs.isFinite() || objAddrs.isBottom())
         return;
 
-    for (SVF::Location objLocation : objAddrs)
-    {
-        const ObjVar* mappedObject = ae.objectAt(objLocation);
-        if (!mappedObject)
-            continue;
-        const auto* obj = mappedObject;
+    auto& ae = analysis();
+    gepTargets_.clear();
+    for (const auto location : gepAddrs)
+        if (const auto* object = ae.objectAt(location))
+            if (const auto* target = SVFUtil::dyn_cast<GepObjVar>(object))
+                gepTargets_.push_back(target);
+    if (gepTargets_.empty())
+        return;
 
-        if (SVFUtil::isa<BaseObjVar>(obj))
+    bool filled = false;
+    bool assignedBaseOffset = false;
+    for (const auto location : objAddrs)
+    {
+        const auto* source = ae.objectAt(location);
+        if (!source)
+            continue;
+        if (SVFUtil::isa<BaseObjVar>(source))
         {
-            // if the object is a BaseObjVar, add the offset directly
-            // like llvm bc `arr = alloc i8 12; p = gep arr, 4`
-            // we write key value pair {gep, 4}
-            for (SVF::Location gepLocation : gepAddrs)
-            {
-                const ObjVar* mappedGep = ae.objectAt(gepLocation);
-                if (!mappedGep)
-                    continue;
-                if (const auto* gepObjVar = SVFUtil::dyn_cast<GepObjVar>(mappedGep))
-                {
-                    addToGepObjOffsetFromBase(gepObjVar, offset);
-                }
-            }
+            // Base sources overwrite every destination with the same offset.
+            if (!assignedBaseOffset)
+                for (const auto* target : gepTargets_)
+                    addToGepObjOffsetFromBase(target, offset);
+            filled = true;
+            assignedBaseOffset = true;
+#ifdef NDEBUG
+            return;
+#endif
         }
-        else if (SVFUtil::isa<GepObjVar>(obj))
+        else if (const auto* gep = SVFUtil::dyn_cast<GepObjVar>(source))
         {
-            // if the object is a GepObjVar, add the offset from the base object
-            // like llvm bc `arr = alloc i8 12; p = gep arr, 4; q = gep p, 6`
-            // we retreive {p, 4} and write {q, 4+6}
-            const GepObjVar* objVar = SVFUtil::cast<GepObjVar>(obj);
-            for (SVF::Location gepLocation : gepAddrs)
+#ifdef NDEBUG
+            if (filled)
+                continue;
+#endif
+            const auto found = gepObjOffsetFromBase.find(gep);
+            if (found == gepObjOffsetFromBase.end())
             {
-                const ObjVar* mappedGep = ae.objectAt(gepLocation);
-                if (!mappedGep)
-                    continue;
-                if (const auto* gepObjVar = SVFUtil::dyn_cast<GepObjVar>(mappedGep))
-                {
-                    if (hasGepObjOffsetFromBase(objVar))
-                    {
-                        SVF::Interval objOffsetFromBase =
-                            getGepObjOffsetFromBase(objVar);
-                        if (!hasGepObjOffsetFromBase(gepObjVar))
-                            addToGepObjOffsetFromBase(
-                                gepObjVar, SVF::add(objOffsetFromBase, offset));
-                    }
-                    else if (!observer_)
-                    {
-                        assert(false && "GEP RHS object has no offset from base");
-                    }
-                }
+                assert(observer_ && "GEP RHS object has no offset from base");
+                continue;
+            }
+            if (!filled)
+            {
+                // The first known GEP source seeds only unset destinations.
+                // Once they exist, subsequent GEP sources leave them alone.
+                const Interval combined = SVF::add(found->second, offset);
+                for (const auto* target : gepTargets_)
+                    gepObjOffsetFromBase.try_emplace(target, combined);
+                filled = true;
             }
         }
     }
