@@ -105,6 +105,9 @@ public:
     std::optional<s64_t> checkedStrlenCap(const ValVar* value, const ICFGNode* node,
                                          const SVF::Interval& scannedLength);
 
+    /// Raw scan from the transfer immediately preceding this detector visit.
+    SVF::Interval strlenReadLength(const CallICFGNode* call);
+
     /// Calculate the length of a null-terminated string in abstract state.
     SVF::Interval getStrlen(const ValVar* strValue,
                             const ICFGNode* node);
@@ -138,6 +141,9 @@ public:
     summary::JournaledSet<Set<const CallICFGNode*>> checkpoints{"checkpoints", 35};
 
 private:
+    // The transfer and detector have no intervening writes to the inspected
+    // Box memory, argument value, or object lifetimes. Reset on every call.
+    std::optional<std::pair<const CallICFGNode*, Interval>> lastStrlenRead_;
     u32_t getStringElementSize(const ValVar* var, const ICFGNode* node);
     Location getStringField(const ObjVar& object, u32_t index);
     Interval getStrncatLength(const CallICFGNode* call);

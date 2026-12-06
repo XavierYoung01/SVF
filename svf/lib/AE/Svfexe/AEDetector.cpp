@@ -406,7 +406,7 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
     {
         // strlen reads bytes 0..len (len = the terminator index).
         const ValVar* string = call->getArgument(0);
-        const auto length = ae.getUtils()->getStrlen(string, call);
+        const auto length = ae.getUtils()->strlenReadLength(call);
         if (!ae.getUtils()->checkedStrlenCap(string, call, length) && !observer_)
             addBugToReporter(call, {Interval::top(), length});
     }

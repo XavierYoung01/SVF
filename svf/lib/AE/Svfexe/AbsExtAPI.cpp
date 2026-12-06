@@ -37,6 +37,7 @@
 #include "Util/Options.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <vector>
 
@@ -249,6 +250,8 @@ void AbsExtAPI::initExtFunMap()
         assert(callNode->arg_size() >= 1 && "strlen expects one argument");
         const SVFVar* retVar = callNode->getRetICFGNode()->getActualRet();
         Interval length = getStrlen(callNode->getArgument(0), callNode);
+        if (callNode->getCalledFunction()->getName() == "strlen")
+            lastStrlenRead_.emplace(callNode, length);
         if (RelationalOptions::StrlenBound() && callNode->getCalledFunction()->getName() == "strlen")
             if (const auto cap = checkedStrlenCap(callNode->getArgument(0), callNode, length))
                 length.meetWith(Interval::closed(Rational(0), Rational(*cap)));
@@ -467,6 +470,7 @@ AbsExtAPI::ExtAPIType AbsExtAPI::classifyMemoryTransfer(const FunObjVar* fun)
 
 void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
 {
+    lastStrlenRead_.reset();
     const FunObjVar* fun = call->getCalledFunction();
     assert(fun && "FunObjVar* is nullptr");
     const ExtAPIType extType = classifyMemoryTransfer(fun);
@@ -627,6 +631,22 @@ std::optional<s64_t> AbsExtAPI::checkedStrlenCap(const ValVar* value, const ICFG
         cap = cap ? std::max(*cap, available) : available;
     }
     return cap;
+}
+
+Interval AbsExtAPI::strlenReadLength(const CallICFGNode* call)
+{
+    if (lastStrlenRead_ && lastStrlenRead_->first == call)
+    {
+        if (std::getenv("AE_VERIFY_STRLEN_SCAN") &&
+                lastStrlenRead_->second != getStrlen(call->getArgument(0), call))
+        {
+            SVFUtil::errs() << "strlen scan changed between transfer and detector at "
+                            << call->getId() << '\n';
+            std::abort();
+        }
+        return lastStrlenRead_->second;
+    }
+    return getStrlen(call->getArgument(0), call);
 }
 
 Interval AbsExtAPI::getStrlen(const ValVar* var, const ICFGNode* node)
