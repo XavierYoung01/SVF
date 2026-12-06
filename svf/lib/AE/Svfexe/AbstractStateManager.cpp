@@ -372,7 +372,7 @@ SVF::Interval AbstractInterpretation::unknownInterval(const SVFVar* var) const
 }
 
 bool AbstractInterpretation::hostedArgvIndexBelowArgc(
-        const GepStmt* gep, const AddrStmt* address, const ICFGNode* node, bool strict)
+        const GepStmt* gep, const AddrStmt* address, const ICFGNode* node, bool strict, u32_t firstSlot)
 {
     const auto& path = gep->getAccessPath();
     const auto& indices = gep->getOffsetVarAndGepTypePairVec();
@@ -387,24 +387,27 @@ bool AbstractInterpretation::hostedArgvIndexBelowArgc(
                        SVFUtil::dyn_cast<CopyStmt>(*index->getInEdges().begin()) : nullptr;
     if (copy && copy->getCopyKind() == CopyStmt::SEXT)
         index = SVFUtil::cast<ValVar>(copy->getRHSVar());
+    const Interval count = getInterval(argc, node);
     if (index == argc)
-        return !strict;
+        return !strict && (firstSlot == 0 || (!count.isBottom() && count.lower().isFinite() &&
+                                             count.lower().value() >= Rational(firstSlot)));
 
     const auto constant = path.constantIndex(indices.front().first);
     const auto* integer = SVFUtil::dyn_cast<SVFIntegerType>(index->getType());
     if (!constant && !integer)
         return false;
-    const Interval slot = constant ? finiteInterval(*constant, *constant) :
-        wrapIntegerInterval(getInterval(index, node),
-                            std::min(path.getIndexBitWidth(), integer->getBitWidth()), true);
-    const Interval count = getInterval(argc, node);
-    if (!strict && RelationalOptions::GetoptBounds() &&
+    Interval slot = constant ? finiteInterval(*constant, *constant) : getInterval(index, node);
+    if (!constant && integer->getBitWidth() <= path.getIndexBitWidth())
+        slot.meetWith(integerRange(integer->getBitWidth(), true));
+    else if (!constant)
+        slot = wrapIntegerInterval(slot, path.getIndexBitWidth(), true);
+    if (!strict && firstSlot <= 1 && RelationalOptions::GetoptBounds() &&
             node->getFun() == address->getICFGNode()->getFun() && index->getInEdges().size() == 1)
         if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(*index->getInEdges().begin());
                 load && load->isGetoptOptind())
             return true;
     if (slot.isBottom() || count.isBottom() || !slot.lower().isFinite() ||
-            slot.lower().value() < Rational(0) || !slot.upper().isFinite())
+            slot.lower().value() < Rational(firstSlot) || !slot.upper().isFinite())
         return false;
     const auto lower = count.lower().isFinite() ?
                        std::max(count.lower().value(), Rational(0)) : Rational(0);

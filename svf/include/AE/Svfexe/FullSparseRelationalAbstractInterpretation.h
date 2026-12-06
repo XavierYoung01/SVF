@@ -62,7 +62,7 @@ private:
     bool onCycle(const ICFGNode* node);
     std::map<std::pair<const SVFVar*, const AddrStmt*>, bool> slotHoldsAllocation_;
     bool hostedArgvIndexBelowArgc(const GepStmt* gep, const AddrStmt* address,
-                                 const ICFGNode* node, bool strict) override;
+                                 const ICFGNode* node, bool strict, u32_t firstSlot = 0) override;
     bool baseIsAllocation(const SVFVar* base, const AddrStmt* address); ///< cycles whose narrowing stopped decreasing (T-111)
     PackRules rules_;
     std::unique_ptr<PackSSA> ssa_;

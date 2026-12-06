@@ -2088,9 +2088,9 @@ void FullSparseRelationalAbstractInterpretation::skipRecursionWithTop(const Call
 }
 
 bool FullSparseRelationalAbstractInterpretation::hostedArgvIndexBelowArgc(
-        const GepStmt* gep, const AddrStmt* address, const ICFGNode* node, bool strict)
+        const GepStmt* gep, const AddrStmt* address, const ICFGNode* node, bool strict, u32_t firstSlot)
 {
-    if (Base::hostedArgvIndexBelowArgc(gep, address, node, strict))
+    if (Base::hostedArgvIndexBelowArgc(gep, address, node, strict, firstSlot))
         return true;
     const auto& indices = gep->getOffsetVarAndGepTypePairVec();
     if (!ssa_ || indices.size() != 1 ||
@@ -2128,12 +2128,13 @@ bool FullSparseRelationalAbstractInterpretation::hostedArgvIndexBelowArgc(
                 continue;
             const Interval indexBound = pack->bound(LinearExpression(slot));
             const Interval boxBound = getInterval(candidate, node);
-            const bool nonnegative =
-                (indexBound.lower().isFinite() && indexBound.lower().value() >= Rational(0)) ||
+            const bool aboveFirstSlot =
+                (!indexBound.isBottom() && indexBound.lower().isFinite() &&
+                 indexBound.lower().value() >= Rational(firstSlot)) ||
                 (!boxBound.isBottom() && boxBound.lower().isFinite() &&
-                 boxBound.lower().value() >= Rational(0));
+                 boxBound.lower().value() >= Rational(firstSlot));
             const Interval delta = pack->bound(LinearExpression(slot) - LinearExpression(count));
-            if (nonnegative && delta.upper().isFinite() && delta.upper().value() <= Rational(strict ? -1 : 0))
+            if (aboveFirstSlot && delta.upper().isFinite() && delta.upper().value() <= Rational(strict ? -1 : 0))
                 return true;
         }
     }

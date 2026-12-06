@@ -301,7 +301,7 @@ protected:
     /// Relational proof that a GEP on a heap allocation stays below its
     /// symbolic size (Size(o) prototype); the Box engine has none.
     virtual bool hostedArgvIndexBelowArgc(const GepStmt*, const AddrStmt*,
-                                         const ICFGNode*, bool strict);
+                                         const ICFGNode*, bool strict, u32_t firstSlot = 0);
     virtual bool relationalOffsetBelowSize(const GepStmt*, const AddrStmt*, const ICFGNode*)
     {
         return false;

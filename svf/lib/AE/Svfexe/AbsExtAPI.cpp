@@ -427,22 +427,10 @@ std::optional<SVF::AddressSet> AbsExtAPI::hostedArgvContents(const LoadStmt* loa
                            SVFUtil::dyn_cast<CopyStmt>(*index->getInEdges().begin()) : nullptr;
         if (copy && copy->getCopyKind() == CopyStmt::SEXT)
             index = SVFUtil::cast<ValVar>(copy->getRHSVar());
-        if (firstUntouched != 0)
-        {
-            const auto constant = path.constantIndex(indices.front().first);
-            const auto* type = SVFUtil::dyn_cast<SVFIntegerType>(index->getType());
-            if (!constant && !type)
-                return std::nullopt;
-            const Interval slot = constant ? integerInterval(*constant) :
-                wrapIntegerInterval(ae->getInterval(index, node),
-                                    std::min(path.getIndexBitWidth(), type->getBitWidth()), true);
-            if (slot.isBottom() || !slot.lower().isFinite() ||
-                    slot.lower().value() < Rational(firstUntouched))
-                return std::nullopt;
-        }
-        if (index == argc && path.getIndexBitWidth() >= 32)
+        if (index == argc && path.getIndexBitWidth() >= 32 &&
+                ae->hostedArgvIndexBelowArgc(gep, startup, node, false, firstUntouched))
             return SVF::AddressSet::singleton(SVF::Location::null());
-        if (!ae->hostedArgvIndexBelowArgc(gep, startup, node, true))
+        if (!ae->hostedArgvIndexBelowArgc(gep, startup, node, true, firstUntouched))
             return std::nullopt;
     }
     else
