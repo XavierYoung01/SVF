@@ -306,11 +306,8 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
             const NodeID field = svfir->getGepObjVar(base->getId(), index);
             result.insert(locationOf(SVFUtil::cast<ObjVar>(svfir->getGNode(field))));
         }
-    // Pointer arithmetic does not turn an unknown search position into an
-    // exact offset. Preserve that alternative alongside the modeled fields.
-    if (RelationalOptions::SearchInteriorReturns() && !result.isBottom() &&
-            bases.contains(locationOf(svfir->getObjVar(svfir->getBlackHoleNode()))))
-        result.joinWith(blackHoleAddressSet());
+    if (bases.contains(Location::searchInterior()))
+        result.insert(Location::searchInterior());
     return result;
 }
 

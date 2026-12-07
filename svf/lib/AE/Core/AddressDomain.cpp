@@ -514,6 +514,8 @@ std::string AddressSet::toString() const
         first = false;
         if (location.isNull())
             output << "null";
+        else if (location.isSearchInterior())
+            output << "search-interior";
         else
             output << location.id();
     }

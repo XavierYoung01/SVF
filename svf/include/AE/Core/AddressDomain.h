@@ -53,6 +53,13 @@ public:
         return Location();
     }
 
+    // This address uses the unknown-object policy while retaining its origin
+    // across pointer arithmetic. It never names a storage cell.
+    static Location searchInterior()
+    {
+        return Location(SearchInteriorId);
+    }
+
     std::uint32_t id() const
     {
         return id_;
@@ -60,6 +67,10 @@ public:
     bool isNull() const
     {
         return id_ == NullId;
+    }
+    bool isSearchInterior() const
+    {
+        return id_ == SearchInteriorId;
     }
 
     friend bool operator==(Location lhs, Location rhs)
@@ -78,6 +89,7 @@ public:
 private:
     // Raw ID zero belongs to the PAG BlackHole object and is a regular ID.
     static constexpr auto NullId = std::numeric_limits<std::uint32_t>::max();
+    static constexpr auto SearchInteriorId = NullId - 1;
     std::uint32_t id_ = NullId;
 };
 

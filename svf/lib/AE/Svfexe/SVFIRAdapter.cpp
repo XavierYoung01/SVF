@@ -176,7 +176,9 @@ const ValVar* SVFIRAdapter::value(Variable variable) const
 
 Location SVFIRAdapter::location(const ObjVar& object) const
 {
-    return Location(object.getId());
+    const Location key(object.getId());
+    assert(!key.isNull() && !key.isSearchInterior() && "object uses a reserved address ID");
+    return key;
 }
 
 Variable SVFIRAdapter::contentVariable(const ObjVar& object) const
@@ -231,7 +233,8 @@ bool SVFIRAdapter::directlyAddresses(const ValVar& pointer, const ObjVar& object
 
 const ObjVar& SVFIRAdapter::object(Location location) const
 {
-    const auto* result = pag_.getObjVar(location.id());
+    const auto* result = pag_.getObjVar(
+        location.isSearchInterior() ? pag_.getBlackHoleNode() : location.id());
     assert(result && "address does not denote an object");
     return *result;
 }

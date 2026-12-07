@@ -583,23 +583,22 @@ void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
 void AbsExtAPI::refinePointerReturn(const FunObjVar* fun, AddressSet& addresses) const
 {
     const auto name = externalName(fun);
-    // Preserve the argument alias, but do not interpret it as an exact
-    // return offset. A search can return any matching interior address.
-    if (RelationalOptions::SearchInteriorReturns() && mayReturnSearchInterior(name))
-        addresses.joinWith(ae->blackHoleAddressSet());
-    if (!RelationalOptions::NullableExternalReturns() || !mayReturnNull(name))
-        return;
-    const AddressSet nullAddress = AddressSet::singleton(Location::null());
-    if (((name == "strtok" || name == "strtok_r") &&
-            (addresses.isBottom() || addresses.hasIntersection(nullAddress))) ||
-            (name == "strsep" && (addresses.isBottom() || addresses == nullAddress)))
+    if (RelationalOptions::NullableExternalReturns() && mayReturnNull(name))
     {
-        // The model copies the input pointer (or *stringp for strsep).
-        // Untracked tokenizer state can supply a token even when the model
-        // supplies no target, so keep an unknown non-NULL alternative.
-        addresses.joinWith(ae->blackHoleAddressSet());
+        const AddressSet nullAddress = AddressSet::singleton(Location::null());
+        if (((name == "strtok" || name == "strtok_r") &&
+                (addresses.isBottom() || addresses.hasIntersection(nullAddress))) ||
+                (name == "strsep" && (addresses.isBottom() || addresses == nullAddress)))
+        {
+            // The body copies the input pointer or loads *stringp. Untracked
+            // tokenizer state can supply a token even when it gives no target.
+            addresses.joinWith(ae->blackHoleAddressSet());
+        }
+        addresses.joinWith(nullAddress);
     }
-    addresses.joinWith(nullAddress);
+    // Keep the argument alias and allow a match at an unknown interior offset.
+    if (RelationalOptions::SearchInteriorReturns() && mayReturnSearchInterior(name))
+        addresses.insert(Location::searchInterior());
 }
 
 // ===----------------------------------------------------------------------===//
