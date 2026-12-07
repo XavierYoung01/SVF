@@ -1056,7 +1056,17 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         SVFUtil::errs() << "AE_PRE_THREADS: the summary cache needs AE_PRE_THREADS=1 under the pre-scheduled runtime\n";
         std::abort();
     }
-    if (cache.enabled() && caller)
+    // C: a replay rewrites the callee's exit without an activation, so the
+    // split-hit test (lastActivationContext_) would miss it. C runs without it.
+    if (cache.enabled() && caller && entryCallerOnly())
+    {
+        static const bool noted = [] {
+            SVFUtil::errs() << "AE_ENTRY_CALLER: the summary cache is off under C\n";
+            return true;
+        }();
+        (void)noted;
+    }
+    else if (cache.enabled() && caller)
     {
         generation = summaryGeneration();
         key.emplace(funEntry, callContext());
@@ -1072,7 +1082,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         record = entry || requests >= 3;
     }
     aeLoopProfileActivation(fun);
-    if (entryCallerOnly())
+    // Plain map: kept at one thread only; above that, split hits are refused.
+    if (entryCallerOnly() && pre::threads() <= 1)
         lastActivationContext_[fun] = callContext();
     CensusScope censusScope(fun, preCensusOn() && isRecursiveFun(fun), callContext());
     ActScope actScope(*this, fun, funEntry, caller == nullptr,

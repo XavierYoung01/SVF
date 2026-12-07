@@ -477,6 +477,45 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
                      *svfir, SparseRoutesOption(), std::move(loopExits));
+    // AE_ROUTE_SHAPE (diagnostic): route edges by where they cross functions.
+    // body_from_other counts routes from another function's node straight
+    // into a body node (neither entry nor return site), the C1 body class.
+    if (std::getenv("AE_ROUTE_SHAPE"))
+    {
+        std::uint64_t self = 0, intra = 0, global = 0, entryFromCall = 0, entryOther = 0,
+                      retFromCallee = 0, retOther = 0, bodyOther = 0;
+        unsigned shown = 0;
+        for (const auto& [id, node] : *icfg)
+        {
+            (void)id;
+            for (const auto* edge : objRoutes_->getInputs(node))
+            {
+                const ICFGNode* source = edge->getSrcNode()->getICFGNode();
+                if (source == node)
+                    ++self;
+                else if (!source->getFun())
+                    ++global;
+                else if (source->getFun() == node->getFun())
+                    ++intra;
+                else if (SVFUtil::isa<FunEntryICFGNode>(node))
+                    ++(SVFUtil::isa<CallICFGNode>(source) ? entryFromCall : entryOther);
+                else if (SVFUtil::isa<RetICFGNode>(node))
+                    ++(SVFUtil::isa<FunExitICFGNode>(source) ? retFromCallee : retOther);
+                else
+                {
+                    ++bodyOther;
+                    if (shown++ < 8)
+                        SVFUtil::errs() << "AE_ROUTE_SHAPE body_from_other node=" << node->getId()
+                                        << " fun=" << node->getFun()->getName() << " source=" << source->getId()
+                                        << " source_fun=" << source->getFun()->getName() << '\n';
+                }
+            }
+        }
+        SVFUtil::errs() << "AE_ROUTE_SHAPE self=" << self << " intra=" << intra << " global=" << global
+                        << " entry_from_call=" << entryFromCall << " entry_other=" << entryOther
+                        << " ret_from_exit=" << retFromCallee << " ret_other=" << retOther
+                        << " body_from_other=" << bodyOther << '\n';
+    }
 }
 
 bool FullSparseAbstractInterpretation::isArmLive(const IntraCFGEdge* passed)

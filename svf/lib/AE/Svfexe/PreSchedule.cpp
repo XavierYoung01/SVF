@@ -1111,6 +1111,12 @@ bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const
     if (entryCallerOnly())
     {
         std::lock_guard<std::mutex> lock(m4::mutex);
+        // Above one thread the last contexts are not kept (no commit order).
+        if (pre::threads() > 1 && !m4::split[comp].empty())
+        {
+            ++m4::splitForced;
+            return true;
+        }
         for (const auto& [call, callees] : m4::split[comp])
         {
             ComponentContext want = callContext();
