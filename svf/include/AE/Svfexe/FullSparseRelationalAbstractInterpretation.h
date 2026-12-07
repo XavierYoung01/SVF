@@ -63,6 +63,10 @@ private:
         {
             return left.isEquivalentTo(right) == CheckResult::True;
         }
+        static bool covers(const OctagonDomain& before, const OctagonDomain& after)
+        {
+            return after.isSubsetOf(before) == CheckResult::True;
+        }
         static std::size_t retentionCost(const OctagonDomain& value)
         {
             return sizeof(value) + 128 + value.allocatedBoundSlots() * sizeof(Bound);

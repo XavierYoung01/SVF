@@ -270,6 +270,8 @@ public:
     };
 
     AllocationSizeBounds getAllocaInstByteSize(const AddrStmt* addr);
+    std::optional<AllocationSizeBounds> getAllocationSizeAt(
+        const BaseObjVar& base, const ICFGNode* access, const AddrStmt*& allocation);
     /// Value of an unmodelled input (external result, root argument,
     /// unresolved call): its machine type range for integers, else Top.
     SVF::Interval unknownInterval(const SVFVar* var) const;
@@ -351,6 +353,11 @@ protected:
                                  SVF::AbstractDomain& state);
     bool isBackingLoadCurrent(const LoadStmt& load, const ObjVar& object,
                               const ICFGNode* branch);
+    static const ValVar* nullComparisonOperand(const CmpStmt& cmp);
+    bool hasUnknownPointerAddress(const AddressSet& addresses) const;
+    AddressSet refineNullComparison(AddressSet addresses, bool equal) const;
+    void collectNullRefinement(const ValVar* operand, bool equal,
+                               const ICFGNode* predecessor, State& incoming);
 
     /// Collect branch-induced interval refinement after a feasible edge has
     /// been selected for normal CFG-state merging.
@@ -394,15 +401,26 @@ protected:
     bool isInputCoveredByPreIteration(const ICFGWTOComp* comp, bool& inputInstalled);
     /// A top-level component skipped because its input is covered.
     virtual void componentCovered(const ICFGWTOComp*) {}
+    struct ComponentRouteInput
+    {
+        State state;
+        NodeBS support;
+
+        bool operator==(const ComponentRouteInput& other) const
+        {
+            return support == other.support && state.isIdenticalTo(other.state);
+        }
+    };
+    using ComponentRoutes = std::map<NodeID, ComponentRouteInput>;
     struct ComponentInput
     {
         State state;
         NodeBS definedValues;
         NodeBS memorySupport;
         bool hasDefinedValues;
-        /// AE_MEMO_ROUTES (experiment): states of route sources outside the
-        /// component that feed its body nodes directly (Room #1815, M3).
-        std::vector<std::pair<NodeID, State>> routeInputs{};
+        ComponentRoutes routes{};
+        std::uint64_t gepOffsetRevision = 0;
+        bool coversRoutes(const ComponentInput& current) const;
     };
     /// Exact equality for summary-cache inputs: every facet of the state,
     /// including lifetimes and initialization guards.
@@ -411,6 +429,10 @@ protected:
         bool operator()(const State& left, const State& right) const
         {
             return left.isIdenticalTo(right);
+        }
+        static bool covers(const State& before, const State& after)
+        {
+            return after.isSubsetOf(before) == CheckResult::True;
         }
         static std::size_t retentionCost(const State&)
         {
@@ -424,11 +446,16 @@ protected:
             return left.hasDefinedValues == right.hasDefinedValues &&
                    left.definedValues == right.definedValues &&
                    left.memorySupport == right.memorySupport &&
-                   left.state.isIdenticalTo(right.state);
+                   left.gepOffsetRevision == right.gepOffsetRevision &&
+                   left.state.isIdenticalTo(right.state) && left.routes == right.routes;
         }
         static std::size_t retentionCost(const ComponentInput& value)
         {
-            return sizeof(ComponentInput) - sizeof(State) + StateEqual::retentionCost(value.state);
+            std::size_t bytes = sizeof(ComponentInput) - sizeof(State) +
+                                StateEqual::retentionCost(value.state);
+            for (const auto& [id, route] : value.routes)
+                bytes += sizeof(id) + sizeof(route.support) + StateEqual::retentionCost(route.state);
+            return bytes;
         }
     };
     /// Changes when the PAG or the memory layout grows; summaries recorded
@@ -437,8 +464,9 @@ protected:
     virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node);
     virtual void installComponentInput(const ICFGNode* node, ComponentInput input);
     virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}
-    virtual void collectComponentRouteInputs(const ICFGNode*, const Set<const ICFGNode*>&,
-            std::vector<std::pair<NodeID, State>>&) {}
+    virtual void collectComponentRouteInputs(const ICFGNode*,
+            const Set<const ICFGNode*>&, ComponentRoutes&) {}
+    bool hasOutsideCalleeCaller(const ICFGNode*, const Set<const ICFGNode*>&) const;
 
     /// Handle a function body via worklist-driven WTO traversal starting from
     /// funEntry
@@ -452,6 +480,8 @@ protected:
     virtual void handleSVFStatement(const SVFStmt* stmt);
 
     void updateStateOnAddr(const AddrStmt* addr);
+    static bool allocationSizeStateEnabled();
+    void recordAllocationSize(const AddrStmt* addr);
 
     void updateStateOnBinary(const BinaryOPStmt* binary);
 
@@ -578,10 +608,22 @@ protected:
                 ComponentInputEqual> inputs{"memo-inputs", 40};
         summary::JournaledMap<NodeSlotMap<ICFGNode, ComponentContext>> lastContexts{"memo-contexts", 10};
     } componentMemo_;
+    struct ComponentMemoCheck
+    {
+        std::size_t hits = 0;
+        std::size_t outcomes = 0;
+        std::size_t narrower = 0;
+        std::size_t uncovered = 0;
+        std::size_t inventory = 0;
+        std::map<std::string, std::size_t> changedCells;
+    };
+    std::map<const ICFGNode*, ComponentMemoCheck> componentMemoChecks_;
     ComponentContext activeCallContext_;
     /// The running task's call context under the pre-scheduled runtime,
     /// else activeCallContext_.
     ComponentContext& callContext();
+    /// Option C: each function's last activation context (sequential runs).
+    Map<const FunObjVar*, ComponentContext> lastActivationContext_;
     struct ContextScope
     {
         ComponentContext local;
@@ -648,6 +690,14 @@ protected:
         std::optional<NodeBS> support;
         std::uint64_t producer = 0;
     };
+    struct ActCheckState
+    {
+        std::optional<State> state;
+        const char* source;
+    };
+    using ActCheckSnapshot = std::map<const ICFGNode*, ActCheckState>;
+    ActCheckSnapshot actCheckSnapshot(const ICFGWTOComp* comp) const;
+    std::pair<bool, bool> actCheckChanged(const ICFGNode* head, const ActCheckSnapshot& expected) const;
     static bool actEmptyOn();
     virtual void actTake(const ICFGNode* node, ActTables& out);
     virtual void actPut(const ICFGNode* node, ActTables& in);
@@ -672,17 +722,18 @@ protected:
     /// under empty overlays (AE_MEMO_SHARED_MISS=0 turns it off, =1 turns it
     /// on without them).
     bool memoSharedCalleeMiss(const ICFGWTOComp* comp, const ICFGNode* head);
+    /// C (Room #2002, #2005, #2010): under empty overlays with AE_ENTRY_CALLER=1,
+    /// a callee entry (CallPE, entry merge, entry routes) joins only the call
+    /// site that activates it. Recursive functions keep the join over all call
+    /// sites, since their entry needs the internal recursive call sites.
+    static bool entryCallerOnly();
+    bool entryJoins(const ICFGNode* entry, const ICFGNode* callSite);
     /// Values a node writes at another node's table (a ret writes the call
     /// result at its call node): the part of the W set outside the node.
     static void actOutsideWrites(const ICFGNode* node,
                                  std::vector<std::pair<const ValVar*, const ICFGNode*>>& out);
     /// Put one value of a retired table back into the live table at `at`.
     bool actPutValue(const ICFGNode* at, const ValVar* var, const ActTables& retired);
-    /// K exception (Room #1807, #1810): an allocation-size operand with no live
-    /// value reads the retired table of its definition node, the latest
-    /// activation before the check.
-    virtual bool actRetiredInterval(const SVFVar*, SVF::Interval&) { return false; }
-    static void actNoteSizeFallback();
     Map<const ICFGWTOComp*, std::vector<std::pair<const ValVar*, const ICFGNode*>>> actOutside_;
     void actFinish();
     Map<const ICFGNode*, ActTables> actRetired_;
@@ -723,6 +774,15 @@ protected:
         ~CensusScope();
         CensusScope(const CensusScope&) = delete;
         CensusScope& operator=(const CensusScope&) = delete;
+    };
+    /// The call site whose actual parameter a CallPE reads (C1 census).
+    struct CensusVia
+    {
+        const ICFGNode* saved;
+        explicit CensusVia(const ICFGNode* site);
+        ~CensusVia();
+        CensusVia(const CensusVia&) = delete;
+        CensusVia& operator=(const CensusVia&) = delete;
     };
     /// The node whose merge or transfer is reading (restored on exit).
     struct CensusAt
@@ -772,6 +832,13 @@ protected:
     Map<const void*, PreList> preLists_;
     summary::JournaledMap<NodeSlotMap<ICFGNode, NodeBS>> definedValues_{"defined", 20};
 
+    struct LoopAddressGrowth
+    {
+        std::map<SVF::Variable, u32_t> steps;
+        size_t widened = 0;
+    };
+    LoopAddressGrowth* loopAddressGrowth_ = nullptr;
+    void widenGrowingAddresses(const State& previous, State& joined);
     bool shouldApplyNarrowing(const FunObjVar* fun);
 };
 } // namespace SVF

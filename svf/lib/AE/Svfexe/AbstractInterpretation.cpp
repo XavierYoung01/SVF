@@ -47,6 +47,27 @@ using namespace SVF;
 using namespace SVFUtil;
 namespace SVF { void aeLoopProfileActivation(const FunObjVar* fun); }
 
+static const Option<bool> ComponentMemoCheckOption(
+    "ae-component-memo-check",
+    "Reexecute component memo hits and count changed states and query outcomes",
+    false);
+static const Option<bool> ComponentMemoRoutesOption(
+    "ae-component-memo-routes",
+    "Include external sources of routes into a loop body in its component memo key",
+    true);
+static const Option<bool> ComponentMemoSkipSharedCalls(
+    "ae-component-memo-skip-shared-calls",
+    "Recompute components containing a call to a function also called outside the component",
+    false);
+static const Option<bool> ComponentMemoInvalidateReturns(
+    "ae-component-memo-invalidate-returns",
+    "Invalidate a component's memo result when a call replaces its return state",
+    true);
+static const Option<bool> ComponentMemoGEPOffsets(
+    "ae-component-memo-gep-offsets",
+    "Invalidate component memo hits when detector GEP offsets change",
+    true);
+
 SVF::AddressSet AbstractInterpretation::blackHoleAddressSet() const
 {
     const auto* object = SVFUtil::dyn_cast<ObjVar>(
@@ -278,10 +299,39 @@ void AbstractInterpretation::analyse()
     // journaled tables, so they run without the cache.
     static unsigned pass = 0;
     const std::string label = std::to_string(++pass);
-    componentMemo_.activations.beginPass(Options::AESparsity() == AESparsity::Sparse &&
+    componentMemoChecks_.clear();
+    componentMemo_.activations.beginPass(!ComponentMemoCheckOption() &&
+                                    Options::AESparsity() == AESparsity::Sparse &&
                                     !RelationalOptions::Integrated() &&
                                     RelationalOptions::Demand().empty());
     analyzeFromAllProgEntries();
+    if (ComponentMemoCheckOption())
+    {
+        std::size_t hits = 0, narrower = 0, uncovered = 0, outcomes = 0, inventory = 0;
+        for (const auto& [head, check] : componentMemoChecks_)
+        {
+            hits += check.hits;
+            narrower += check.narrower;
+            uncovered += check.uncovered;
+            outcomes += check.outcomes;
+            inventory += check.inventory;
+            if (!check.narrower && !check.uncovered && !check.outcomes && !check.inventory)
+                continue;
+            SVFUtil::outs() << "AE_COMPONENT_MEMO_HEAD pass=" << label
+                            << " head=" << head->getId() << " function=" << head->getFun()->getName()
+                            << " hits=" << check.hits << " narrower=" << check.narrower
+                            << " uncovered=" << check.uncovered
+                            << " outcomes=" << check.outcomes << " inventory=" << check.inventory;
+            for (const auto& [table, count] : check.changedCells)
+                SVFUtil::outs() << ' ' << table << '=' << count;
+            SVFUtil::outs() << '\n';
+        }
+        SVFUtil::outs() << "AE_COMPONENT_MEMO_CHECK pass=" << label
+                        << " heads=" << componentMemoChecks_.size() << " hits=" << hits
+                        << " narrower=" << narrower << " uncovered=" << uncovered
+                        << " outcomes=" << outcomes
+                        << " inventory=" << inventory << '\n';
+    }
     componentMemo_.activations.endPass(label.c_str());
 }
 
@@ -697,6 +747,90 @@ bool AbstractInterpretation::collectSwitchRefinement(
     return true;
 }
 
+const ValVar* AbstractInterpretation::nullComparisonOperand(const CmpStmt& cmp)
+{
+    if (!RelationalOptions::NullableExternalReturns() ||
+            (cmp.getPredicate() != CmpStmt::ICMP_EQ &&
+             cmp.getPredicate() != CmpStmt::ICMP_NE))
+        return nullptr;
+    for (u32_t i = 0; i < 2; ++i)
+    {
+        const ValVar* candidate = cmp.getOpVar(1 - i);
+        if ((cmp.getOpVarID(i) == PAGBase::NullPtr ||
+                SVFUtil::isa<ConstNullPtrValVar>(cmp.getOpVar(i))) &&
+                candidate->isPointer())
+            return candidate;
+        const auto* integer = SVFUtil::dyn_cast<ConstIntValVar>(cmp.getOpVar(i));
+        if (!integer || !integer->getIntegerLiteral().fitsSigned64 ||
+                integer->getSExtValue() != 0 ||
+                candidate->getInEdges().size() != 1)
+            continue;
+        const auto* cast = SVFUtil::dyn_cast<CopyStmt>(*candidate->getInEdges().begin());
+        if (cast && cast->getCopyKind() == CopyStmt::PTRTOINT_LOSSLESS)
+            return cast->getRHSVar();
+    }
+    return nullptr;
+}
+
+bool AbstractInterpretation::hasUnknownPointerAddress(const AddressSet& addresses) const
+{
+    return !addresses.isFinite() ||
+           std::any_of(addresses.begin(), addresses.end(), [&](Location location)
+    {
+        const ObjVar* object = objectAt(location);
+        const BaseObjVar* base = object ? svfir->getBaseObject(object->getId()) : nullptr;
+        return base && base->isBlackHoleObj();
+    });
+}
+
+AddressSet AbstractInterpretation::refineNullComparison(AddressSet addresses,
+                                                        bool equal) const
+{
+    if (equal)
+    {
+        return addresses.contains(Location::null()) ||
+               hasUnknownPointerAddress(addresses)
+               ? AddressSet::singleton(Location::null()) : AddressSet::bottom();
+    }
+    AddressSet constraint = AddressSet::objectTop();
+    constraint.joinWith(AddressSet::rawTop());
+    addresses.meetWith(constraint);
+    return addresses;
+}
+
+void AbstractInterpretation::collectNullRefinement(
+    const ValVar* operand, bool equal, const ICFGNode* predecessor,
+    State& incoming)
+{
+    if (incoming.isBottom())
+        return;
+    auto refine = [&](Variable variable)
+    {
+        const AddressSet value = incoming.addressSet(variable);
+        if (incoming.hasValue(variable) && !value.isBottom())
+        {
+            const AddressSet narrowed = refineNullComparison(value, equal);
+            if (!narrowed.isBottom())
+                incoming.setAddressSet(variable, narrowed);
+        }
+    };
+    if (adapter_.contains(*operand))
+        refine(adapter_.variable(*operand));
+
+    // A loaded pointer constrains the current cell only when it represents
+    // one object and no intervening operation could have changed the load.
+    if (operand->getInEdges().size() != 1)
+        return;
+    const auto* load = SVFUtil::dyn_cast<LoadStmt>(*operand->getInEdges().begin());
+    if (!load)
+        return;
+    const AddressSet targets = getAddressSet(load->getRHSVar(), load->getICFGNode());
+    const ObjVar* object = targets.isSingleton() ? objectAt(*targets.begin()) : nullptr;
+    if (object && canStrongStore(targets, *object, incoming) &&
+            isBackingLoadCurrent(*load, *object, predecessor))
+        refine(memoryVariable(*object, incoming));
+}
+
 bool AbstractInterpretation::collectBranchRefinement(
     const IntraCFGEdge* edge, SVF::AbstractDomain& state)
 {
@@ -718,10 +852,15 @@ bool AbstractInterpretation::collectBranchRefinement(
     if (cmpStmt)
     {
         s32_t predicate = cmpStmt->getPredicate();
-        if (cmpStmt->getOpVarID(0) == PAGBase::NullPtr ||
-                cmpStmt->getOpVarID(1) == PAGBase::NullPtr)
+        if (const ValVar* operand = nullComparisonOperand(*cmpStmt))
         {
-            // p == NULL / p != NULL: no interval obj to refine.
+            collectNullRefinement(operand, (predicate == CmpStmt::ICMP_EQ) == (succ == 1),
+                                  pred, static_cast<State&>(state));
+        }
+        else if (cmpStmt->getOpVarID(0) == PAGBase::NullPtr ||
+                 cmpStmt->getOpVarID(1) == PAGBase::NullPtr)
+        {
+            // The interval refinement has no rule for this pointer comparison.
         }
         else
         {
@@ -860,6 +999,20 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     for (const SVFStmt* stmt : node->getSVFStmts())
         handleSVFStatement(stmt);
 
+    // AE_PROBE_FUN / AE_PROBE_OBJ (diagnostic): an object's content at the
+    // entry and call nodes of a function.
+    static const char* probeFun = std::getenv("AE_PROBE_FUN");
+    static const char* probeObj = std::getenv("AE_PROBE_OBJ");
+    if (probeFun && probeObj && node->getFun() && node->getFun()->getName() == probeFun &&
+            (SVFUtil::isa<CallICFGNode>(node) || SVFUtil::isa<FunEntryICFGNode>(node) ||
+             SVFUtil::isa<RetICFGNode>(node)))
+        if (const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(std::atoi(probeObj))))
+            SVFUtil::errs() << "AE_PROBE node=" << node->getId() << " kind="
+                            << (SVFUtil::isa<CallICFGNode>(node) ? "call" : SVFUtil::isa<RetICFGNode>(node) ? "ret" : "entry")
+                            << " site=" << (callContext().empty() || !callContext().back() ? -1L : (long)callContext().back()->getId())
+                            << " loc=" << node->getSourceLoc().substr(0, 60)
+                            << " content=" << getAddressSet(object, node).toString().substr(0, 60) << '\n';
+
     // Handle call sites
     if (const CallICFGNode* callNode = SVFUtil::dyn_cast<CallICFGNode>(node))
     {
@@ -919,6 +1072,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         record = entry || requests >= 3;
     }
     aeLoopProfileActivation(fun);
+    if (entryCallerOnly())
+        lastActivationContext_[fun] = callContext();
     CensusScope censusScope(fun, preCensusOn() && isRecursiveFun(fun), callContext());
     ActScope actScope(*this, fun, funEntry, caller == nullptr,
                       actEmptyOn() && isRecursiveFun(fun));
@@ -945,14 +1100,42 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                             << (covered ? " covered" : " ran") << " caller=" << (caller ? static_cast<long>(caller->getId()) : -1L)
                             << " has_state=" << (abstractTrace_.count(h) ? 1 : 0) << '\n';
         }
-        if (!covered)
+        const bool checking = covered && ComponentMemoCheckOption();
+        if (!covered || checking)
         {
-            handleWTOComponent(comp, caller, inputInstalled);
+            const auto generation = checking ? summaryGeneration() : 0;
+            auto& journal = summary::Journal::get();
             const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
             const ICFGNode* head = singleton ? singleton->getICFGNode()
                                    : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+            // Under empty overlays a hit would put back the memo run's tables:
+            // compare the recomputed states with those (Felix, memo-shadow-empty).
+            const auto expected = checking && actEmptyOn() ? actCheckSnapshot(comp) : ActCheckSnapshot{};
+            if (checking)
+                journal.push(true);
+            handleWTOComponent(comp, caller, inputInstalled);
             componentMemo_.lastContexts.insert_or_assign(head, callContext());
             actRan(head);
+            if (checking)
+            {
+                auto& counts = componentMemoChecks_[head];
+                ++counts.hits;
+                bool stateChanged = false, stateGrew = false;
+                for (const auto& [table, count, grew] : journal.changedCells())
+                {
+                    const std::string name = table;
+                    counts.changedCells[name] += count;
+                    stateChanged |= name == "trace" || name == "pack-values";
+                    stateGrew |= grew != 0;
+                }
+                if (actEmptyOn())
+                    std::tie(stateChanged, stateGrew) = actCheckChanged(head, expected);
+                counts.narrower += stateChanged && !stateGrew;
+                counts.uncovered += stateGrew;
+                counts.outcomes += journal.outcomeChanged();
+                counts.inventory += generation != summaryGeneration();
+                journal.pop(false);
+            }
         }
         else
         {
@@ -1044,6 +1227,44 @@ void AbstractInterpretation::installComponentInput(const ICFGNode* node, Compone
         definedValues_.erase(node);
 }
 
+bool AbstractInterpretation::ComponentInput::coversRoutes(const ComponentInput& current) const
+{
+    if (routes.size() != current.routes.size())
+        return false;
+    auto previous = routes.begin();
+    for (const auto& [id, input] : current.routes)
+    {
+        if (id != previous->first || input.support != previous->second.support ||
+                input.state.isSubsetOf(previous->second.state) != CheckResult::True)
+            return false;
+        ++previous;
+    }
+    return true;
+}
+
+bool AbstractInterpretation::hasOutsideCalleeCaller(
+    const ICFGNode* node, const Set<const ICFGNode*>& inside) const
+{
+    const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+    if (!call || SVFUtil::isExtCall(call->getCalledFunction()))
+        return false;
+    const auto sharedEntry = [&](const FunObjVar* fun)
+    {
+        const auto* entry = icfg->getFunEntryICFGNode(fun);
+        for (const auto* edge : entry->getInEdges())
+            if (SVFUtil::isa<CallCFGEdge>(edge) && !inside.count(edge->getSrcNode()))
+                return true;
+        return false;
+    };
+    if (const auto* callee = call->getCalledFunction())
+        return sharedEntry(callee);
+    if (callGraph->hasIndCSCallees(call))
+        for (const auto* callee : callGraph->getIndCSCallees(call))
+            if (!callee->isDeclaration() && sharedEntry(callee))
+                return true;
+    return false;
+}
+
 bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* comp,
                                                          bool& inputInstalled)
 {
@@ -1063,9 +1284,9 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         CensusAt censusAt(head);
         collectComponentScalarInputs(head, input->state);
     }
+    Set<const ICFGNode*> visited{head};
     if (!singleton)
     {
-        Set<const ICFGNode*> visited{head};
         std::vector<const ICFGWTOComp*> pending{comp};
         while (!pending.empty())
         {
@@ -1088,44 +1309,19 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                 collectComponentScalarInputs(node, input->state);
             }
         }
+        if (ComponentMemoRoutesOption())
+            for (const auto* node : visited)
+                if (node != head)
+                    collectComponentRouteInputs(node, visited, input->routes);
     }
-    static const bool memoRoutes = std::getenv("AE_MEMO_ROUTES") != nullptr;
-    if (memoRoutes && !singleton)
-    {
-        Set<const ICFGNode*> inside;
-        std::vector<const ICFGNode*> order;
-        std::vector<const ICFGWTOComp*> pending{comp};
-        while (!pending.empty())
-        {
-            const ICFGWTOComp* next = pending.back();
-            pending.pop_back();
-            if (const auto* bodyNode = SVFUtil::dyn_cast<ICFGSingletonWTO>(next))
-            {
-                if (inside.insert(bodyNode->getICFGNode()).second)
-                    order.push_back(bodyNode->getICFGNode());
-                continue;
-            }
-            const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(next);
-            if (inside.insert(cycle->head()->getICFGNode()).second)
-                order.push_back(cycle->head()->getICFGNode());
-            for (const auto* child : cycle->getWTOComponents())
-                pending.push_back(child);
-        }
-        for (const ICFGNode* node : order)
-            if (node != head)
-                collectComponentRouteInputs(node, inside, input->routeInputs);
-    }
-    const auto routesCovered = [&](const ComponentInput& before)
-    {
-        const auto& now = input->routeInputs;
-        if (now.size() != before.routeInputs.size())
-            return false;
-        for (std::size_t i = 0; i < now.size(); ++i)
-            if (now[i].first != before.routeInputs[i].first ||
-                    now[i].second.isSubsetOf(before.routeInputs[i].second) != CheckResult::True)
+    if (ComponentMemoSkipSharedCalls())
+        for (const auto* node : visited)
+            if (hasOutsideCalleeCaller(node, visited))
                 return false;
-        return true;
-    };
+    if (ComponentMemoGEPOffsets())
+        for (const auto& detector : detectors)
+            if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
+                input->gepOffsetRevision = overflow->gepOffsetRevision();
     const summary::Cache::Key key{head, callContext()};
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
@@ -1147,16 +1343,27 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             }
         return heads;
     }();
-    if (!noMemo && !noMemoHeads.count(head->getId()) && previous != componentMemo_.inputs.end() &&
+    // actHitUsable comes last: it refuses hits that put-back cannot serve
+    // under empty overlays, before any put-back or lastContexts write.
+    const bool covered = !noMemo && !noMemoHeads.count(head->getId()) &&
+            previous != componentMemo_.inputs.end() &&
             lastContexts.find(head) != lastContexts.end() &&
             lastContexts.at(head) == callContext() &&
             input->hasDefinedValues == previous->second.hasDefinedValues &&
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
+            input->gepOffsetRevision == previous->second.gepOffsetRevision &&
             input->state.isSubsetOf(previous->second.state) == CheckResult::True &&
-            routesCovered(previous->second) && !memoSharedCalleeMiss(comp, head) &&
-            actHitUsable(comp, head))
+            previous->second.coversRoutes(*input) && !memoSharedCalleeMiss(comp, head) &&
+            actHitUsable(comp, head);
+    if (covered)
+    {
+        // Verification keeps the fresh output. Associate it with the input
+        // that produced it, just as an ordinary miss does.
+        if (ComponentMemoCheckOption())
+            componentMemo_.inputs.insert_or_assign(key, std::move(*input));
         return true;
+    }
     if (mergedState)
     {
         installComponentInput(head, ComponentInput{std::move(*mergedState), input->definedValues,
@@ -1258,18 +1465,26 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
     if (skipRecursiveCall(callNode))
         return;
 
+    const ICFGNode* retNode = callNode->getRetICFGNode();
+    const auto resumeCall = [&]
+    {
+        copyAbstractState(callNode, retNode);
+        // The caller state replaces the old output of the return component.
+        // A memo hit would now leave the copy in place and lose callee flow.
+        if (ComponentMemoInvalidateReturns())
+            componentMemo_.lastContexts.erase(retNode);
+    };
+
     // Direct call: callee is known
     if (const FunObjVar* callee = callNode->getCalledFunction())
     {
         const ICFGNode* calleeEntry = icfg->getFunEntryICFGNode(callee);
         handleFunction(calleeEntry, callNode);
-        const RetICFGNode* retNode = callNode->getRetICFGNode();
-        copyAbstractState(callNode, retNode);
+        resumeCall();
         return;
     }
 
     // Indirect call: use Andersen's call graph to get all resolved callees.
-    const RetICFGNode* retNode = callNode->getRetICFGNode();
     if (callGraph->hasIndCSCallees(callNode))
     {
         const auto& callees = callGraph->getIndCSCallees(callNode);
@@ -1283,7 +1498,7 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
         }
     }
     // Resume return node from caller's state (context-insensitive)
-    copyAbstractState(callNode, retNode);
+    resumeCall();
 }
 
 bool AbstractInterpretation::mergeStatesFromPredecessors(
@@ -1305,7 +1520,7 @@ bool AbstractInterpretation::mergeStatesFromPredecessors(
             shouldMerge = true;
         else if (SVFUtil::isa<CallCFGEdge>(edge))
         {
-            shouldMerge = true;
+            shouldMerge = entryJoins(node, predecessor);
         }
         else if (SVFUtil::isa<RetCFGEdge>(edge))
         {
@@ -1514,12 +1729,12 @@ void AbstractInterpretation::updateStateOnCall(const CallPE* callPE)
     for (u32_t i = 0; i < callPE->getOpVarNum(); i++)
     {
         const ICFGNode* opICFGNode = callPE->getOpCallICFGNode(i);
-        if (hasAbsState(opICFGNode))
+        if (hasAbsState(opICFGNode) && entryJoins(node, opICFGNode))
         {
+            CensusVia via(opICFGNode);
             interval.joinWith(getInterval(callPE->getOpVar(i), opICFGNode));
             addresses.joinWith(getAddressSet(callPE->getOpVar(i),
                                              opICFGNode));
-
         }
     }
     updateValue(res, interval, addresses, node);
@@ -1529,10 +1744,14 @@ void AbstractInterpretation::updateStateOnCall(const CallPE* callPE)
 void AbstractInterpretation::updateStateOnRet(const RetPE* retPE)
 {
     const ICFGNode* node = retPE->getICFGNode();
+    AddressSet addresses = getAddressSet(retPE->getRHSVar(), node);
+    const FunObjVar* callee = retPE->getFunExitICFGNode()->getFun();
+    if (retPE->getLHSVar()->isPointer() &&
+            ExtAPI::getExtAPI()->hasExtFuncAnnotation(callee, "OVERWRITE_EXTAPI_BODY"))
+        utils->refinePointerReturn(callee, addresses);
     updateValue(retPE->getLHSVar(),
                 getInterval(retPE->getRHSVar(), node),
-                getAddressSet(retPE->getRHSVar(), node), node);
-    return;
+                addresses, node);
 }
 
 void AbstractInterpretation::updateStateOnAddr(const AddrStmt* addr)
@@ -1547,6 +1766,7 @@ void AbstractInterpretation::updateStateOnAddr(const AddrStmt* addr)
         interval.meetWith(
             utils->getRangeLimitFromType(addr->getRHSVar()->getType()));
     updateValue(addr->getLHSVar(), interval, addresses, node);
+    recordAllocationSize(addr);
     if (addr->isHostedArgv())
         updateMemoryValue(locationOf(object), Interval::bottom(), hostedArgvStartupContents(), node);
     if (addr->isZeroInitialized())
@@ -1711,21 +1931,8 @@ void AbstractInterpretation::updateStateOnCmp(const CmpStmt* cmp)
     }
     else if (addressComparison)
     {
-        const auto containsBlackHole = [&](const SVF::AddressSet& addresses)
-        {
-            if (!addresses.isFinite())
-                return true;
-            return std::any_of(addresses.begin(), addresses.end(),
-                               [&](SVF::Location location)
-            {
-                const ObjVar* object = objectAt(location);
-                const BaseObjVar* base = object
-                                         ? svfir->getBaseObject(object->getId()) : nullptr;
-                return base && base->isBlackHoleObj();
-            });
-        };
-        const bool unknownAddress = containsBlackHole(lhsAddresses) ||
-                                    containsBlackHole(rhsAddresses);
+        const bool unknownAddress = hasUnknownPointerAddress(lhsAddresses) ||
+                                    hasUnknownPointerAddress(rhsAddresses);
         const bool exact = lhsAddresses.isSingleton() &&
                            rhsAddresses.isSingleton() && !unknownAddress;
         const bool disjoint = lhsAddresses.isFinite() &&
@@ -1946,7 +2153,7 @@ void AbstractInterpretation::updateStateOnCopy(const CopyStmt* copy)
     {
         // Preserve the existing policy: no value is assigned by this cast.
     }
-    else if (copy->getCopyKind() == CopyStmt::PTRTOINT)
+    else if (copy->isPtr2Int())
     {
         updateInterval(lhsVar, SVF::Interval::top(), node);
     }

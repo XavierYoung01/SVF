@@ -468,7 +468,8 @@ public:
         UITOFP,     // UInt -> floating point
         SITOFP,     // SInt -> floating point
         INTTOPTR,   // Integer -> Pointer
-        PTRTOINT    // Pointer -> Integer
+        PTRTOINT,   // Pointer -> Integer
+        PTRTOINT_LOSSLESS // Integral address-space-zero pointer, without truncation
     };
     /// Methods for support type inquiry through isa, cast, and dyn_cast:
     //@{
@@ -509,7 +510,7 @@ public:
 
     inline bool isPtr2Int() const
     {
-        return copyKind == PTRTOINT;
+        return copyKind == PTRTOINT || copyKind == PTRTOINT_LOSSLESS;
     }
 
     inline bool isZext() const

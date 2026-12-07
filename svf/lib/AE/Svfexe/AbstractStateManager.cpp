@@ -308,6 +308,8 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
             const NodeID field = svfir->getGepObjVar(base->getId(), index);
             result.insert(locationOf(SVFUtil::cast<ObjVar>(svfir->getGNode(field))));
         }
+    if (bases.contains(Location::searchInterior()))
+        result.insert(Location::searchInterior());
     return result;
 }
 
@@ -353,13 +355,7 @@ AbstractInterpretation::getAllocaInstByteSize(const AddrStmt* address)
     };
     for (const SVFVar* value : address->getArrSize())
     {
-        // K exception: the retired value is read before getInterval, whose
-        // default fill would install Top at the definition node.
-        SVF::Interval size;
-        if (actRetiredInterval(value, size))
-            actNoteSizeFallback();
-        else
-            size = getInterval(value, node);
+        SVF::Interval size = getInterval(value, node);
         const u64_t lb = size.isBottom() ? 0 : static_cast<u64_t>(std::clamp<s64_t>(
                 finiteEndpoint(size.lower(), 0), 0, Options::MaxFieldLimit()));
         const u64_t ub = size.isBottom() ? Options::MaxFieldLimit() :
@@ -370,6 +366,87 @@ AbstractInterpretation::getAllocaInstByteSize(const AddrStmt* address)
         upper = multiply(upper, ub);
     }
     return {static_cast<u32_t>(std::min(lower, upper)), static_cast<u32_t>(upper)};
+}
+
+static const Option<bool> AllocationSizeState(
+    "ae-allocation-size-state",
+    "Carry allocation extents in the current Box state for memory access checks",
+    true);
+
+bool AbstractInterpretation::allocationSizeStateEnabled()
+{
+    return AllocationSizeState();
+}
+
+void AbstractInterpretation::recordAllocationSize(const AddrStmt* address)
+{
+    if (!AllocationSizeState())
+        return;
+    const auto* base = SVFUtil::dyn_cast<BaseObjVar>(address->getRHSVar());
+    if (!base || base->isConstantByteSize() || base->isBlackHoleObj() || base->isFunction())
+        return;
+    const auto* node = address->getICFGNode();
+    const Interval unknown(Bound::finite(Rational(0)), Bound::plusInfinity());
+    Interval result = unknown;
+    if (address->isHostedArgv())
+    {
+        const auto bounds = getAllocaInstByteSize(address);
+        const auto max = std::numeric_limits<u32_t>::max();
+        result = Interval(Bound::finite(Rational(bounds.lowerBound)),
+                          bounds.upperBound == max ? Bound::plusInfinity() :
+                          Bound::finite(Rational(bounds.upperBound)));
+    }
+    else if (!address->getArrSize().empty())
+    {
+        result = Interval::singleton(Rational(1));
+        for (const auto* factor : address->getArrSize())
+        {
+            const auto* type = SVFUtil::dyn_cast<SVFIntegerType>(factor->getType());
+            const auto value = getInterval(factor, node);
+            const Interval bytes = !type || value.isBottom() ? unknown :
+                wrapIntegerInterval(value, type->getBitWidth(), false);
+            result = multiply(result, bytes);
+        }
+    }
+    ensureState(node).observeAllocationSize(base->getId(), result);
+}
+
+std::optional<AbstractInterpretation::AllocationSizeBounds>
+AbstractInterpretation::getAllocationSizeAt(
+    const BaseObjVar& base, const ICFGNode* access, const AddrStmt*& allocation)
+{
+    allocation = nullptr;
+    if (base.isConstantByteSize())
+    {
+        const auto size = base.getByteSizeOfObj();
+        return AllocationSizeBounds{size, size};
+    }
+    if (const auto* origin = base.getICFGNode())
+        for (const auto* stmt : origin->getSVFStmts())
+            if (const auto* addr = SVFUtil::dyn_cast<AddrStmt>(stmt);
+                    addr && (!AllocationSizeState() || addr->getRHSVar() == &base))
+                allocation = addr;
+    if (!AllocationSizeState())
+        return allocation ? std::optional{getAllocaInstByteSize(allocation)} : std::nullopt;
+    const auto* size = hasAbsState(access) ? state(access).allocationSize(base.getId()) : nullptr;
+    if (!size)
+        return std::nullopt;
+    const auto clamp = [](const Bound& endpoint)
+    {
+        constexpr auto max = std::numeric_limits<u32_t>::max();
+        if (endpoint.isPlusInfinity() ||
+                (endpoint.isFinite() && endpoint.value() >= Rational(max)))
+            return max;
+        return static_cast<u32_t>(std::max<s64_t>(0, finiteEndpoint(endpoint, 0)));
+    };
+    auto lower = clamp(size->lower());
+    // GEP byte offsets can use the field limit as a fallback for an
+    // unbounded index. Keep the legacy proof ceiling for dynamic objects
+    // so an extent larger than the limit cannot turn that fallback into a
+    // proof. Retain the full extent in the abstract state for memoization.
+    if (!allocation || !allocation->isHostedArgv())
+        lower = std::min(lower, Options::MaxFieldLimit());
+    return AllocationSizeBounds{lower, clamp(size->upper())};
 }
 
 SVF::Interval AbstractInterpretation::unknownInterval(const SVFVar* var) const
@@ -1486,8 +1563,19 @@ bool AbstractInterpretation::isBranchEdgeFeasibleAt(
         return isSwitchBranchEdgeFeasible(edge,
                                           getInterval(condition, predecessor));
     }
-    if (!SVFUtil::isa<CmpStmt>(*condition->getInEdges().begin()))
+    const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(*condition->getInEdges().begin());
+    if (!cmp)
         return isSwitchBranchEdgeFeasible(edge, getInterval(condition, predecessor));
+    if (const ValVar* operand = nullComparisonOperand(*cmp))
+    {
+        const AddressSet addresses = getAddressSet(operand, predecessor);
+        const bool equal =
+            (cmp->getPredicate() == CmpStmt::ICMP_EQ) ==
+            (edge->getSuccessorCondValue() == 1);
+        if (!addresses.isBottom() && !hasUnknownPointerAddress(addresses) &&
+                refineNullComparison(addresses, equal).isBottom())
+            return false;
+    }
     SVF::Interval result = getInterval(condition, predecessor);
     result.meetWith(SVF::Interval::singleton(
                         SVF::Rational(edge->getSuccessorCondValue())));

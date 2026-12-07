@@ -70,8 +70,10 @@ protected:
     void forgetScalarValues(State& state) const;
     void updateFlowState(const ICFGNode*, State state);
     void collectComponentScalarInputs(const ICFGNode*, State&) override;
-    bool actRetiredInterval(const SVFVar*, SVF::Interval&) override;
     void scatterCycleValues(const State&, const ICFGNode*);
+
+private:
+    Map<const ValVar*, std::vector<std::pair<const SVFBasicBlock*, bool>>> nullGuards_;
 };
 
 class FullSparseAbstractInterpretation : public SemiSparseAbstractInterpretation
@@ -89,7 +91,7 @@ protected:
     std::optional<ComponentInput> probeComponentInput(const ICFGNode*) override;
     void installComponentInput(const ICFGNode*, ComponentInput) override;
     void collectComponentRouteInputs(const ICFGNode*, const Set<const ICFGNode*>&,
-                                     std::vector<std::pair<NodeID, State>>&) override;
+                                     ComponentRoutes&) override;
     State propagatedState(const State& source) const override;
     void storeValue(const ValVar* pointer, const Interval& interval,
                     const AddressSet& addresses, const ICFGNode* node,

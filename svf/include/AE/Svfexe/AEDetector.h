@@ -227,8 +227,15 @@ public:
     void addToGepObjOffsetFromBase(const GepObjVar* obj, const Interval& offset)
     {
         GepOffsetLock lock;
-        gepObjOffsetFromBase[obj] = offset;
+        const auto& offsets = std::as_const(gepObjOffsetFromBase);
+        const auto old = offsets.find(obj);
+        if (old != offsets.end() && old->second == offset)
+            return;
+        gepObjOffsetFromBase.insert_or_assign(obj, offset);
+        gepOffsetRevision_ = static_cast<std::uint64_t>(gepOffsetRevision_) + 1;
     }
+
+    std::uint64_t gepOffsetRevision() const { return gepOffsetRevision_; }
 
     /**
      * @brief Checks if a GEP object has an associated offset.
@@ -246,18 +253,7 @@ public:
      * @param obj Pointer to the GEP object.
      * @return The interval value of the offset.
      */
-    Interval getGepObjOffsetFromBase(const GepObjVar* obj) const
-    {
-        GepOffsetLock lock;
-        auto offset = gepObjOffsetFromBase.find(obj);
-        if (offset != gepObjOffsetFromBase.end())
-            return offset->second;
-        else
-        {
-            assert(false && "GepObjVar not found in gepObjOffsetFromBase");
-            abort();
-        }
-    }
+    Interval getGepObjOffsetFromBase(const GepObjVar* obj) const;
 
     /**
      * @brief Retrieves the access offset for a given object and GEP statement.
@@ -381,10 +377,13 @@ private:
 
 private:
     AbstractInterpretation& analysis() const;
+    void joinGepOffsets(const ICFGNode* node, const SVF::AddressSet& objAddrs,
+                        const Interval& offset);
     AbstractInterpretation* analysis_ = nullptr;
     RangeObserver observer_;
-    std::vector<const GepObjVar*> gepTargets_;
     summary::JournaledMap<Map<const GepObjVar*, Interval>> gepObjOffsetFromBase{"gep-offsets", 25};
+    summary::JournaledMap<Map<const GepObjVar*, u32_t>> gepOffsetGrowth{"gep-offset-growth", 25};
+    summary::JournaledValue<std::uint64_t> gepOffsetRevision_{"gep-offset-revision", 0, 24};
     Map<std::string, std::vector<std::pair<u32_t, u32_t>>> extAPIBufOverflowCheckRules; ///< Rules for checking buffer overflows in external APIs.
     Set<std::string> bugLoc; ///< Set of locations where bugs have been reported.
     SVFBugReport recoder; ///< Recorder for abstract execution bugs.

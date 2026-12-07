@@ -1354,6 +1354,13 @@ void LLVMModuleSet::buildFunToFunMap()
             newFun2AnnoMap.insert({newKey, it->second});
         }
     }
+    // A sole annotation containing OVERWRITE keeps these cloned bodies
+    // classified as ordinary functions by both is_ext implementations.
+    if (RelationalOptions::NullableExternalReturns() ||
+            RelationalOptions::SearchInteriorReturns())
+        for (const Function* clone : clonedFuncs)
+            if (!clone->isDeclaration())
+                newFun2AnnoMap[clone->getName().str()] = {"OVERWRITE_EXTAPI_BODY"};
     ExtFun2Annotations.swap(newFun2AnnoMap);
 
     // Remove ExtAPI module from modules

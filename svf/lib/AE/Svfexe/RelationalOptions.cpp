@@ -28,6 +28,18 @@ const Option<bool> RelationalOptions::AllocSize(
     "ae-alloc-size", "Size(o) prototype: heap allocation size operands as pack coordinates, checked at GEPs", false);
 const Option<bool> RelationalOptions::LibcValueModels(
     "ae-libc-values", "Use hosted GNU libc startup and value models", false);
+const Option<bool> RelationalOptions::NullableExternalReturns(
+    "ae-nullable-external-returns",
+    "Include NULL in nullable library returns and refine NULL comparisons", true);
+const Option<bool> RelationalOptions::SearchInteriorReturns(
+    "ae-search-interior-returns",
+    "Allow unknown interior addresses in library search and tokenizer returns", true);
+const Option<bool> RelationalOptions::JoinGepOffsets(
+    "ae-join-gep-offsets", "Join detector offsets for each GEP field object", true);
+const Option<bool> RelationalOptions::WidenLoopValues(
+    "ae-widen-loop-values", "Join every abstract state facet at widening points", true);
+const Option<u32_t> RelationalOptions::LoopAddressGrowth(
+    "ae-loop-address-growth", "Address growth steps before widening to all fields (0 keeps joins)", 2);
 const Option<bool> RelationalOptions::HostedArgv(
     "ae-hosted-argv", "Model the hosted main argument vector and its extent", false);
 const Option<bool> RelationalOptions::GetoptBounds(

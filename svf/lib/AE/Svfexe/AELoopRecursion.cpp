@@ -32,6 +32,7 @@
 
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/PAG.h"
 #include "Util/Options.h"
 #include "WPA/Andersen.h"
@@ -236,6 +237,17 @@ bool AbstractInterpretation::widenCycleState(
     const State& previousDense = static_cast<const State&>(previous);
     const State& currentDense = static_cast<const State&>(current);
     State next = previousDense;
+    const ICFGNode* head = cycle->head()->getICFGNode();
+    if (RelationalOptions::WidenLoopValues())
+    {
+        // The product widening joins both initialization guards, addresses
+        // and lifetimes, and widens the numerical payload.
+        next.widenWith(currentDense);
+        widenGrowingAddresses(previousDense, next);
+        const bool fixpoint = next.isIdenticalTo(previousDense);
+        abstractTrace_.insert_or_assign(head, std::move(next));
+        return fixpoint;
+    }
     for (SVF::Variable variable : previousDense.initializedVariables())
     {
         SVF::Interval value = previousDense.interval(variable);
@@ -287,9 +299,48 @@ bool AbstractInterpretation::widenCycleState(
 
     const bool fixpoint =
         equivalentValues(next, previousDense);
-    const ICFGNode* head = cycle->head()->getICFGNode();
     abstractTrace_.insert_or_assign(head, std::move(next));
     return fixpoint;
+}
+
+void AbstractInterpretation::widenGrowingAddresses(const State& previous, State& joined)
+{
+    const u32_t threshold = RelationalOptions::LoopAddressGrowth();
+    if (!loopAddressGrowth_ || !threshold || joined.isBottom())
+        return;
+    for (Variable variable : joined.addresses().nonDefaultVariables())
+    {
+        AddressSet addresses = joined.addressSet(variable);
+        if (addresses.isBottom() || !addresses.isFinite() ||
+                addresses.isSubsetOf(previous.addressSet(variable)))
+            continue;
+        auto& steps = loopAddressGrowth_->steps[variable];
+        if (steps < threshold && ++steps < threshold)
+            continue;
+        const size_t before = addresses.size();
+        std::set<NodeID> bases;
+        for (Location location : addresses)
+            if (const auto* object = objectAt(location))
+                if (const auto* base = svfir->getBaseObject(object->getId());
+                        base && !base->isBlackHoleObj())
+                    bases.insert(base->getId());
+        for (NodeID id : bases)
+        {
+            const auto* base = svfir->getBaseObject(id);
+            const auto fieldLimit = base->getMaxFieldOffsetLimit();
+            if (fieldLimit == 0)
+                continue;
+            const auto lastField = std::min(fieldLimit - 1, Options::MaxFieldLimit());
+            for (u64_t field = 0; field <= lastField; ++field)
+                addresses.insert(locationOf(svfir->getObjVar(svfir->getGepObjVar(base, field))));
+        }
+        if (addresses.size() != before)
+        {
+            // Keep the joined initialization guard for this payload.
+            joined.addresses().assign(variable, std::move(addresses));
+            ++loopAddressGrowth_->widened;
+        }
+    }
 }
 
 bool AbstractInterpretation::narrowCycleState(
@@ -301,18 +352,26 @@ bool AbstractInterpretation::narrowCycleState(
         return true;
     const State& previousDense = static_cast<const State&>(previous);
     const State& currentDense = static_cast<const State&>(current);
+    const bool allFacets = RelationalOptions::WidenLoopValues();
     State next = previousDense;
-    for (SVF::Variable variable : previousDense.initializedVariables())
+    const auto variables = allFacets ? previousDense.numerical().supportVariables()
+                                     : previousDense.initializedVariables();
+    for (SVF::Variable variable : variables)
     {
         const SVF::Interval value = previousDense.interval(variable);
         const SVF::Interval incoming = currentDense.interval(variable);
         if (!value.isBottom() && !incoming.isBottom())
-            next.setInterval(variable, SVF::Interval(
-                                 value.lower().isFinite() ? value.lower() : incoming.lower(),
-                                 value.upper().isFinite() ? value.upper() : incoming.upper()));
+        {
+            const Interval narrowed(value.lower().isFinite() ? value.lower() : incoming.lower(),
+                                    value.upper().isFinite() ? value.upper() : incoming.upper());
+            if (allFacets)
+                next.numerical().assignBound(variable, narrowed);
+            else
+                next.setInterval(variable, narrowed);
+        }
     }
-    const bool fixpoint =
-        equivalentValues(next, previousDense);
+    const bool fixpoint = allFacets ? next.isIdenticalTo(previousDense)
+                                   : equivalentValues(next, previousDense);
     if (!fixpoint)
         abstractTrace_.insert_or_assign(head, std::move(next));
     return fixpoint;
@@ -369,7 +428,16 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
     }
 
     bool increasing = true;
+    bool widenOnReplay = false;
     const u32_t widenDelay = Options::WidenDelay();
+    LoopAddressGrowth growth;
+    struct RestoreGrowth
+    {
+        LoopAddressGrowth*& current;
+        LoopAddressGrowth* saved;
+        ~RestoreGrowth() { current = saved; }
+    } restore{loopAddressGrowth_, loopAddressGrowth_};
+    loopAddressGrowth_ = &growth;
     std::unique_ptr<SVF::AbstractDomain> previous;
     u32_t iterations = 0;
     struct ProfileRun
@@ -405,8 +473,22 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         }
         else
         {
-            if (narrowCycleState(*previous, *current, cycle))
+            // Switch the entire product back to widening if replay grows any
+            // Box facet. Virtual dispatch also widens the relational packs.
+            if (RelationalOptions::WidenLoopValues() && !widenOnReplay)
+                widenOnReplay = current->isSubsetOf(*previous) != CheckResult::True;
+            const bool stable = widenOnReplay ? widenCycleState(*previous, *current, cycle)
+                                             : narrowCycleState(*previous, *current, cycle);
+            if (stable)
+            {
+                if (std::getenv("AE_LOOP_PROFILE"))
+                    SVFUtil::outs() << "AE_LOOP_PROFILE head=" << cycle_head->getId()
+                                    << " function=" << cycle_head->getFun()->getName()
+                                    << " iterations=" << iteration + 1
+                                    << " widened=" << growth.widened
+                                    << " replay_widen=" << (widenOnReplay ? 1 : 0) << '\n';
                 break;
+            }
             previous = cloneCycleHeadState(cycle);
         }
 

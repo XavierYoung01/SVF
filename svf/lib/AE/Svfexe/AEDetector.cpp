@@ -123,44 +123,14 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         hasUnknownSizeTarget = true;
                         continue;
                     }
-                    u32_t size = 0;
-                    u32_t lower = 0;
-                    bool knownSize = false;
                     const AddrStmt* allocation = nullptr;
-                    // like `int arr[10]` which has constant size before runtime
-                    if (svfir->getBaseObject(objId)->isConstantByteSize())
-                    {
-                        size = svfir->getBaseObject(objId)->getByteSizeOfObj();
-                        lower = size;
-                        knownSize = true;
-                    }
-                    else
-                    {
-                        // like `int len = ***; int arr[len]`, whose size can only be known in runtime
-                        const ICFGNode* addrNode = svfir->getBaseObject(objId)->getICFGNode();
-                        if (!addrNode)
-                        {
-                            hasUnknownSizeTarget = true;
-                            continue;
-                        }
-                        for (const SVFStmt* stmt2 : addrNode->getSVFStmts())
-                        {
-                            if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
-                            {
-                                const auto bounds = ae.getAllocaInstByteSize(addrStmt);
-                                size = bounds.upperBound;
-                                lower = bounds.lowerBound;
-                                knownSize = true;
-                                allocation = addrStmt;
-                            }
-                        }
-                    }
-
-                    if (!knownSize)
+                    const auto sizes = ae.getAllocationSizeAt(*svfir->getBaseObject(objId), node, allocation);
+                    if (!sizes)
                     {
                         hasUnknownSizeTarget = true;
                         continue;
                     }
+                    const auto [lower, size] = *sizes;
                     if (observer_)
                     {
                         const auto* field = SVFUtil::dyn_cast<GepObjVar>(object);
@@ -471,8 +441,8 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         const SVF::AddressSet& objAddrs,
         const SVF::Interval& offset)
 {
-    (void)node;
-    if (!gepAddrs.isFinite() || !objAddrs.isFinite() || objAddrs.isBottom())
+    if (!gepAddrs.isFinite() || (!RelationalOptions::JoinGepOffsets() &&
+                                (!objAddrs.isFinite() || objAddrs.isBottom())))
         return;
 
     auto& ae = analysis();
@@ -485,6 +455,12 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         return;
 
     GepOffsetLock lock;
+    if (RelationalOptions::JoinGepOffsets())
+    {
+        joinGepOffsets(node, objAddrs, offset);
+        return;
+    }
+
     bool filled = false;
     bool assignedBaseOffset = false;
     for (const auto location : objAddrs)
@@ -522,10 +498,94 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
                 // Once they exist, subsequent GEP sources leave them alone.
                 const Interval combined = SVF::add(found->second, offset);
                 for (const auto* target : tlsGepTargets)
-                    gepObjOffsetFromBase.try_emplace(target, combined);
+                    if (!hasGepObjOffsetFromBase(target))
+                        addToGepObjOffsetFromBase(target, combined);
                 filled = true;
             }
         }
+    }
+}
+
+Interval BufOverflowDetector::getGepObjOffsetFromBase(const GepObjVar* obj) const
+{
+    GepOffsetLock lock;
+    const auto offset = gepObjOffsetFromBase.find(obj);
+    if (offset != gepObjOffsetFromBase.end())
+        return offset->second;
+    if (RelationalOptions::JoinGepOffsets())
+        return Interval::top();
+    assert(false && "GepObjVar not found in gepObjOffsetFromBase");
+    abort();
+}
+
+void BufOverflowDetector::joinGepOffsets(const ICFGNode* node,
+        const SVF::AddressSet& sources, const Interval& offset)
+{
+    // A field object identifies an allocation base and a summarized field.
+    // Several actual offsets for that base can map to the same field.
+    Map<const BaseObjVar*, Interval> contributions;
+    Set<const GepObjVar*> sourceFields;
+    bool unknownSource = !sources.isFinite() || sources.isBottom() || offset.isBottom();
+    if (!unknownSource)
+        for (Location location : sources)
+        {
+            const auto* object = analysis().objectAt(location);
+            if (!object)
+            {
+                unknownSource = true;
+                continue;
+            }
+            if (const auto* field = SVFUtil::dyn_cast<GepObjVar>(object))
+            {
+                sourceFields.insert(field);
+                auto entry = contributions.try_emplace(field->getBaseObj(), Interval::bottom()).first;
+                entry->second.joinWith(add(getGepObjOffsetFromBase(field), offset));
+            }
+            else if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(object);
+                     base && !base->isBlackHoleObj())
+            {
+                auto entry = contributions.try_emplace(base, Interval::bottom()).first;
+                entry->second.joinWith(offset);
+            }
+            else
+                unknownSource = true;
+        }
+
+    // Read every source before writing any target. A summary slot can be
+    // both an input and an output of the same GEP.
+    for (const auto* target : tlsGepTargets)
+    {
+        const auto contribution = contributions.find(target->getBaseObj());
+        const Interval next = unknownSource || contribution == contributions.end()
+                              ? Interval::top() : contribution->second;
+        const auto& oldOffsets = std::as_const(gepObjOffsetFromBase);
+        const auto entry = oldOffsets.find(target);
+        if (entry == oldOffsets.end())
+        {
+            addToGepObjOffsetFromBase(target, next);
+            continue;
+        }
+        if (next.isSubsetOf(entry->second))
+            continue;
+
+        Interval joined = entry->second;
+        joined.joinWith(next);
+        auto& growth = gepOffsetGrowth[target];
+        const bool selfFeeding = sourceFields.count(target) != 0;
+        if (selfFeeding || growth >= Options::WidenDelay())
+        {
+            Interval widened = entry->second;
+            widened.widenWith(joined);
+            joined = std::move(widened);
+        }
+        else
+            ++growth;
+        if (std::getenv("AE_GEP_OFFSET_TRACE"))
+            SVFUtil::errs() << "AE_GEP_OFFSET_JOIN\t" << node->getId() << '\t'
+                            << target->getId() << '\t' << selfFeeding << '\t'
+                            << entry->second.toString() << '\t' << next.toString() << '\t'
+                            << joined.toString() << '\n';
+        addToGepObjOffsetFromBase(target, joined);
     }
 }
 
@@ -615,35 +675,15 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Inter
                           svfir->getBaseObject(objId)->isBlackHoleObj()))
             continue;
         const AddrStmt* allocation = nullptr;
-        u32_t size = 0;
-        u32_t lower = 0;
-        // if the object is a constant size object, get the size directly
-        if (svfir->getBaseObject(objId)->isConstantByteSize())
+        const auto sizes = ae.getAllocationSizeAt(*svfir->getBaseObject(objId), node, allocation);
+        if (!sizes)
         {
-            size = svfir->getBaseObject(objId)->getByteSizeOfObj();
-            lower = size;
-        }
-        else
-        {
-            // if the object is not a constant size object, get the size from the addrStmt
-            const ICFGNode* addrNode = svfir->getBaseObject(objId)->getICFGNode();
-            if (!addrNode)
-            {
-                if (observer_)
-                    continue;
+            if (!observer_)
                 return false;
-            }
-            for (const SVFStmt* stmt2 : addrNode->getSVFStmts())
-            {
-                if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
-                {
-                    allocation = addrStmt;
-                    const auto bounds = ae.getAllocaInstByteSize(addrStmt);
-                    size = bounds.upperBound;
-                    lower = bounds.lowerBound;
-                }
-            }
+            observer_({node, nullptr, value, count, nullptr, nullptr, Interval::top(), len});
+            continue;
         }
+        const auto [lower, size] = *sizes;
 
         if (observer_)
         {

@@ -21,6 +21,7 @@
 //===---------------------------------------------------------------------===//
 
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
+#include "AE/Svfexe/RelationalOptions.h"
 
 #include "Graphs/SVFG.h"
 #include "Graphs/SparseObjGraph.h"
@@ -48,6 +49,39 @@ static const Option<bool> SparseRoutesOption(
 SemiSparseAbstractInterpretation::SemiSparseAbstractInterpretation()
 {
     preAnalysis->initCycleValVars();
+    for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Cmp))
+    {
+        const auto& cmp = *SVFUtil::cast<CmpStmt>(statement);
+        const ValVar* operand = nullComparisonOperand(cmp);
+        if (!operand || cmp.getRes()->getInEdges().size() != 1)
+            continue;
+        const auto* definition = getICFGNode(operand)->getBB();
+        for (const SVFStmt* use : cmp.getRes()->getOutEdges())
+        {
+            const auto* branch = SVFUtil::dyn_cast<BranchStmt>(use);
+            if (!branch || branch->getNumSuccessors() != 2 ||
+                    branch->getSuccessorCondValue(0) != 1 ||
+                    branch->getSuccessorCondValue(1) != 0)
+                continue;
+            const auto* source = branch->getICFGNode();
+            const auto* function = source->getFun();
+            if (!function || operand->getFunction() != function)
+                continue;
+            for (const auto& [successor, value] : branch->getSuccessors())
+            {
+                const auto* block = successor->getBB();
+                // A single incoming ICFG edge makes block dominance imply
+                // edge dominance. Ignore guards whose region can redefine p.
+                if (!block || block == source->getBB() ||
+                        successor->getInEdges().size() != 1 ||
+                        (*successor->getInEdges().begin())->getSrcNode() != source ||
+                        (definition && function->dominate(block, definition)))
+                    continue;
+                nullGuards_[operand].emplace_back(
+                    block, (cmp.getPredicate() == CmpStmt::ICMP_EQ) == (value == 1));
+            }
+        }
+    }
 }
 
 const ICFGNode* SemiSparseAbstractInterpretation::getICFGNode(const ValVar* var) const
@@ -71,10 +105,20 @@ SVF::Interval SemiSparseAbstractInterpretation::getDefinedInterval(const ValVar*
     return Base::getDefinedInterval(var, getICFGNode(var));
 }
 
-SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* var, const ICFGNode* reader)
+SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* var,
+        const ICFGNode* use)
 {
-    preCensusValue(var, reader, getICFGNode(var));
-    return Base::getAddressSet(var, getICFGNode(var));
+    preCensusValue(var, use, getICFGNode(var));
+    AddressSet value = Base::getAddressSet(var, getICFGNode(var));
+    if (!var->isPointer() || !use->getBB() || value.isBottom() ||
+            use->getFun() != var->getFunction())
+        return value;
+    const auto guards = nullGuards_.find(var);
+    if (guards != nullGuards_.end())
+        for (const auto& [block, equal] : guards->second)
+            if (use->getFun()->dominate(block, use->getBB()))
+                value = refineNullComparison(std::move(value), equal);
+    return value;
 }
 
 bool SemiSparseAbstractInterpretation::hasAbsValue(const ValVar* var, const ICFGNode* reader) const
@@ -223,6 +267,7 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
         if (!hasAbsState(predecessor)) continue;
         const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
         if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
+        if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor)) continue;
         if (SVFUtil::isa<RetCFGEdge>(edge))
             preCensusRead(node, SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode(), CensusRead::Flow);
         if (SVFUtil::isa<RetCFGEdge>(edge) && Options::HandleRecur() != TOP &&
@@ -244,23 +289,10 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     return hasFeasiblePredecessor;
 }
 
-bool SemiSparseAbstractInterpretation::actRetiredInterval(const SVFVar* operand, SVF::Interval& out)
-{
-    const auto* var = SVFUtil::dyn_cast<ValVar>(operand);
-    if (!actEmptyOn() || !var || !adapter_.contains(*var) || SVFUtil::isa<ConstIntValVar>(var))
-        return false;
-    const ICFGNode* def = getICFGNode(var);
-    if (!def || Base::hasAbsValue(var, def))
-        return false;
-    const auto retired = actRetired_.find(def);
-    if (retired == actRetired_.end() || !retired->second.state)
-        return false;
-    const SVF::Variable key = adapter_.variable(*var);
-    if (!retired->second.state->hasValue(key))
-        return false;
-    out = retired->second.state->interval(key);
-    return true;
-}
+static const Option<bool> ComponentMemoTransferOperands(
+    "ae-component-memo-transfer-operands",
+    "Include store destinations and actual call arguments in the component memo key",
+    true);
 
 void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
     const ICFGNode* node, State& input)
@@ -275,50 +307,45 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
             input.assignValueFrom(key, state(getICFGNode(var)), key);
         }
     };
+    const bool includeTransferOperands = ComponentMemoTransferOperands();
     for (const SVFStmt* statement : node->getSVFStmts())
     {
         if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
             copyValue(branch->getCondition());
+        else if (const auto* callPE = SVFUtil::dyn_cast<CallPE>(statement))
+        {
+            // C: the entry's key holds the actuals its transfer reads.
+            for (u32_t index = 0; index < callPE->getOpVarNum(); ++index)
+            {
+                const ICFGNode* site = callPE->getOpCallICFGNode(index);
+                if (!entryJoins(node, site))
+                    continue;
+                CensusVia via(site);
+                copyValue(callPE->getOpVar(index));
+            }
+        }
         else if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(statement))
             for (u32_t index = 0; index < multi->getOpVarNum(); ++index)
                 copyValue(multi->getOpVar(index));
         else
             copyValue(statement->getSrcNode());
 
+        if (includeTransferOperands)
+            if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement))
+                copyValue(store->getDstNode());
+
         if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(statement))
             for (const auto& offset : gep->getOffsetVarAndGepTypePairVec())
                 copyValue(offset.first);
+        if (allocationSizeStateEnabled())
+            if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement))
+                for (const auto* factor : address->getArrSize())
+                    copyValue(factor);
     }
-    // AE_MEMO_SIZE (experiment): the detectors read the allocation size of
-    // every object a pointer operand may reach; key on those size values too.
-    static const bool memoSize = std::getenv("AE_MEMO_SIZE") != nullptr;
-    if (!memoSize)
-        return;
-    auto* pta = preAnalysis->getPointerAnalysis();
-    PAG* pag = PAG::getPAG();
-    const auto pointer = [&](const SVFVar* var)
-    {
-        if (!var || !SVFUtil::isa<ValVar>(var) || !var->isPointer())
-            return;
-        for (NodeID id : pta->getPts(var->getId()))
-        {
-            const BaseObjVar* base = pag->getBaseObject(id);
-            if (!base || base->isConstantByteSize() || !base->getICFGNode())
-                continue;
-            for (const SVFStmt* statement : base->getICFGNode()->getSVFStmts())
-                if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement))
-                    for (const SVFVar* size : address->getArrSize())
-                        copyValue(size);
-        }
-    };
-    for (const SVFStmt* statement : node->getSVFStmts())
-    {
-        pointer(statement->getSrcNode());
-        pointer(statement->getDstNode());
-    }
-    if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
-        for (const SVFVar* argument : call->getActualParms())
-            pointer(argument);
+    if (includeTransferOperands)
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+            for (const auto* argument : call->getActualParms())
+                copyValue(argument);
 }
 
 std::unique_ptr<SVF::AbstractDomain>
@@ -330,14 +357,37 @@ SemiSparseAbstractInterpretation::cloneCycleHeadState(const ICFGCycleWTO* cycle)
     for (const ValVar* var : preAnalysis->getCycleValVars(cycle))
     {
         const ICFGNode* defSite = var->getICFGNode();
-        if (!defSite || !hasAbsValue(var, defSite) || !adapter_.contains(*var)) continue;
-        assignValue(snapshot, adapter_.variable(*var), getInterval(var, defSite), getAddressSet(var, defSite));
+        if (!defSite || !adapter_.contains(*var))
+            continue;
+        if (RelationalOptions::WidenLoopValues())
+        {
+            defSite = getICFGNode(var);
+            if (hasAbsState(defSite))
+            {
+                const auto variable = adapter_.variable(*var);
+                snapshot.assignValueFrom(variable, state(defSite), variable);
+            }
+        }
+        else if (hasAbsValue(var, defSite))
+            assignValue(snapshot, adapter_.variable(*var), getInterval(var, defSite), getAddressSet(var, defSite));
     }
     return std::make_unique<State>(std::move(snapshot));
 }
 
 void SemiSparseAbstractInterpretation::scatterCycleValues(const State& snapshot, const ICFGNode* node)
 {
+    if (RelationalOptions::WidenLoopValues())
+    {
+        for (Variable variable : scalarVariables(snapshot))
+            if (const ValVar* var = adapter_.value(variable))
+            {
+                const auto* defSite = getICFGNode(var);
+                if (!hasAbsState(defSite))
+                    continue;
+                ensureState(defSite).assignValueFrom(variable, snapshot, variable);
+            }
+        return;
+    }
     for (SVF::Variable variable : snapshot.initializedVariables())
         if (const ValVar* var = adapter_.value(variable))
         {
@@ -450,6 +500,7 @@ propagatedState(const State& source) const
         return bottomState();
     State result = topState();
     result.lifetimes() = source.lifetimes();
+    result.copyAllocationSizesFrom(source);
     return result;
 }
 
@@ -504,17 +555,6 @@ FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node)
     return input;
 }
 
-void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNode* node,
-        const Set<const ICFGNode*>& inside, std::vector<std::pair<NodeID, State>>& out)
-{
-    for (const auto* edge : objRoutes_->getInputs(node))
-    {
-        const ICFGNode* source = edge->getSrcNode()->getICFGNode();
-        if (!inside.count(source) && hasAbsState(source))
-            out.emplace_back(source->getId(), state(source));
-    }
-}
-
 void FullSparseAbstractInterpretation::installComponentInput(const ICFGNode* node,
                                                             ComponentInput input)
 {
@@ -542,6 +582,22 @@ void FullSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
     }
 }
 
+void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNode* node,
+        const Set<const ICFGNode*>& inside, ComponentRoutes& inputs)
+{
+    for (const auto* edge : objRoutes_->getInputs(node))
+    {
+        const auto* source = edge->getSrcNode()->getICFGNode();
+        if (inside.count(source) || inputs.count(source->getId()) || !hasAbsState(source))
+            continue;
+        auto sourceState = state(source);
+        collectComponentScalarInputs(source, sourceState);
+        const auto support = std::as_const(memoryDefinitionSupport_).find(source);
+        inputs.emplace(source->getId(), ComponentRouteInput{std::move(sourceState),
+                       support == memoryDefinitionSupport_.end() ? NodeBS{} : support->second});
+    }
+}
+
 bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
@@ -566,10 +622,14 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const NodeID blackHole = svfir->getBlackHoleNode();
     Map<const IntraCFGEdge*, bool> armLive;
     CensusAt censusAt(node);
+    const bool entry = SVFUtil::isa<FunEntryICFGNode>(node);
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
         const ICFGNode* source = sourceNode->getICFGNode();
+        // C: memory enters a callee only through its activating call site.
+        if (entry && source != node && SVFUtil::isa<CallICFGNode>(source) && !entryJoins(node, source))
+            continue;
         if (source != node || previous)
             preCensusRead(node, source, CensusRead::Route);
         const State* input =
@@ -611,6 +671,19 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     live |= pending;
             }
             dropped.intersectWithComplement(live);
+        }
+        static const char* probeNode = std::getenv("AE_PROBE_MERGE");
+        if (probeNode && node->getId() == (NodeID)std::atoi(probeNode))
+        {
+            std::string bases, drops;
+            for (NodeID base : edge->getBases())
+                bases += std::to_string(base) + ",";
+            for (NodeID base : dropped)
+                drops += std::to_string(base) + ",";
+            SVFUtil::errs() << "AE_PROBE_MERGE node=" << node->getId() << " source=" << source->getId()
+                            << " live=" << hasAbsState(source) << " branch=" << (sourceNode->branch != nullptr)
+                            << " arrivals=" << (objRoutes_->getArrivals(edge) != nullptr)
+                            << " bases=" << bases << " dropped=" << drops << '\n';
         }
         static const NodeBS noSupport;
         const auto sourceSupport = std::as_const(memoryDefinitionSupport_).find(source);

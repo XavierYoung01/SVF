@@ -105,6 +105,13 @@ class TableBase;
 class PartBase;
 struct Entry;
 
+struct CellChanges
+{
+    const char* table;
+    std::size_t changed = 0;
+    std::size_t grew = 0;
+};
+
 /// One replayable side effect outside the journaled tables.
 struct Effect
 {
@@ -125,6 +132,8 @@ public:
         /// Activations run or covered in this frame, by function.
         std::map<const FunObjVar*, std::uint64_t> activations;
         bool poisoned = false;
+        bool checking = false;
+        bool newOutcome = false;
     };
 
     static Journal& get()
@@ -153,15 +162,25 @@ public:
     {
         return ++sequence_;
     }
+    bool checking() const { return checks_ != 0; }
 
-    void push()
+    void push(bool checking = false)
     {
         frames_.emplace_back();
         frames_.back().id = ++nextId_;
+        frames_.back().checking = checking;
+        checks_ += checking;
         recording_ = true;
     }
     /// Pop the top frame. With capture, return its inputs, outputs and effects.
     std::unique_ptr<Entry> pop(bool capture);
+    std::vector<CellChanges> changedCells() const;
+    bool outcomeChanged() const { return frames_.back().newOutcome; }
+    static void noteOutcomeChange()
+    {
+        if (recording())
+            get().frames_.back().newOutcome = true;
+    }
 
     /// A whole-table read or write: the activation cannot be summarised.
     static void poison()
@@ -235,6 +254,7 @@ private:
     std::uint64_t nextId_ = 0;
     std::uint64_t sequence_ = 0;
     int suppress_ = 0;
+    std::size_t checks_ = 0;
     bool signatures_ = false;
 };
 
@@ -273,6 +293,7 @@ public:
         return priority_;
     }
     virtual std::unique_ptr<PartBase> capture(std::size_t level) const = 0;
+    virtual CellChanges changedCells(std::size_t level) const = 0;
     /// Move the log at level into level - 1 (or drop it at level 0).
     virtual void mergeDown(std::size_t level) const = 0;
 
@@ -299,6 +320,26 @@ struct DefaultEqual
     bool operator()(const T& left, const T& right) const
     {
         return left == right;
+    }
+};
+
+template <typename Policy, typename Value, typename = void>
+struct MemoCoverage
+{
+    // Bookkeeping changes are reported separately from abstract values.
+    static bool covers(const std::optional<Value>&, const std::optional<Value>&)
+    {
+        return true;
+    }
+};
+
+template <typename Policy, typename Value>
+struct MemoCoverage<Policy, Value, std::void_t<decltype(Policy::covers(
+    std::declval<const Value&>(), std::declval<const Value&>()))>>
+{
+    static bool covers(const std::optional<Value>& before, const std::optional<Value>& after)
+    {
+        return !after || (before ? Policy::covers(*before, *after) : after->isBottom());
     }
 };
 
@@ -365,6 +406,7 @@ protected:
     {
         std::uint64_t frame = 0;
         Log log;
+        std::unordered_map<Key, std::optional<Value>, Hash> beforeCheck;
     };
 
     const Derived& self() const
@@ -382,6 +424,7 @@ protected:
         if (entry.frame != journal.frameId(level))
         {
             entry.log.clear();
+            entry.beforeCheck.clear();
             entry.frame = journal.frameId(level);
             journal.frame(level).touched.push_back(const_cast<JournalCore*>(this));
         }
@@ -419,6 +462,15 @@ protected:
             return;
         Journal& journal = Journal::get();
         const std::size_t top = journal.level();
+        for (std::size_t level = journal.checking() ? top + 1 : 0; level-- > 0;)
+        {
+            if (!journal.frame(level).checking)
+                continue;
+            logAt(level);
+            auto& before = levels_[level].beforeCheck;
+            if (before.find(key) == before.end())
+                before.emplace(key, self().current(key));
+        }
         Log& log = logAt(top);
         auto found = log.find(key);
         std::shared_ptr<const std::optional<Value>> before;
@@ -592,7 +644,24 @@ public:
                 outer.emplace(key, std::move(record));
         }
         log->clear();
+        levels_[level].beforeCheck.clear();
         levels_[level].frame = 0;
+    }
+
+    CellChanges changedCells(std::size_t level) const override
+    {
+        CellChanges changes{name()};
+        if (!existingLog(level))
+            return changes;
+        for (const auto& [key, before] : levels_[level].beforeCheck)
+        {
+            const auto after = self().current(key);
+            if (Part::equal(before, after))
+                continue;
+            ++changes.changed;
+            changes.grew += !MemoCoverage<Equal, Value>::covers(before, after);
+        }
+        return changes;
     }
 
 private:

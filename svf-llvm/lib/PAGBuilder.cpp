@@ -1244,7 +1244,18 @@ void PAGBuilder::visitCastInst(CastInst &inst)
 
     const Value* opnd = inst.getOperand(0);
     NodeID src = getValueNode(opnd);
-    addCopyEdge(src, dst, getCopyKind(&inst));
+    auto kind = getCopyKind(&inst);
+    if (RelationalOptions::NullableExternalReturns() && kind == CopyStmt::PTRTOINT)
+    {
+        const auto* pointer = llvm::dyn_cast<llvm::PointerType>(opnd->getType());
+        const auto* integer = llvm::dyn_cast<llvm::IntegerType>(inst.getType());
+        const auto& layout = inst.getDataLayout();
+        if (pointer && integer && pointer->getAddressSpace() == 0 &&
+                !layout.isNonIntegralAddressSpace(0) &&
+                integer->getBitWidth() >= layout.getPointerSizeInBits(0))
+            kind = CopyStmt::PTRTOINT_LOSSLESS;
+    }
+    addCopyEdge(src, dst, kind);
 }
 
 /*!

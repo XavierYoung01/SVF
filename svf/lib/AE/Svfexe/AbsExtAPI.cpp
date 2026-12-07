@@ -39,6 +39,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <optional>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 
 using namespace SVF;
@@ -61,6 +63,59 @@ std::optional<std::pair<const CallICFGNode*, Interval>>& AbsExtAPI::lastStrlenRe
 
 namespace
 {
+std::string_view externalName(const FunObjVar* fun)
+{
+    std::string_view name = fun->getName();
+    if (!name.empty() && name.front() == '\1')
+    {
+        name.remove_prefix(1);
+        if (!name.empty() && name.front() == '_')
+            name.remove_prefix(1);
+    }
+    return name;
+}
+
+bool mayReturnNull(std::string_view name)
+{
+    // Classify by API contract. ALLOC_HEAP_RET also models resource handles
+    // that can fail, whereas memory allocators retain the success assumption.
+    static const std::unordered_set<std::string_view> nullable = {
+        // Searches and tokenizers.
+        "bsearch", "index", "memchr", "memmem", "memrchr", "rindex",
+        "strcasestr", "strchr", "strpbrk", "strrchr", "strsep", "strstr",
+        "strtok", "strtok_r", "strptime",
+        // Streams, directories, file names and other resources.
+        "dlerror", "dlopen", "dlsym", "fdopen", "fgets", "fgets_unlocked", "fopen",
+        "fopen64", "freopen", "freopen64", "getcwd", "getmntent", "getmntent_r",
+        "gets", "gzdopen", "gzgets", "initscr", "newwin", "opendir", "popen",
+        "readdir", "readdir64", "realpath", "setmntent", "tempnam", "tmpfile",
+        "tmpfile64", "tmpnam", "tmpnam_r", "ttyname",
+        // Lookups and conversions.
+        "asctime", "asctime_r", "bind_textdomain_codeset", "bindtextdomain",
+        "crypt", "ctime", "ctime_r", "getenv", "getgrgid", "getgrnam",
+        "gethostbyaddr", "gethostbyname", "gethostbyname2", "getlogin", "getpass",
+        "getprotobyname", "getprotobynumber", "getpwent", "getpwnam", "getpwuid",
+        "getservbyname", "getservbyport", "getspnam", "gmtime", "gmtime_r",
+        "gnutls_check_version", "inet_ntop", "localtime", "localtime_r",
+        "pthread_getspecific", "re_comp", "setlocale", "textdomain",
+        "tgetstr", "tigetstr", "tgoto", "tparm", "XSetLocaleModifiers",
+        // A failed pointer dynamic_cast and a previous default signal handler.
+        "__dynamic_cast", "__sysv_signal", "signal",
+        // memccpy returns NULL when the copied bytes contain no delimiter.
+        "memccpy",
+    };
+    return nullable.count(name) != 0;
+}
+
+bool mayReturnSearchInterior(std::string_view name)
+{
+    static const std::unordered_set<std::string_view> searches = {
+        "index", "memchr", "rindex", "strcasestr", "strchr", "strpbrk",
+        "strrchr", "strsep", "strstr", "strtok", "strtok_r",
+    };
+    return searches.count(name) != 0;
+}
+
 SVF::Interval integerInterval(s64_t value)
 {
     return SVF::Interval::singleton(SVF::Rational(value));
@@ -530,11 +585,36 @@ void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
         else
             handleStrcat(call);
     }
-    else
+    const SVFVar* ret = call->getRetICFGNode()->getActualRet();
+    if (ret && ret->isPointer() &&
+            ((RelationalOptions::NullableExternalReturns() && mayReturnNull(externalName(fun))) ||
+             (RelationalOptions::SearchInteriorReturns() && mayReturnSearchInterior(externalName(fun)))))
     {
+        AddressSet addresses = ae->getAddressSet(ret, call);
+        refinePointerReturn(fun, addresses);
+        ae->updateAddressSet(ret, addresses, call);
     }
+}
 
-    return;
+void AbsExtAPI::refinePointerReturn(const FunObjVar* fun, AddressSet& addresses) const
+{
+    const auto name = externalName(fun);
+    if (RelationalOptions::NullableExternalReturns() && mayReturnNull(name))
+    {
+        const AddressSet nullAddress = AddressSet::singleton(Location::null());
+        if (((name == "strtok" || name == "strtok_r") &&
+                (addresses.isBottom() || addresses.hasIntersection(nullAddress))) ||
+                (name == "strsep" && (addresses.isBottom() || addresses == nullAddress)))
+        {
+            // The body copies the input pointer or loads *stringp. Untracked
+            // tokenizer state can supply a token even when it gives no target.
+            addresses.joinWith(ae->blackHoleAddressSet());
+        }
+        addresses.joinWith(nullAddress);
+    }
+    // Keep the argument alias and allow a match at an unknown interior offset.
+    if (RelationalOptions::SearchInteriorReturns() && mayReturnSearchInterior(name))
+        addresses.insert(Location::searchInterior());
 }
 
 // ===----------------------------------------------------------------------===//
@@ -633,14 +713,11 @@ std::optional<s64_t> AbsExtAPI::checkedStrlenCap(const ValVar* value, const ICFG
         else if (target != object)
             return std::nullopt;
 
-        u32_t extent = 0;
-        if (object->isConstantByteSize())
-            extent = object->getByteSizeOfObj();
-        else if (const auto* allocationNode = object->getICFGNode())
-            for (const auto* stmt : allocationNode->getSVFStmts())
-                if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt);
-                        address && address->getRHSVar() == object && !address->isHostedArgv())
-                    extent = ae->getAllocaInstByteSize(address).lowerBound;
+        const AddrStmt* allocation = nullptr;
+        const auto size = ae->getAllocationSizeAt(*object, node, allocation);
+        if (!size || (allocation && allocation->isHostedArgv()))
+            return std::nullopt;
+        const auto extent = size->lowerBound;
 
         const s64_t available = static_cast<s64_t>(extent) - offset - 1;
         if (available < 0 || scannedLength.upper().value() > Rational(available))

@@ -227,6 +227,7 @@ struct Act
     std::map<std::tuple<NodeID, NodeID, int>, std::uint64_t> pending;
     std::uint64_t context;
     std::vector<std::pair<NodeID, bool>> retOlder; // ret node, exit from the same context
+    const ICFGNode* site;                          // the activating call site (C1)
 };
 std::vector<std::uint64_t> actContext; // by activation id
 std::uint64_t retSameRecomputed = 0, retSameKept = 0, retForeignRecomputed = 0,
@@ -249,6 +250,14 @@ std::uint64_t retOlderCallCovered = 0, retOlderCallComputed = 0, retOlderOther =
 std::uint64_t recursiveReads = 0, carryReads = 0, carryMerges = 0, readerMismatch = 0, fresh = 0;
 std::set<std::pair<NodeID, NodeID>> carryDistinct;
 std::uint64_t examples = 0;
+// C1 (Room #2005, #2010): reads inside a callee activation that go through a
+// call site, split by whether it is the activating one; returns whose callee
+// exit another call site's activation computed; routes from another function
+// into a callee body past its entry.
+const ICFGNode* via = nullptr; // the call site whose actual a CallPE reads
+std::uint64_t crossSite[OutKinds] = {}, sameSite[OutKinds] = {};
+std::uint64_t retCross[OutClasses] = {}, retSame[OutClasses] = {}, routeBody[OutClasses] = {};
+std::uint64_t crossShown = 0;
 const char* kindName[] = {"flow", "route", "arm", "value", "key"};
 const char* outName[] = {"entry", "ret", "flow_other", "route", "arm", "value", "detector", "key", "global"};
 const char* outClassName[] = {"child", "deeper", "ancestor", "older", "never", "memo"};
@@ -341,7 +350,8 @@ AbstractInterpretation::CensusScope::CensusScope(const FunObjVar* fun, bool recu
     if (census::actContext.size() <= id)
         census::actContext.resize(id + 1, 0);
     census::actContext[id] = hash;
-    census::stack.push_back(census::Act{id, fun, recursive, {}, {}, hash, {}});
+    census::stack.push_back(census::Act{id, fun, recursive, {}, {}, hash, {},
+                                        context.empty() ? nullptr : context.back()});
     ++census::activations;
     census::recursiveActivations += recursive;
     census::maxDepth = std::max<std::uint64_t>(census::maxDepth, census::stack.size());
@@ -384,6 +394,16 @@ AbstractInterpretation::CensusScope::~CensusScope()
         it = census::icfgNodeFun(it->first) == act.fun ? census::crossWritten.erase(it) : std::next(it);
     census::stack.pop_back();
     census::current = savedAt;
+}
+
+AbstractInterpretation::CensusVia::CensusVia(const ICFGNode* site) : saved(census::via)
+{
+    census::via = site;
+}
+
+AbstractInterpretation::CensusVia::~CensusVia()
+{
+    census::via = saved;
 }
 
 AbstractInterpretation::CensusAt::CensusAt(const ICFGNode* node) : saved(census::current)
@@ -527,6 +547,33 @@ void AbstractInterpretation::preCensusRead(const ICFGNode* reader, const ICFGNod
                         [&](const census::Act& a) { return a.id == by; })
             ? census::Ancestor : census::Older;
     ++census::out[o][c];
+    const ICFGNode* site = census::via;
+    if (!site && (kind == CensusRead::Flow || kind == CensusRead::Route) &&
+            SVFUtil::isa<FunEntryICFGNode>(reader) && SVFUtil::isa<CallICFGNode>(source))
+        site = source;
+    if (site && act.site)
+    {
+        ++(site == act.site ? census::sameSite : census::crossSite)[o];
+        if (site != act.site && census::crossShown < 8 && std::getenv("AE_ACT_CENSUS_VERBOSE"))
+        {
+            ++census::crossShown;
+            std::fprintf(stderr, "AE_ACT_CENSUS_C1 cross kind=%s fun=%s site=%u active=%u source=%u\n",
+                         census::outName[o], act.fun->getName().c_str(), site->getId(),
+                         act.site->getId(), source->getId());
+        }
+    }
+    // A return site's state and routes come from the callee activation that
+    // this call site ran; anything else in the caller's body from another
+    // function is a direct route past the callee entry.
+    if ((o == census::Ret || o == census::Route) && SVFUtil::isa<RetICFGNode>(reader))
+    {
+        const NodeID call = SVFUtil::cast<RetICFGNode>(reader)->getCallICFGNode()->getId();
+        const bool same = by && by < census::actContext.size() &&
+                          census::actContext[by] == census::mix(act.context, call + 1);
+        ++(same ? census::retSame : census::retCross)[c];
+    }
+    else if (o == census::Route && !SVFUtil::isa<FunEntryICFGNode>(reader))
+        ++census::routeBody[c];
     if (o == census::Ret && c == census::Older)
     {
         const NodeID call = SVFUtil::cast<RetICFGNode>(reader)->getCallICFGNode()->getId();
@@ -620,6 +667,24 @@ void AbstractInterpretation::preCensusReport() const
                  (unsigned long long)census::retSameKept,
                  (unsigned long long)census::retForeignRecomputed,
                  (unsigned long long)census::retForeignKept);
+    {
+        std::string line = "AE_ACT_CENSUS_C1 cross_site";
+        for (int o = 0; o < census::OutKinds; ++o)
+            line += std::string(" ") + census::outName[o] + "=" + std::to_string(census::crossSite[o]);
+        line += " same_site";
+        for (int o = 0; o < census::OutKinds; ++o)
+            line += std::string(" ") + census::outName[o] + "=" + std::to_string(census::sameSite[o]);
+        const auto byClass = [&](const char* name, const std::uint64_t* counts)
+        {
+            line += std::string(" ") + name;
+            for (int c = 0; c < census::OutClasses; ++c)
+                line += std::string(" ") + census::outClassName[c] + "=" + std::to_string(counts[c]);
+        };
+        byClass("ret_cross", census::retCross);
+        byClass("ret_same", census::retSame);
+        byClass("route_body", census::routeBody);
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
     for (int o = 0; o < census::OutKinds; ++o)
     {
         std::string line = std::string("AE_ACT_CENSUS outside kind=") + census::outName[o];
@@ -642,7 +707,6 @@ std::uint64_t activations = 0, skippedRecursive = 0, retired = 0, memoPut = 0,
 // Covered components' writes outside their own nodes (Room #1799, false Safe B).
 std::uint64_t outsidePut = 0, outsideLive = 0, outsideNoState = 0, outsideNoRetired = 0,
               outsideMismatch = 0, outsideRetSite = 0;
-std::uint64_t sizeFallback = 0; // K exception: size reads from a retired table
 std::uint64_t hitRefused = 0;   // P1: hits turned into misses
 std::uint64_t refusedAfterEmptyRun = 0, emptyRuns = 0;
 std::uint64_t hitCandidates = 0, forcedRefusals = 0; // AE_ACT_EMPTY_REFUSE_EVERY
@@ -753,6 +817,80 @@ void AbstractInterpretation::actRan(const ICFGNode* head)
     }
 }
 
+// The memo check under empty overlays (Felix, memo-shadow-empty on 1349d4ff):
+// the states a hit would put back, compared with a fresh recompute.
+AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapshot(
+    const ICFGWTOComp* comp) const
+{
+    std::vector<const ICFGNode*> nodes;
+    collectNodes(comp, nodes);
+    const auto run = act::lastRun.find(nodes.front()->getId());
+    const auto memoRun = run == act::lastRun.end() ? 0 : run->second;
+    ActCheckSnapshot snapshot;
+    for (const auto* node : nodes)
+    {
+        const auto live = abstractTrace_.find(node);
+        if (live != abstractTrace_.end())
+            snapshot.emplace(node, ActCheckState{live->second, "live"});
+        else
+        {
+            const auto retired = actRetired_.find(node);
+            if (retired == actRetired_.end())
+                snapshot.emplace(node, ActCheckState{std::nullopt, "no-retired"});
+            else if (retired->second.producer != memoRun)
+                snapshot.emplace(node, ActCheckState{std::nullopt, "wrong-producer"});
+            else
+                snapshot.emplace(node, ActCheckState{retired->second.state, "put-back"});
+        }
+    }
+    return snapshot;
+}
+
+std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
+    const ICFGNode* head, const ActCheckSnapshot& expected) const
+{
+    bool changed = false, grew = false;
+    static const bool explain = std::getenv("AE_ACT_MEMO_EXPLAIN") != nullptr;
+    static const bool alignCallPhase = std::getenv("AE_MEMO_CALL_PHASE") != nullptr;
+    static std::set<std::pair<NodeID, NodeID>> explained;
+    for (const auto& [node, snapshot] : expected)
+    {
+        const auto& before = snapshot.state;
+        const auto live = abstractTrace_.find(node);
+        if (live == abstractTrace_.end())
+        {
+            changed |= before.has_value();
+            continue;
+        }
+        changed |= !before || !before->isIdenticalTo(live->second);
+        bool uncovered = !before ? !live->second.isBottom() :
+                live->second.isSubsetOf(*before) != CheckResult::True;
+        if (alignCallPhase && uncovered && before)
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+                for (const auto* statement : call->getRetICFGNode()->getSVFStmts())
+                    if (const auto* transfer = SVFUtil::dyn_cast<RetPE>(statement))
+                    {
+                        const auto* value = transfer->getLHSVar();
+                        if (value->getICFGNode() != call || !adapter_.contains(*value))
+                            continue;
+                        const Variable result = adapter_.variable(*value);
+                        State cached = *before;
+                        State fresh = live->second;
+                        cached.resetValue(result);
+                        fresh.resetValue(result);
+                        uncovered = fresh.isSubsetOf(cached) != CheckResult::True;
+                    }
+        grew |= uncovered;
+        if (explain && uncovered && explained.emplace(head->getId(), node->getId()).second)
+            SVFUtil::errs() << "AE_ACT_MEMO_EXPLAIN head=" << head->getId()
+                            << " node=" << node->getId() << " source=" << snapshot.source
+                            << " cached=" << (before ? before->toString() : "absent")
+                            << " recomputed=" << live->second.toString() << '\n';
+    }
+    return {changed, grew};
+}
+
+
 bool AbstractInterpretation::actHitUsable(const ICFGWTOComp* comp, const ICFGNode* head)
 {
     if (!act::on || act::stack.empty())
@@ -818,7 +956,31 @@ std::mutex mutex;
 std::unordered_map<const ICFGWTOComp*, bool> shared; // per component, fixed by the call graph
 std::atomic<std::uint64_t> candidates{0}; // hits that passed every key check
 std::atomic<std::uint64_t> forced{0};     // of these, components reaching a shared callee
+// C: calls whose return site lies outside the component, per component.
+std::unordered_map<const ICFGWTOComp*, std::vector<std::pair<const CallICFGNode*,
+    std::vector<const FunObjVar*>>>> split;
+std::uint64_t splitForced = 0; // hits refused: a callee's last activation came from elsewhere
 } // namespace m4
+
+bool AbstractInterpretation::entryCallerOnly()
+{
+    static const bool on = []
+    {
+        const char* text = std::getenv("AE_ENTRY_CALLER");
+        return text && std::atoi(text) > 0;
+    }();
+    return on && actEmptyOn();
+}
+
+bool AbstractInterpretation::entryJoins(const ICFGNode* entry, const ICFGNode* callSite)
+{
+    if (!entryCallerOnly())
+        return true;
+    const ComponentContext& context = callContext();
+    if (context.empty() || !context.back() || isRecursiveFun(entry->getFun()))
+        return true;
+    return callSite == context.back();
+}
 
 bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const ICFGNode* head)
 {
@@ -879,6 +1041,10 @@ bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const
             {
                 if (shared)
                     break;
+                // Under C an entry joins only its activating call site, which the
+                // component's own key covers; recursive functions still join all.
+                if (entryCallerOnly() && !isRecursiveFun(fun))
+                    continue;
                 for (const ICFGEdge* edge : icfg->getFunEntryICFGNode(fun)->getInEdges())
                     if (SVFUtil::isa<CallCFGEdge>(edge) && !inside.count(edge->getSrcNode()) &&
                             !reach.count(edge->getSrcNode()->getFun()))
@@ -888,12 +1054,55 @@ bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const
                     }
             }
             m4::shared.emplace(comp, shared);
+            // C: a hit skips the component's calls. A return site outside the
+            // component then reads the callee exits as they stand.
+            auto& split = m4::split[comp];
+            for (const ICFGNode* node : own)
+            {
+                const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+                if (!call || inside.count(call->getRetICFGNode()))
+                    continue;
+                std::vector<const FunObjVar*> callees;
+                if (const FunObjVar* callee = call->getCalledFunction())
+                    callees.push_back(callee);
+                else if (callGraph->hasIndCSCallees(call))
+                    for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
+                        callees.push_back(callee);
+                callees.erase(std::remove_if(callees.begin(), callees.end(), [&](const FunObjVar* f)
+                {
+                    return !f || f->isDeclaration() || wtos.find(f) == wtos.end();
+                }), callees.end());
+                if (!callees.empty())
+                    split.emplace_back(call, std::move(callees));
+            }
         }
     }
     ++m4::candidates;
     if (shared)
         ++m4::forced;
-    return on && shared;
+    if (on && shared)
+        return true;
+    // Under C those exits cover this call site only if each callee last ran
+    // from it, in this context: otherwise recompute, which reruns the calls.
+    if (entryCallerOnly())
+    {
+        std::lock_guard<std::mutex> lock(m4::mutex);
+        for (const auto& [call, callees] : m4::split[comp])
+        {
+            ComponentContext want = callContext();
+            want.push_back(call);
+            for (const FunObjVar* callee : callees)
+            {
+                const auto last = lastActivationContext_.find(callee);
+                if (last == lastActivationContext_.end() || last->second != want)
+                {
+                    ++m4::splitForced;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
@@ -1022,11 +1231,6 @@ bool AbstractInterpretation::actPutValue(const ICFGNode* at, const ValVar* var, 
     return true;
 }
 
-void AbstractInterpretation::actNoteSizeFallback()
-{
-    ++act::sizeFallback;
-}
-
 void AbstractInterpretation::actFinish()
 {
     if (!m4::shared.empty())
@@ -1036,9 +1240,11 @@ void AbstractInterpretation::actFinish()
             shared += flag;
         const char* text = std::getenv("AE_MEMO_SHARED_MISS");
         const bool on = text ? std::atoi(text) > 0 : act::on;
-        std::fprintf(stderr, "AE_MEMO_M4 %s candidates=%llu shared_hits=%llu shared_components=%zu checked_components=%zu\n",
+        std::fprintf(stderr, "AE_MEMO_M4 %s candidates=%llu shared_hits=%llu shared_components=%zu checked_components=%zu "
+                     "split_refused=%llu\n",
                      on ? "forced" : "off", (unsigned long long)m4::candidates.load(),
-                     (unsigned long long)m4::forced.load(), shared, m4::shared.size());
+                     (unsigned long long)m4::forced.load(), shared, m4::shared.size(),
+                     (unsigned long long)m4::splitForced);
     }
     if (!act::on)
         return;
@@ -1049,7 +1255,6 @@ void AbstractInterpretation::actFinish()
             ++act::finishPut;
         }
     actRetired_.clear();
-    std::fprintf(stderr, "AE_ACT_EMPTY_SIZE retired_reads=%llu\n", (unsigned long long)act::sizeFallback);
     std::fprintf(stderr, "AE_ACT_EMPTY_P1 hits=%llu hits_refused=%llu live_refused=%llu forced=%llu after_empty_run=%llu "
                  "empty_runs=%llu covered_refusals=%llu\n",
                  (unsigned long long)act::hits, (unsigned long long)act::hitRefused,
