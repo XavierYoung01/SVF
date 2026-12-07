@@ -55,8 +55,9 @@ std::string SparseObjNode::toString() const
 
 SparseObjGraph::SparseObjGraph(const SVFG& svfg, ICFG& graph,
                                PointerAnalysis& pointers, const PAG& ir,
-                               bool passBranches)
-    : icfg(graph), pag(ir), pta(pointers), passBranches(passBranches)
+                               bool passBranches, Set<const ICFGNode*> exits)
+    : icfg(graph), pag(ir), pta(pointers), passBranches(passBranches),
+      loopExits(std::move(exits))
 {
     // Step 1: collect, for each base Obj, the ICFG locations of its events.
     Map<NodeID, Set<const ICFGNode*>> eventsByBase;
@@ -458,8 +459,11 @@ void SparseObjGraph::connectSegment(
         if (!current || current->getFun() != fun)
             continue;
         const bool boundary = isControlBoundary(current);
+        // A loop's exit test stays a stop: a base passing it would carry a
+        // definition from the end of the loop's last iteration past the loop,
+        // where v2.2 reads the exit branch's state from that iteration's start.
         const bool passable = boundary && passBranches && !step.passedEdge &&
-                              isBranch(current) &&
+                              isBranch(current) && !loopExits.count(current) &&
                               !SVFUtil::isa<CallICFGNode>(current) &&
                               !SVFUtil::isa<RetICFGNode>(current);
         if (passBranches)

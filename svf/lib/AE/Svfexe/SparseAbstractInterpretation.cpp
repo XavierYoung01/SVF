@@ -243,13 +243,50 @@ bool SemiSparseAbstractInterpretation::narrowCycleState(const SVF::AbstractDomai
     return fixpoint;
 }
 
+namespace
+{
+void collectCycleNodes(const ICFGCycleWTO* cycle, Set<const ICFGNode*>& nodes)
+{
+    nodes.insert(cycle->head()->getICFGNode());
+    for (const ICFGWTOComp* component : cycle->getWTOComponents())
+        if (const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(component))
+            nodes.insert(singleton->getICFGNode());
+        else
+            collectCycleNodes(SVFUtil::cast<ICFGCycleWTO>(component), nodes);
+}
+
+/// Nodes with an intra-procedural edge out of a WTO cycle they belong to.
+void collectLoopExits(const ICFGWTOComp* component, Set<const ICFGNode*>& exits)
+{
+    const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(component);
+    if (!cycle)
+        return;
+    Set<const ICFGNode*> nodes;
+    collectCycleNodes(cycle, nodes);
+    for (const ICFGNode* node : nodes)
+        for (const ICFGEdge* edge : node->getOutEdges())
+            if (SVFUtil::isa<IntraCFGEdge>(edge) && !nodes.count(edge->getDstNode()))
+                exits.insert(node);
+    for (const ICFGWTOComp* inner : cycle->getWTOComponents())
+        collectLoopExits(inner, exits);
+}
+} // namespace
+
 FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
 {
     SVFGBuilder builder(true);
     builder.buildFullSVFG(preAnalysis->getPointerAnalysis());
+    Set<const ICFGNode*> loopExits;
+    if (SparseRoutesOption())
+        for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+        {
+            (void)fun;
+            for (const ICFGWTOComp* component : wto->getWTOComponents())
+                collectLoopExits(component, loopExits);
+        }
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
-                     *svfir, SparseRoutesOption());
+                     *svfir, SparseRoutesOption(), std::move(loopExits));
 }
 
 bool FullSparseAbstractInterpretation::isArmLive(const IntraCFGEdge* passed)

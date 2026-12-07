@@ -85,9 +85,12 @@ public:
     /// Construction uses static graphs and points-to results, not AE state.
     /// With passBranches (-ae-sparse-routes), a base passes a conditional
     /// branch that cannot refine it instead of stopping there; see Arrivals.
+    /// loopExits: nodes with an edge out of their innermost loop (the
+    /// caller's WTO); they stay stops for every base, as in v2.2.
     SparseObjGraph(const SVFG& svfg, ICFG& icfg,
                    PointerAnalysis& pta, const PAG& pag,
-                   bool passBranches = false);
+                   bool passBranches = false,
+                   Set<const ICFGNode*> loopExits = {});
 
     /// For a route edge whose bases may have passed a conditional branch
     /// without stopping: the bases that also arrive on a path with no passed
@@ -169,6 +172,7 @@ private:
     const PAG& pag;
     PointerAnalysis& pta;
     bool passBranches;
+    Set<const ICFGNode*> loopExits;
     Map<const ICFGNode*, NodeBS> refinable;
     std::map<EdgeKey, Arrivals> arrivalLabels;
     Map<const Edge*, Arrivals> arrivals;
