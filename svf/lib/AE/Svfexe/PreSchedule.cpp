@@ -1288,21 +1288,50 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
         changed |= !before || !before->isIdenticalTo(live->second);
         bool uncovered = !before ? !live->second.isBottom() :
                 live->second.isSubsetOf(*before) != CheckResult::True;
+        // The return phase writes the call's result at the call node, after
+        // the call component ran: compare the call states without it. Only
+        // when every target has a body or there is none (an external model
+        // may set the result during the call itself; Felix, v1-recheck.md).
         if (alignCallPhase && uncovered && before)
             if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
-                for (const auto* statement : call->getRetICFGNode()->getSVFStmts())
-                    if (const auto* transfer = SVFUtil::dyn_cast<RetPE>(statement))
-                    {
-                        const auto* value = transfer->getLHSVar();
-                        if (value->getICFGNode() != call || !adapter_.contains(*value))
-                            continue;
-                        const Variable result = adapter_.variable(*value);
-                        State cached = *before;
-                        State fresh = live->second;
-                        cached.resetValue(result);
-                        fresh.resetValue(result);
-                        uncovered = fresh.isSubsetOf(cached) != CheckResult::True;
-                    }
+            {
+                const SVFVar* actual = call->getRetICFGNode()->getActualRet();
+                const auto* value = actual ? SVFUtil::dyn_cast<ValVar>(actual) : nullptr;
+                bool internal = value != nullptr;
+                const auto& wtos = preAnalysis->getFuncToWTO();
+                const auto check = [&](const FunObjVar* f)
+                {
+                    internal &= f && !f->isDeclaration() && wtos.find(f) != wtos.end();
+                };
+                if (const FunObjVar* callee = call->getCalledFunction())
+                    check(callee);
+                else if (callGraph->hasIndCSCallees(call))
+                    for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
+                        check(callee);
+                // An indirect call without targets runs nothing: its result
+                // gets the default fill from its first reader, a later component.
+                if (explain)
+                {
+                    SVFUtil::errs() << "AE_ACT_MEMO_PHASE call=" << call->getId() << " result="
+                                    << (value ? (long)value->getId() : -1L) << " internal=" << internal
+                                    << " targets=";
+                    if (const FunObjVar* callee = call->getCalledFunction())
+                        SVFUtil::errs() << callee->getName() << (callee->isDeclaration() ? "(decl)" : "");
+                    else if (callGraph->hasIndCSCallees(call))
+                        for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
+                            SVFUtil::errs() << callee->getName() << (callee->isDeclaration() ? "(decl) " : " ");
+                    SVFUtil::errs() << '\n';
+                }
+                if (internal && adapter_.contains(*value))
+                {
+                    const Variable result = adapter_.variable(*value);
+                    State cached = *before;
+                    State fresh = live->second;
+                    cached.resetValue(result);
+                    fresh.resetValue(result);
+                    uncovered = fresh.isSubsetOf(cached) != CheckResult::True;
+                }
+            }
         grew |= uncovered;
         if (explain && uncovered && explained.emplace(head->getId(), node->getId()).second)
             SVFUtil::errs() << "AE_ACT_MEMO_EXPLAIN head=" << head->getId()
