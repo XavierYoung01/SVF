@@ -215,12 +215,15 @@ void AbstractInterpretation::widenGrowingAddresses(const State& previous, State&
         for (Location location : addresses)
             if (const auto* object = objectAt(location))
                 if (const auto* base = svfir->getBaseObject(object->getId());
-                        base && !base->isBlackHoleObj() && !base->isFieldInsensitive())
+                        base && !base->isBlackHoleObj())
                     bases.insert(base->getId());
         for (NodeID id : bases)
         {
             const auto* base = svfir->getBaseObject(id);
-            const auto lastField = std::min(base->getMaxFieldOffsetLimit() - 1, Options::MaxFieldLimit());
+            const auto fieldLimit = base->getMaxFieldOffsetLimit();
+            if (fieldLimit == 0)
+                continue;
+            const auto lastField = std::min(fieldLimit - 1, Options::MaxFieldLimit());
             for (u64_t field = 0; field <= lastField; ++field)
                 addresses.insert(locationOf(svfir->getObjVar(svfir->getGepObjVar(base, field))));
         }
@@ -357,7 +360,8 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                     SVFUtil::outs() << "AE_LOOP_PROFILE head=" << cycle_head->getId()
                                     << " function=" << cycle_head->getFun()->getName()
                                     << " iterations=" << iteration + 1
-                                    << " widened=" << growth.widened << '\n';
+                                    << " widened=" << growth.widened
+                                    << " replay_widen=" << (widenOnReplay ? 1 : 0) << '\n';
                 break;
             }
             previous = cloneCycleHeadState(cycle);
