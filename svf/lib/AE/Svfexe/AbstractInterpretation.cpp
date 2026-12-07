@@ -32,6 +32,7 @@
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
 #include "Graphs/CallGraph.h"
 #include "Graphs/PAG.h"
+#include "Util/ExtAPI.h"
 #include "Util/Options.h"
 #include "Util/WorkList.h"
 #include "WPA/Andersen.h"
@@ -1576,9 +1577,15 @@ void AbstractInterpretation::prepareParallelPhase()
 {
     // Lazily filled structures are filled now, so that events only read them:
     // the field sets of every base object and the hosted argument strings.
+    // ExtAPI keeps each function's annotations in a map it fills on first
+    // lookup (getExtFuncAnnotations), which external-call models reach.
     for (const auto& [id, var] : *svfir)
+    {
         if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(var))
             (void)svfir->getAllFieldsObjVars(base);
+        if (const auto* fun = SVFUtil::dyn_cast<FunObjVar>(var))
+            (void)ExtAPI::getExtAPI()->getExtFuncAnnotations(fun);
+    }
     (void)hostedArgvStrings();
     // The summary cache runs under threads in relaxed order where allowed
     // (G3); elsewhere this phase runs uncached.
