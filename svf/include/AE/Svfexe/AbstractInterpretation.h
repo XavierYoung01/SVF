@@ -578,6 +578,13 @@ protected:
     ComponentContext activeCallContext_;
     summary::JournaledMap<Map<const ICFGNode*, NodeBS>> definedValues_{"defined", 20};
 
+    struct LoopAddressGrowth
+    {
+        std::map<SVF::Variable, u32_t> steps;
+        size_t widened = 0;
+    };
+    LoopAddressGrowth* loopAddressGrowth_ = nullptr;
+    void widenGrowingAddresses(const State& previous, State& joined);
     bool shouldApplyNarrowing(const FunObjVar* fun);
 };
 } // namespace SVF

@@ -21,6 +21,7 @@
 //===---------------------------------------------------------------------===//
 
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
+#include "AE/Svfexe/RelationalOptions.h"
 
 #include "Graphs/SVFG.h"
 #include "Graphs/SparseObjGraph.h"
@@ -244,14 +245,37 @@ SemiSparseAbstractInterpretation::cloneCycleHeadState(const ICFGCycleWTO* cycle)
     for (const ValVar* var : preAnalysis->getCycleValVars(cycle))
     {
         const ICFGNode* defSite = var->getICFGNode();
-        if (!defSite || !hasAbsValue(var, defSite) || !adapter_.contains(*var)) continue;
-        assignValue(snapshot, adapter_.variable(*var), getInterval(var, defSite), getAddressSet(var, defSite));
+        if (!defSite || !adapter_.contains(*var))
+            continue;
+        if (RelationalOptions::WidenLoopValues())
+        {
+            defSite = getICFGNode(var);
+            if (hasAbsState(defSite))
+            {
+                const auto variable = adapter_.variable(*var);
+                snapshot.assignValueFrom(variable, state(defSite), variable);
+            }
+        }
+        else if (hasAbsValue(var, defSite))
+            assignValue(snapshot, adapter_.variable(*var), getInterval(var, defSite), getAddressSet(var, defSite));
     }
     return std::make_unique<State>(std::move(snapshot));
 }
 
 void SemiSparseAbstractInterpretation::scatterCycleValues(const State& snapshot, const ICFGNode* node)
 {
+    if (RelationalOptions::WidenLoopValues())
+    {
+        for (Variable variable : scalarVariables(snapshot))
+            if (const ValVar* var = adapter_.value(variable))
+            {
+                const auto* defSite = getICFGNode(var);
+                if (!hasAbsState(defSite))
+                    continue;
+                ensureState(defSite).assignValueFrom(variable, snapshot, variable);
+            }
+        return;
+    }
     for (SVF::Variable variable : snapshot.initializedVariables())
         if (const ValVar* var = adapter_.value(variable))
             updateValue(var, snapshot.interval(variable), snapshot.addressSet(variable), node);
