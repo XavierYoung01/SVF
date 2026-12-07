@@ -347,18 +347,25 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             previous = std::move(current);
         else if (increasing)
         {
+            // Widening may consume current's pack snapshot.
+            std::unique_ptr<SVF::AbstractDomain> merged;
+            if (Options::LoopSkipRepeat())
+                merged = cloneCycleHeadState(cycle);
             if (widenCycleState(*previous, *current, cycle))
             {
                 increasing = false;
-                previous = cloneCycleHeadState(cycle);
                 // The previous body pass ran with the same widened head.
                 // Use its back-edge merge for the first narrowing step.
-                if (Options::LoopSkipRepeat() && narrowCycleState(*previous, *current, cycle))
+                if (Options::LoopSkipRepeat())
                 {
-                    // Exits read the merged head on a stable narrowing.
-                    if (mergeStatesFromPredecessors(cycle_head))
-                        handleICFGNode(cycle_head);
-                    break;
+                    previous = cloneCycleHeadState(cycle);
+                    if (narrowCycleState(*previous, *merged, cycle))
+                    {
+                        // Exits read the merged head on a stable narrowing.
+                        if (mergeStatesFromPredecessors(cycle_head))
+                            handleICFGNode(cycle_head);
+                        break;
+                    }
                 }
             }
             previous = cloneCycleHeadState(cycle);
