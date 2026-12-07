@@ -1428,8 +1428,19 @@ bool AbstractInterpretation::isBranchEdgeFeasibleAt(
         return isSwitchBranchEdgeFeasible(edge,
                                           getInterval(condition, predecessor));
     }
-    if (!SVFUtil::isa<CmpStmt>(*condition->getInEdges().begin()))
+    const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(*condition->getInEdges().begin());
+    if (!cmp)
         return isSwitchBranchEdgeFeasible(edge, getInterval(condition, predecessor));
+    if (const ValVar* operand = nullComparisonOperand(*cmp))
+    {
+        const AddressSet addresses = getAddressSet(operand, predecessor);
+        const bool equal =
+            (cmp->getPredicate() == CmpStmt::ICMP_EQ) ==
+            (edge->getSuccessorCondValue() == 1);
+        if (!addresses.isBottom() && !hasUnknownPointerAddress(addresses) &&
+                refineNullComparison(addresses, equal).isBottom())
+            return false;
+    }
     SVF::Interval result = getInterval(condition, predecessor);
     result.meetWith(SVF::Interval::singleton(
                         SVF::Rational(edge->getSuccessorCondValue())));

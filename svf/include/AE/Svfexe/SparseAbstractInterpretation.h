@@ -70,6 +70,9 @@ protected:
     void updateFlowState(const ICFGNode*, State state);
     void collectComponentScalarInputs(const ICFGNode*, State&) override;
     void scatterCycleValues(const State&, const ICFGNode*);
+
+private:
+    Map<const ValVar*, std::vector<std::pair<const SVFBasicBlock*, bool>>> nullGuards_;
 };
 
 class FullSparseAbstractInterpretation : public SemiSparseAbstractInterpretation

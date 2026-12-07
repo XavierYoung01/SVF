@@ -42,6 +42,39 @@ namespace SVF
 SemiSparseAbstractInterpretation::SemiSparseAbstractInterpretation()
 {
     preAnalysis->initCycleValVars();
+    for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Cmp))
+    {
+        const auto& cmp = *SVFUtil::cast<CmpStmt>(statement);
+        const ValVar* operand = nullComparisonOperand(cmp);
+        if (!operand || cmp.getRes()->getInEdges().size() != 1)
+            continue;
+        const auto* definition = getICFGNode(operand)->getBB();
+        for (const SVFStmt* use : cmp.getRes()->getOutEdges())
+        {
+            const auto* branch = SVFUtil::dyn_cast<BranchStmt>(use);
+            if (!branch || branch->getNumSuccessors() != 2 ||
+                    branch->getSuccessorCondValue(0) != 1 ||
+                    branch->getSuccessorCondValue(1) != 0)
+                continue;
+            const auto* source = branch->getICFGNode();
+            const auto* function = source->getFun();
+            if (!function || operand->getFunction() != function)
+                continue;
+            for (const auto& [successor, value] : branch->getSuccessors())
+            {
+                const auto* block = successor->getBB();
+                // A single incoming ICFG edge makes block dominance imply
+                // edge dominance. Ignore guards whose region can redefine p.
+                if (!block || block == source->getBB() ||
+                        successor->getInEdges().size() != 1 ||
+                        (*successor->getInEdges().begin())->getSrcNode() != source ||
+                        (definition && function->dominate(block, definition)))
+                    continue;
+                nullGuards_[operand].emplace_back(
+                    block, (cmp.getPredicate() == CmpStmt::ICMP_EQ) == (value == 1));
+            }
+        }
+    }
 }
 
 const ICFGNode* SemiSparseAbstractInterpretation::getICFGNode(const ValVar* var) const
@@ -63,9 +96,19 @@ SVF::Interval SemiSparseAbstractInterpretation::getDefinedInterval(const ValVar*
     return Base::getDefinedInterval(var, getICFGNode(var));
 }
 
-SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* var, const ICFGNode*)
+SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* var,
+        const ICFGNode* use)
 {
-    return Base::getAddressSet(var, getICFGNode(var));
+    AddressSet value = Base::getAddressSet(var, getICFGNode(var));
+    if (!var->isPointer() || !use->getBB() || value.isBottom() ||
+            use->getFun() != var->getFunction())
+        return value;
+    const auto guards = nullGuards_.find(var);
+    if (guards != nullGuards_.end())
+        for (const auto& [block, equal] : guards->second)
+            if (use->getFun()->dominate(block, use->getBB()))
+                value = refineNullComparison(std::move(value), equal);
+    return value;
 }
 
 bool SemiSparseAbstractInterpretation::hasAbsValue(const ValVar* var, const ICFGNode*) const

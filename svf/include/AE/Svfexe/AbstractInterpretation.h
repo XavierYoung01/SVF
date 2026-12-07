@@ -349,6 +349,11 @@ protected:
                                  SVF::AbstractDomain& state);
     bool isBackingLoadCurrent(const LoadStmt& load, const ObjVar& object,
                               const ICFGNode* branch);
+    static const ValVar* nullComparisonOperand(const CmpStmt& cmp);
+    bool hasUnknownPointerAddress(const AddressSet& addresses) const;
+    AddressSet refineNullComparison(AddressSet addresses, bool equal) const;
+    void collectNullRefinement(const ValVar* operand, bool equal,
+                               const ICFGNode* predecessor, State& incoming);
 
     /// Collect branch-induced interval refinement after a feasible edge has
     /// been selected for normal CFG-state merging.

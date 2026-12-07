@@ -28,6 +28,9 @@ const Option<bool> RelationalOptions::AllocSize(
     "ae-alloc-size", "Size(o) prototype: heap allocation size operands as pack coordinates, checked at GEPs", false);
 const Option<bool> RelationalOptions::LibcValueModels(
     "ae-libc-values", "Use hosted GNU libc startup and value models", false);
+const Option<bool> RelationalOptions::NullableExternalReturns(
+    "ae-nullable-external-returns",
+    "Include NULL in nullable library returns and refine NULL comparisons", true);
 const Option<bool> RelationalOptions::HostedArgv(
     "ae-hosted-argv", "Model the hosted main argument vector and its extent", false);
 const Option<bool> RelationalOptions::GetoptBounds(

@@ -1354,11 +1354,12 @@ void LLVMModuleSet::buildFunToFunMap()
             newFun2AnnoMap.insert({newKey, it->second});
         }
     }
-    // Body models are analyzed as ordinary functions. Preserve their origin
-    // for AE return transfers without treating them as external declarations.
-    for (const Function* clone : clonedFuncs)
-        if (!clone->isDeclaration())
-            newFun2AnnoMap[clone->getName().str()] = {"OVERWRITE_EXTAPI_BODY"};
+    // A sole annotation containing OVERWRITE keeps these cloned bodies
+    // classified as ordinary functions by both is_ext implementations.
+    if (RelationalOptions::NullableExternalReturns())
+        for (const Function* clone : clonedFuncs)
+            if (!clone->isDeclaration())
+                newFun2AnnoMap[clone->getName().str()] = {"OVERWRITE_EXTAPI_BODY"};
     ExtFun2Annotations.swap(newFun2AnnoMap);
 
     // Remove ExtAPI module from modules

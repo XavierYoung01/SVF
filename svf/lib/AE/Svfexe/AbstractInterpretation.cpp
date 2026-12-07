@@ -676,6 +676,90 @@ bool AbstractInterpretation::collectSwitchRefinement(
     return true;
 }
 
+const ValVar* AbstractInterpretation::nullComparisonOperand(const CmpStmt& cmp)
+{
+    if (!RelationalOptions::NullableExternalReturns() ||
+            (cmp.getPredicate() != CmpStmt::ICMP_EQ &&
+             cmp.getPredicate() != CmpStmt::ICMP_NE))
+        return nullptr;
+    for (u32_t i = 0; i < 2; ++i)
+    {
+        const ValVar* candidate = cmp.getOpVar(1 - i);
+        if ((cmp.getOpVarID(i) == PAGBase::NullPtr ||
+                SVFUtil::isa<ConstNullPtrValVar>(cmp.getOpVar(i))) &&
+                candidate->isPointer())
+            return candidate;
+        const auto* integer = SVFUtil::dyn_cast<ConstIntValVar>(cmp.getOpVar(i));
+        if (!integer || !integer->getIntegerLiteral().fitsSigned64 ||
+                integer->getSExtValue() != 0 ||
+                candidate->getInEdges().size() != 1)
+            continue;
+        const auto* cast = SVFUtil::dyn_cast<CopyStmt>(*candidate->getInEdges().begin());
+        if (cast && cast->getCopyKind() == CopyStmt::PTRTOINT_LOSSLESS)
+            return cast->getRHSVar();
+    }
+    return nullptr;
+}
+
+bool AbstractInterpretation::hasUnknownPointerAddress(const AddressSet& addresses) const
+{
+    return !addresses.isFinite() ||
+           std::any_of(addresses.begin(), addresses.end(), [&](Location location)
+    {
+        const ObjVar* object = objectAt(location);
+        const BaseObjVar* base = object ? svfir->getBaseObject(object->getId()) : nullptr;
+        return base && base->isBlackHoleObj();
+    });
+}
+
+AddressSet AbstractInterpretation::refineNullComparison(AddressSet addresses,
+                                                        bool equal) const
+{
+    if (equal)
+    {
+        return addresses.contains(Location::null()) ||
+               hasUnknownPointerAddress(addresses)
+               ? AddressSet::singleton(Location::null()) : AddressSet::bottom();
+    }
+    AddressSet constraint = AddressSet::objectTop();
+    constraint.joinWith(AddressSet::rawTop());
+    addresses.meetWith(constraint);
+    return addresses;
+}
+
+void AbstractInterpretation::collectNullRefinement(
+    const ValVar* operand, bool equal, const ICFGNode* predecessor,
+    State& incoming)
+{
+    if (incoming.isBottom())
+        return;
+    auto refine = [&](Variable variable)
+    {
+        const AddressSet value = incoming.addressSet(variable);
+        if (incoming.hasValue(variable) && !value.isBottom())
+        {
+            const AddressSet narrowed = refineNullComparison(value, equal);
+            if (!narrowed.isBottom())
+                incoming.setAddressSet(variable, narrowed);
+        }
+    };
+    if (adapter_.contains(*operand))
+        refine(adapter_.variable(*operand));
+
+    // A loaded pointer constrains the current cell only when it represents
+    // one object and no intervening operation could have changed the load.
+    if (operand->getInEdges().size() != 1)
+        return;
+    const auto* load = SVFUtil::dyn_cast<LoadStmt>(*operand->getInEdges().begin());
+    if (!load)
+        return;
+    const AddressSet targets = getAddressSet(load->getRHSVar(), load->getICFGNode());
+    const ObjVar* object = targets.isSingleton() ? objectAt(*targets.begin()) : nullptr;
+    if (object && canStrongStore(targets, *object, incoming) &&
+            isBackingLoadCurrent(*load, *object, predecessor))
+        refine(memoryVariable(*object, incoming));
+}
+
 bool AbstractInterpretation::collectBranchRefinement(
     const IntraCFGEdge* edge, SVF::AbstractDomain& state)
 {
@@ -697,10 +781,15 @@ bool AbstractInterpretation::collectBranchRefinement(
     if (cmpStmt)
     {
         s32_t predicate = cmpStmt->getPredicate();
-        if (cmpStmt->getOpVarID(0) == PAGBase::NullPtr ||
-                cmpStmt->getOpVarID(1) == PAGBase::NullPtr)
+        if (const ValVar* operand = nullComparisonOperand(*cmpStmt))
         {
-            // p == NULL / p != NULL: no interval obj to refine.
+            collectNullRefinement(operand, (predicate == CmpStmt::ICMP_EQ) == (succ == 1),
+                                  pred, static_cast<State&>(state));
+        }
+        else if (cmpStmt->getOpVarID(0) == PAGBase::NullPtr ||
+                 cmpStmt->getOpVarID(1) == PAGBase::NullPtr)
+        {
+            // The interval refinement has no rule for this pointer comparison.
         }
         else
         {
@@ -1579,21 +1668,8 @@ void AbstractInterpretation::updateStateOnCmp(const CmpStmt* cmp)
     }
     else if (addressComparison)
     {
-        const auto containsBlackHole = [&](const SVF::AddressSet& addresses)
-        {
-            if (!addresses.isFinite())
-                return true;
-            return std::any_of(addresses.begin(), addresses.end(),
-                               [&](SVF::Location location)
-            {
-                const ObjVar* object = objectAt(location);
-                const BaseObjVar* base = object
-                                         ? svfir->getBaseObject(object->getId()) : nullptr;
-                return base && base->isBlackHoleObj();
-            });
-        };
-        const bool unknownAddress = containsBlackHole(lhsAddresses) ||
-                                    containsBlackHole(rhsAddresses);
+        const bool unknownAddress = hasUnknownPointerAddress(lhsAddresses) ||
+                                    hasUnknownPointerAddress(rhsAddresses);
         const bool exact = lhsAddresses.isSingleton() &&
                            rhsAddresses.isSingleton() && !unknownAddress;
         const bool disjoint = lhsAddresses.isFinite() &&
@@ -1814,7 +1890,7 @@ void AbstractInterpretation::updateStateOnCopy(const CopyStmt* copy)
     {
         // Preserve the existing policy: no value is assigned by this cast.
     }
-    else if (copy->getCopyKind() == CopyStmt::PTRTOINT)
+    else if (copy->isPtr2Int())
     {
         updateInterval(lhsVar, SVF::Interval::top(), node);
     }

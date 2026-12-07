@@ -47,10 +47,6 @@ using namespace SVF;
 
 namespace
 {
-const Option<bool> NullableExternalReturns(
-    "ae-nullable-external-returns",
-    "Include NULL in the results of nullable library models", true);
-
 std::string_view externalName(const FunObjVar* fun)
 {
     std::string_view name = fun->getName();
@@ -565,7 +561,7 @@ void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
             handleStrcat(call);
     }
     const SVFVar* ret = call->getRetICFGNode()->getActualRet();
-    if (NullableExternalReturns() && ret && ret->isPointer() &&
+    if (RelationalOptions::NullableExternalReturns() && ret && ret->isPointer() &&
             mayReturnNull(externalName(fun)))
     {
         AddressSet addresses = ae->getAddressSet(ret, call);
@@ -577,7 +573,7 @@ void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
 void AbsExtAPI::includeNullableReturn(const FunObjVar* fun, AddressSet& addresses) const
 {
     const auto name = externalName(fun);
-    if (!NullableExternalReturns() || !mayReturnNull(name))
+    if (!RelationalOptions::NullableExternalReturns() || !mayReturnNull(name))
         return;
     const AddressSet nullAddress = AddressSet::singleton(Location::null());
     if (((name == "strtok" || name == "strtok_r") &&
