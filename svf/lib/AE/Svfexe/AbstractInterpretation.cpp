@@ -1260,6 +1260,47 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
         fieldTrace.node = node;
         fieldTrace.before = svfir->getAllFieldsObjVars(fieldTrace.base).count();
     }
+    // AE_WATCH_INIT=<node>:<var> (diagnostic, one thread): names each handled
+    // node that changes whether <var> may be uninitialized at <node>.
+    static const char* watchText = std::getenv("AE_WATCH_INIT");
+    struct WatchInit
+    {
+        AbstractInterpretation* self = nullptr;
+        const ICFGNode* at = nullptr;
+        const ICFGNode* node = nullptr;
+        Variable variable{};
+        int before = 0;
+        int status() const
+        {
+            if (!self->hasAbsState(at))
+                return 0;
+            return self->state(at).numericalMayBeUninitialized(variable) ? 1 : 2;
+        }
+        ~WatchInit()
+        {
+            if (!self)
+                return;
+            const int after = status();
+            if (after != before)
+                std::fprintf(stderr, "AE_WATCH_INIT at=%u %d->%d by node %u kind=%d %s\n%s\n", at->getId(), before,
+                             after, node->getId(), (int)node->getNodeKind(),
+                             node->getFun() ? node->getFun()->getName().c_str() : "-", node->toString().c_str());
+        }
+    } watchInit;
+    if (watchText)
+    {
+        const char* colon = std::strchr(watchText, ':');
+        const auto* var = colon ? SVFUtil::dyn_cast<ValVar>(svfir->getGNode(
+                                      static_cast<NodeID>(std::strtoul(colon + 1, nullptr, 10)))) : nullptr;
+        if (var && adapter_.contains(*var))
+        {
+            watchInit.at = icfg->getICFGNode(static_cast<NodeID>(std::strtoul(watchText, nullptr, 10)));
+            watchInit.node = node;
+            watchInit.variable = adapter_.variable(*var);
+            watchInit.self = this;
+            watchInit.before = watchInit.status();
+        }
+    }
     if (traceNodeText && node->getId() == std::strtoul(traceNodeText, nullptr, 10))
     {
         std::string context;

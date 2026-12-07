@@ -746,7 +746,8 @@ std::map<NodeID, std::pair<std::string, std::uint64_t>> liveByHead;
 // function with a body are aligned; indirect calls set the result by the
 // RetPE join, or Top for an external target, and stay unaligned.
 Counter phaseConsidered{0}, phaseAligned{0}, phaseIndirect{0}, phaseIndirectExternal{0},
-        phaseIndirectNoTargets{0}, phaseIndirectMulti{0}, phaseDirectExternal{0}, phaseNoValue{0};
+        phaseIndirectNoTargets{0}, phaseIndirectMulti{0}, phaseDirectExternal{0}, phaseNoValue{0},
+        phaseNoTargetDefault{0};
 std::vector<std::uint8_t> lastRunEmpty; // by head id: the last run never reached the head
 // AE_ACT_HIT_CASES (diagnostic): a hit whose memo run had the same parent
 // activation as the current one (a loop in the caller) or another parent.
@@ -1478,7 +1479,7 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
                             SVFUtil::errs() << callee->getName() << (callee->isDeclaration() ? "(decl) " : " ");
                     SVFUtil::errs() << '\n';
                 }
-                bool resetCovers = false;
+                bool resetCovers = false, noTargetDefault = false;
                 if (value && adapter_.contains(*value))
                 {
                     const Variable result = adapter_.variable(*value);
@@ -1487,6 +1488,23 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
                     cached.resetValue(result);
                     fresh.resetValue(result);
                     resetCovers = fresh.isSubsetOf(cached) == CheckResult::True;
+                    // An indirect call without targets runs nothing and has no
+                    // RetPE. Its result's first reader installs the default at
+                    // this node (fillUndefinedValue), after this component ran,
+                    // so a put-back holds it and the fresh state does not yet.
+                    // Align only when the fresh state lacks the result and the
+                    // cached one holds exactly that default (Reviewer #2737):
+                    // the init mark is then the only difference, and nothing
+                    // reads it before the fill, because numericalValueMayBe-
+                    // Uninitialized has no caller. If it gets one, revisit this.
+                    if (resetCovers && !direct && targets == 0 && !live->second.hasValue(result))
+                    {
+                        State filled = *before;
+                        const_cast<AbstractInterpretation*>(this)->assignValue(
+                            filled, result, value->isPointer() ? Interval::bottom() : Interval::top(),
+                            value->isPointer() ? blackHoleAddressSet() : AddressSet::bottom());
+                        noTargetDefault = filled.isIdenticalTo(*before);
+                    }
                 }
                 else
                     ++act::phaseNoValue;
@@ -1495,6 +1513,11 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
                     if (direct && internal)
                     {
                         ++act::phaseAligned;
+                        uncovered = false;
+                    }
+                    else if (noTargetDefault)
+                    {
+                        ++act::phaseNoTargetDefault;
                         uncovered = false;
                     }
                     else if (direct)
@@ -2155,9 +2178,11 @@ void AbstractInterpretation::actFinish()
                  (unsigned long long)act::memoMismatch);
     if (std::getenv("AE_MEMO_CALL_PHASE"))
         std::fprintf(stderr, "AE_MEMO_CALL_PHASE_SUMMARY considered=%llu aligned_direct=%llu "
+                     "aligned_no_target_default=%llu "
                      "indirect_unaligned=%llu indirect_external=%llu indirect_no_targets=%llu "
                      "indirect_multi=%llu direct_external_unaligned=%llu no_result=%llu\n",
                      (unsigned long long)act::phaseConsidered, (unsigned long long)act::phaseAligned,
+                     (unsigned long long)act::phaseNoTargetDefault,
                      (unsigned long long)act::phaseIndirect, (unsigned long long)act::phaseIndirectExternal,
                      (unsigned long long)act::phaseIndirectNoTargets, (unsigned long long)act::phaseIndirectMulti,
                      (unsigned long long)act::phaseDirectExternal, (unsigned long long)act::phaseNoValue);
