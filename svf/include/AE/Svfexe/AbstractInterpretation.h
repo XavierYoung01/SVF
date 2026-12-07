@@ -631,6 +631,36 @@ protected:
     /// state or value that this activation of the function did not compute,
     /// classified at the activation's end.
     enum class CensusRead : std::uint8_t { Flow, Route, Arm, Value, Key };
+    /// AE_ACT_EMPTY (Room #1760, #1763), sequential prototype of empty
+    /// overlays: an activation starts without its function's node states.
+    /// States of nodes it does not reach stay with the latest activation that
+    /// reached them (moved aside, put back at the end of the analysis); a memo
+    /// hit puts back the states of the head's last run.
+    struct ActTables
+    {
+        std::optional<State> state;
+        std::optional<NodeBS> defined;
+        std::optional<NodeBS> support;
+        std::uint64_t producer = 0;
+    };
+    static bool actEmptyOn();
+    virtual void actTake(const ICFGNode* node, ActTables& out);
+    virtual void actPut(const ICFGNode* node, ActTables& in);
+    struct ActScope
+    {
+        bool active;
+        ActScope(AbstractInterpretation& engine, const FunObjVar* fun, const ICFGNode* entry,
+                 bool root, bool recursive);
+        ~ActScope();
+        ActScope(const ActScope&) = delete;
+        ActScope& operator=(const ActScope&) = delete;
+    };
+    static void actHandled(const ICFGNode* node);
+    static void actRan(const ICFGNode* head);
+    void actCovered(const ICFGWTOComp* comp);
+    void actFinish();
+    Map<const ICFGNode*, ActTables> actRetired_;
+    Map<const FunObjVar*, std::vector<const ICFGNode*>> actNodes_;
     /// Value reads made by the detectors.
     struct CensusDetector
     {
@@ -704,6 +734,10 @@ protected:
     /// Nodes a node's handling may read and write (ICFG node ids), the
     /// callees it may activate excluded.
     virtual void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes);
+    /// Checks at node read the allocation size of every object with a
+    /// non-constant size that a pointer operand may reach (Room #1763).
+    void preAddAllocationSizeReads(const ICFGNode* node, NodeBS& reads);
+    Map<NodeID, NodeBS> preSizeReads_;
     /// Size the node-slot tables for node ids below slots (before the phase).
     virtual void preReserve(std::size_t slots);
     void preparePreSchedule();

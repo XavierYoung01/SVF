@@ -363,6 +363,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     else if (preCountScatter())
         preReportKeys();
     preCensusReport();
+    actFinish();
     preDigest();
 }
 
@@ -850,6 +851,7 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     beginAbstractState(node);
     preNoteNode(node);
     preCensusComputed(node);
+    actHandled(node);
 
     __atomic_fetch_add(&stat->getBlockTrace(), 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&stat->getICFGNodeTrace(), 1, __ATOMIC_RELAXED);
@@ -916,6 +918,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         record = entry || requests >= 3;
     }
     CensusScope censusScope(fun, preCensusOn() && isRecursiveFun(fun), callContext());
+    ActScope actScope(*this, fun, funEntry, caller == nullptr,
+                      actEmptyOn() && isRecursiveFun(fun));
     if (summary::Journal::recording())
         summary::Journal::get().noteActivation(fun);
     if (record)
@@ -934,9 +938,11 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             const ICFGNode* head = singleton ? singleton->getICFGNode()
                                    : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
             componentMemo_.lastContexts.insert_or_assign(head, callContext());
+            actRan(head);
         }
         else
         {
+            actCovered(comp);
             preCensusCovered(comp);
             componentCovered(comp);
         }

@@ -360,12 +360,15 @@ AbstractInterpretation::CensusScope::~CensusScope()
                   ? census::II : census::III;
         census::same[kind][cls] += count;
         ++census::sameDistinct[kind][cls];
-        if (cls == census::III && census::examples < 40 && std::getenv("AE_ACT_CENSUS_VERBOSE"))
+        if ((cls == census::III || (cls == census::I && std::getenv("AE_ACT_EMPTY"))) &&
+                census::examples < 40 && std::getenv("AE_ACT_CENSUS_VERBOSE"))
         {
             ++census::examples;
-            std::fprintf(stderr, "AE_ACT_CENSUS_III fun=%s kind=%s reader=%u source=%u count=%llu\n",
-                         act.fun->getName().c_str(), census::kindName[kind], reader, source,
-                         (unsigned long long)count);
+            std::fprintf(stderr, "AE_ACT_CENSUS_%s fun=%s kind=%s reader=%u source=%u count=%llu by=%llu act=%llu\n",
+                         cls == census::III ? "III" : "I", act.fun->getName().c_str(),
+                         census::kindName[kind], reader, source, (unsigned long long)count,
+                         (unsigned long long)(source < census::computedBy.size() ? census::computedBy[source] : 0),
+                         (unsigned long long)act.id);
         }
     }
     for (const auto& [ret, same] : act.retOlder)
@@ -626,6 +629,172 @@ void AbstractInterpretation::preCensusReport() const
     }
 }
 
+namespace act
+{
+bool on = false, checked = false;
+std::uint64_t nextId = 0;
+std::vector<std::uint64_t> stack;
+std::vector<std::uint64_t> handledBy;              // by ICFG node id
+std::unordered_map<NodeID, std::uint64_t> lastRun; // component head -> activation
+std::uint64_t activations = 0, skippedRecursive = 0, retired = 0, memoPut = 0,
+              memoMismatch = 0, memoLive = 0, finishPut = 0;
+} // namespace act
+
+bool AbstractInterpretation::actEmptyOn()
+{
+    if (!act::checked)
+    {
+        act::checked = true;
+        act::on = std::getenv("AE_ACT_EMPTY") != nullptr;
+        if (act::on && std::getenv("AE_PRE_THREADS"))
+        {
+            SVFUtil::errs() << "AE_ACT_EMPTY: sequential runs only (unset AE_PRE_THREADS)\n";
+            std::abort();
+        }
+    }
+    return act::on;
+}
+
+void AbstractInterpretation::actTake(const ICFGNode* node, ActTables& out)
+{
+    const auto state = abstractTrace_.find(node);
+    if (state != abstractTrace_.end())
+    {
+        out.state.emplace(std::move(state->second));
+        abstractTrace_.erase(node);
+    }
+    const auto defined = definedValues_.find(node);
+    if (defined != definedValues_.end())
+    {
+        out.defined.emplace(std::move(defined->second));
+        definedValues_.erase(node);
+    }
+}
+
+void AbstractInterpretation::actPut(const ICFGNode* node, ActTables& in)
+{
+    if (in.state)
+        abstractTrace_.insert_or_assign(node, std::move(*in.state));
+    if (in.defined)
+        definedValues_.insert_or_assign(node, std::move(*in.defined));
+}
+
+AbstractInterpretation::ActScope::ActScope(AbstractInterpretation& engine, const FunObjVar* fun,
+        const ICFGNode* entry, bool root, bool recursive)
+    : active(actEmptyOn())
+{
+    if (!active)
+        return;
+    const std::uint64_t id = ++act::nextId;
+    act::stack.push_back(id);
+    ++act::activations;
+    if (recursive)
+    {
+        ++act::skippedRecursive;
+        return;
+    }
+    auto& nodes = engine.actNodes_[fun];
+    if (nodes.empty())
+    {
+        const auto found = engine.preAnalysis->getFuncToWTO().find(fun);
+        if (found != engine.preAnalysis->getFuncToWTO().end())
+            for (const ICFGWTOComp* comp : found->second->getWTOComponents())
+                collectNodes(comp, nodes);
+    }
+    // The root's entry holds the arguments set up before the call.
+    for (const ICFGNode* node : nodes)
+    {
+        if (root && node == entry)
+            continue;
+        ActTables taken;
+        engine.actTake(node, taken);
+        if (!taken.state && !taken.defined && !taken.support)
+            continue;
+        taken.producer = node->getId() < act::handledBy.size() ? act::handledBy[node->getId()] : 0;
+        engine.actRetired_.insert_or_assign(node, std::move(taken));
+        ++act::retired;
+    }
+}
+
+AbstractInterpretation::ActScope::~ActScope()
+{
+    if (active)
+        act::stack.pop_back();
+}
+
+void AbstractInterpretation::actHandled(const ICFGNode* node)
+{
+    if (!act::on || act::stack.empty())
+        return;
+    if (act::handledBy.size() <= node->getId())
+        act::handledBy.resize(node->getId() + 1, 0);
+    act::handledBy[node->getId()] = act::stack.back();
+}
+
+void AbstractInterpretation::actRan(const ICFGNode* head)
+{
+    if (act::on && !act::stack.empty())
+        act::lastRun[head->getId()] = act::stack.back();
+}
+
+void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
+{
+    if (!act::on || act::stack.empty())
+        return;
+    const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+    const ICFGNode* head = singleton ? singleton->getICFGNode()
+                           : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+    const auto run = act::lastRun.find(head->getId());
+    const std::uint64_t memoRun = run == act::lastRun.end() ? 0 : run->second;
+    std::vector<const ICFGNode*> nodes;
+    collectNodes(comp, nodes);
+    for (const ICFGNode* node : nodes)
+    {
+        // Run earlier in this activation: its states are already here.
+        if (hasAbsState(node))
+        {
+            ++act::memoLive;
+            continue;
+        }
+        const auto found = actRetired_.find(node);
+        if (found == actRetired_.end())
+            continue;
+        // P1 (Room #1763): only states of the run the memo entry describes.
+        if (found->second.producer != memoRun)
+        {
+            ++act::memoMismatch;
+            if (act::memoMismatch <= 10 && std::getenv("AE_ACT_EMPTY_VERBOSE"))
+                std::fprintf(stderr, "AE_ACT_EMPTY_MISMATCH head=%u node=%u producer=%llu memo_run=%llu\n",
+                             head->getId(), node->getId(),
+                             (unsigned long long)found->second.producer,
+                             (unsigned long long)memoRun);
+            continue;
+        }
+        actPut(node, found->second);
+        actRetired_.erase(found);
+        ++act::memoPut;
+    }
+}
+
+void AbstractInterpretation::actFinish()
+{
+    if (!act::on)
+        return;
+    for (auto& [node, tables] : actRetired_)
+        if (!hasAbsState(node))
+        {
+            actPut(node, tables);
+            ++act::finishPut;
+        }
+    actRetired_.clear();
+    std::fprintf(stderr, "AE_ACT_EMPTY activations=%llu recursive_skipped=%llu retired=%llu memo_put=%llu "
+                 "memo_live=%llu memo_mismatch=%llu finish_put=%llu\n",
+                 (unsigned long long)act::activations, (unsigned long long)act::skippedRecursive,
+                 (unsigned long long)act::retired, (unsigned long long)act::memoPut,
+                 (unsigned long long)act::memoLive, (unsigned long long)act::memoMismatch,
+                 (unsigned long long)act::finishPut);
+}
+
 void AbstractInterpretation::preNoteOutsideWrite(bool changed)
 {
     (changed ? scatterOutsideChanges : scatterSkipped).fetch_add(1, std::memory_order_relaxed);
@@ -780,6 +949,59 @@ void AbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads, No
     }
     if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
         reads.set(ret->getCallICFGNode()->getId());
+    preAddAllocationSizeReads(node, reads);
+}
+
+void AbstractInterpretation::preAddAllocationSizeReads(const ICFGNode* node, NodeBS& reads)
+{
+    auto* pta = preAnalysis->getPointerAnalysis();
+    // getAllocaInstByteSize evaluates each size operand at the allocation node;
+    // the sparse engines read it at the operand's definition node.
+    const auto sizeReads = [&](const BaseObjVar* base) -> const NodeBS&
+    {
+        const auto found = preSizeReads_.find(base->getId());
+        if (found != preSizeReads_.end())
+            return found->second;
+        NodeBS& nodes = preSizeReads_[base->getId()];
+        if (const ICFGNode* allocation = base->getICFGNode())
+            for (const SVFStmt* statement : allocation->getSVFStmts())
+                if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement))
+                {
+                    if (address->getArrSize().empty())
+                        continue;
+                    nodes.set(allocation->getId());
+                    for (const SVFVar* size : address->getArrSize())
+                    {
+                        const auto* value = SVFUtil::dyn_cast<ValVar>(size);
+                        const ICFGNode* def = value ? value->getICFGNode() : nullptr;
+                        if (!def)
+                            def = icfg->getGlobalICFGNode();
+                        nodes.set(def->getId());
+                        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(def))
+                            nodes.set(call->getRetICFGNode()->getId());
+                    }
+                }
+        return nodes;
+    };
+    const auto pointer = [&](const SVFVar* var)
+    {
+        if (!var || !SVFUtil::isa<ValVar>(var) || !var->isPointer())
+            return;
+        for (NodeID id : pta->getPts(var->getId()))
+        {
+            const BaseObjVar* base = svfir->getBaseObject(id);
+            if (base && !base->isConstantByteSize())
+                reads |= sizeReads(base);
+        }
+    };
+    for (const SVFStmt* statement : node->getSVFStmts())
+    {
+        pointer(statement->getSrcNode());
+        pointer(statement->getDstNode());
+    }
+    if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+        for (const SVFVar* argument : call->getActualParms())
+            pointer(argument);
 }
 
 const AbstractInterpretation::PreList& AbstractInterpretation::preList(const void* owner) const

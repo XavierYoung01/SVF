@@ -659,6 +659,24 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
 
 } // namespace SVF
 
+void SVF::FullSparseAbstractInterpretation::actTake(const ICFGNode* node, ActTables& out)
+{
+    Base::actTake(node, out);
+    const auto found = memoryDefinitionSupport_.find(node);
+    if (found != memoryDefinitionSupport_.end())
+    {
+        out.support.emplace(std::move(found->second));
+        memoryDefinitionSupport_.erase(node);
+    }
+}
+
+void SVF::FullSparseAbstractInterpretation::actPut(const ICFGNode* node, ActTables& in)
+{
+    Base::actPut(node, in);
+    if (in.support)
+        memoryDefinitionSupport_.insert_or_assign(node, std::move(*in.support));
+}
+
 void SVF::FullSparseAbstractInterpretation::preDigestNode(const ICFGNode* node,
         std::vector<std::string>& lines) const
 {

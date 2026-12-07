@@ -177,6 +177,26 @@ bool AbstractInterpretation::widenCycleState(
             next.setInterval(variable, value);
         }
     }
+    // AE_WIDEN_ADDR (experiment, not a v2.2 change): join address sets and
+    // variables first seen in the current iteration, so the fixpoint test
+    // sees address growth. Address sets are finite over objects and fields.
+    static const bool widenAddresses = std::getenv("AE_WIDEN_ADDR") != nullptr;
+    if (widenAddresses)
+        for (SVF::Variable variable : currentDense.initializedVariables())
+        {
+            if (!previousDense.hasValue(variable))
+            {
+                next.joinValueFrom(variable, currentDense, variable);
+                continue;
+            }
+            const SVF::AddressSet incoming = currentDense.addressSet(variable);
+            if (incoming.isBottom())
+                continue;
+            SVF::AddressSet joined = previousDense.addressSet(variable);
+            joined.joinWith(incoming);
+            if (!(joined == previousDense.addressSet(variable)))
+                next.setAddressSet(variable, joined);
+        }
 
     const bool fixpoint =
         equivalentValues(next, previousDense);

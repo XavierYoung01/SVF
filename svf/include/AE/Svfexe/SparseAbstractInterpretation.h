@@ -99,6 +99,8 @@ protected:
         memoryDefinitionSupport_.reserveNodes(slots);
     }
     void preDigestNode(const ICFGNode* node, std::vector<std::string>& lines) const override;
+    void actTake(const ICFGNode* node, ActTables& out) override;
+    void actPut(const ICFGNode* node, ActTables& in) override;
     /// Memory-definition support per node (integrated reuse moves it aside).
     using MemorySupport = summary::JournaledMap<NodeSlotMap<ICFGNode, NodeBS>>;
     MemorySupport& memorySupport()
