@@ -455,6 +455,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         return false;
     State& merged = ensureState(node);
     NodeBS pulled;
+    static const bool traceWalkRoutes = std::getenv("AE_WALK_VALUES") != nullptr;
+    const auto& statements = node->getSVFStmts();
+    const bool traceLoad = traceWalkRoutes && std::any_of(statements.begin(), statements.end(),
+        [](const SVFStmt* statement) { return SVFUtil::isa<LoadStmt>(statement); });
     std::vector<std::uint32_t> boundIds;
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
@@ -495,6 +499,12 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         for (NodeID base : edge->getBases())
         {
             const auto& fields = svfir->getAllFieldsObjVars(svfir->getBaseObject(base));
+            if (traceLoad)
+                SVFUtil::errs() << "AE_WALK_ROUTE read=" << node->getId()
+                                << " source=" << source->getId()
+                                << " site=" << source->getSourceLoc()
+                                << " base=" << base
+                                << " marker=" << (values->walkMarker(base) != nullptr) << '\n';
             const bool batch = canImportFresh && fields.count() >= 16;
             for (NodeID id : fields)
             {

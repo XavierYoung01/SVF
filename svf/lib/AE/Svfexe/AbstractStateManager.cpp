@@ -741,7 +741,9 @@ void AbstractInterpretation::materializeWalkValue(const ObjVar& object, State& s
         state.addUninitializedNumericalAlternative(content);
         state.addUninitializedAddressAlternative(content);
     }
-    representWalkValue(object, state);
+    // This projection is local to a read or route source. It did not
+    // create a memory definition and cannot suppress the latent effect at
+    // another node whose incoming memory route skips this one.
 }
 
 void AbstractInterpretation::recordWalk(State& state, const BaseObjVar& base,
@@ -1157,7 +1159,18 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
                 denseState.numericalMayBeUninitialized(content);
             // The object read includes hosted argv's startup alternatives
             // before joinCell decides whether the pointer is addressless.
-            joinCell(object, denseState.interval(content), getAddressSet(object, node));
+            const auto value = denseState.interval(content);
+            const auto stored = getAddressSet(object, node);
+            static const bool traceWalkReads = std::getenv("AE_WALK_VALUES") != nullptr;
+            if (traceWalkReads)
+                if (const auto* field = SVFUtil::dyn_cast<GepObjVar>(object))
+                    SVFUtil::errs() << "AE_WALK_READ node=" << node->getId()
+                                    << " location=" << node->getSourceLoc()
+                                    << " base=" << field->getBaseNode()
+                                    << " field=" << field->getId()
+                                    << " value=" << value.toString()
+                                    << " addresses=" << stored.toString() << '\n';
+            joinCell(object, value, stored);
         }
         // A sparse route need not include the allocation's memory cell.
         else if (hostedArgvAllocation(object))
