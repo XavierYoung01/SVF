@@ -41,9 +41,31 @@
 #include "AE/Core/AbstractDomain.h"
 
 #include <cassert>
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IRReader/IRReader.h"
+#include "llvm/Support/SourceMgr.h"
 
 using namespace SVF;
 using namespace SVFUtil;
+
+/// Annotations in an ExtAPI module file (llvm.global.annotations entries),
+/// read in a separate context; 0 when the file does not parse.
+static std::size_t countExtApiAnnotations(const std::string& path)
+{
+    llvm::LLVMContext context;
+    llvm::SMDiagnostic error;
+    std::unique_ptr<llvm::Module> module = llvm::parseIRFile(path, error, context);
+    if (!module)
+        return 0;
+    const llvm::GlobalVariable* global = module->getGlobalVariable("llvm.global.annotations");
+    if (!global || !global->hasInitializer())
+        return 0;
+    if (const auto* array = llvm::dyn_cast<llvm::ConstantArray>(global->getInitializer()))
+        return array->getNumOperands();
+    return 0;
+}
 
 int main(int argc, char** argv)
 {
@@ -68,9 +90,38 @@ int main(int argc, char** argv)
     if (runAEDomainTests())
         return 0;
 
+    // ExtAPI load check (Room #2242): a missing -extapi file used to fall back
+    // silently to other candidates, or to no models at all.
+    const std::string extApiPath = Options::ExtAPIPath();
+    if (!extApiPath.empty() && !SVFUtil::fileExists(extApiPath))
+    {
+        SVFUtil::errs() << "AE_EXTAPI error: -extapi=" << extApiPath << " does not exist\n";
+        return 2;
+    }
     LLVMModuleSet::getLLVMModuleSet()->buildSVFModule(moduleNameVec);
     PAGBuilder builder;
     PAG* pag = builder.build();
+    {
+        const std::string loaded = ExtAPI::getExtAPI()->getExtBcPath();
+        const std::size_t annotated = loaded.empty() ? 0 : countExtApiAnnotations(loaded);
+        SVFUtil::outs() << "AE_EXTAPI path=" << (loaded.empty() ? "<none>" : loaded)
+                        << " annotations=" << annotated << " used_functions="
+                        << LLVMModuleSet::getLLVMModuleSet()->extApiAnnotatedFunctions() << "\n";
+        if (extApiPath.empty())
+            SVFUtil::errs() << "AE_EXTAPI warning: no -extapi given; models come from "
+                            << (loaded.empty() ? "<none>" : loaded) << "\n";
+        else if (loaded != extApiPath)
+        {
+            SVFUtil::errs() << "AE_EXTAPI error: -extapi=" << extApiPath << " given, but " << loaded
+                            << " was loaded\n";
+            return 2;
+        }
+        if (annotated == 0)
+        {
+            SVFUtil::errs() << "AE_EXTAPI error: the ExtAPI module has no annotations\n";
+            return 2;
+        }
+    }
     // Run Andersen's to resolve indirect calls, then update PAG with resolved targets.
     // The Andersen singleton will be reused inside AbstractInterpretation::runOnModule().
     AndersenWaveDiff* ander = AndersenWaveDiff::createAndersenWaveDiff(pag);
