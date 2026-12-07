@@ -437,7 +437,14 @@ AbstractInterpretation::getAllocationSizeAt(
             return max;
         return static_cast<u32_t>(std::max<s64_t>(0, finiteEndpoint(endpoint, 0)));
     };
-    return AllocationSizeBounds{clamp(size->lower()), clamp(size->upper())};
+    auto lower = clamp(size->lower());
+    // GEP byte offsets can use the field limit as a fallback for an
+    // unbounded index. Keep the legacy proof ceiling for dynamic objects
+    // so an extent larger than the limit cannot turn that fallback into a
+    // proof. Retain the full extent in the abstract state for memoization.
+    if (!allocation || !allocation->isHostedArgv())
+        lower = std::min(lower, Options::MaxFieldLimit());
+    return AllocationSizeBounds{lower, clamp(size->upper())};
 }
 
 SVF::Interval AbstractInterpretation::unknownInterval(const SVFVar* var) const
