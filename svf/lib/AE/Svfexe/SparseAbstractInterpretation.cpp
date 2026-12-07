@@ -222,6 +222,8 @@ void SemiSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
     {
         if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
             add(branch->getCondition(), false);
+        else if (preEntryCallerSets_ && SVFUtil::isa<CallPE>(statement))
+            ; // the activating site's actuals: preEntrySiteReads
         else if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(statement))
             for (u32_t index = 0; index < multi->getOpVarNum(); ++index)
                 add(multi->getOpVar(index), false);
@@ -254,6 +256,24 @@ void SemiSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
         if (exit->getFormalRet())
             add(exit->getFormalRet(), false);
     }
+}
+
+void SemiSparseAbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site,
+                                                         NodeBS& reads)
+{
+    Base::preEntrySiteReads(entry, site, reads);
+    for (const SVFStmt* statement : entry->getSVFStmts())
+        if (const auto* callPE = SVFUtil::dyn_cast<CallPE>(statement))
+            for (u32_t index = 0; index < callPE->getOpVarNum(); ++index)
+            {
+                if (callPE->getOpCallICFGNode(index) != site)
+                    continue;
+                const auto* var = SVFUtil::dyn_cast<ValVar>(callPE->getOpVar(index));
+                if (!var)
+                    continue;
+                reads.set(getICFGNode(var)->getId());
+                reads.set((var->getICFGNode() ? var->getICFGNode() : entry)->getId());
+            }
 }
 
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
@@ -614,9 +634,30 @@ void FullSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
 {
     Base::preNodeSets(node, reads, writes);
     // Memory reaches the node along its routes; J1 reads each passed branch.
+    const bool callerOnly = preEntryCallerSets_ && SVFUtil::isa<FunEntryICFGNode>(node);
     for (const auto* edge : objRoutes_->getInputs(node))
     {
-        reads.set(edge->getSrcNode()->getICFGNode()->getId());
+        const ICFGNode* source = edge->getSrcNode()->getICFGNode();
+        if (callerOnly && source != node && SVFUtil::isa<CallICFGNode>(source))
+            continue; // the activating site's routes: preEntrySiteReads
+        reads.set(source->getId());
+        if (const auto* arrivals = objRoutes_->getArrivals(edge))
+            for (const auto& [passed, bases] : arrivals->passed)
+            {
+                (void)bases;
+                reads.set(passed->getSrcNode()->getId());
+            }
+    }
+}
+
+void FullSparseAbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site,
+                                                         NodeBS& reads)
+{
+    Base::preEntrySiteReads(entry, site, reads);
+    for (const auto* edge : objRoutes_->getInputs(entry))
+    {
+        if (edge->getSrcNode()->getICFGNode() != site)
+            continue;
         if (const auto* arrivals = objRoutes_->getArrivals(edge))
             for (const auto& [passed, bases] : arrivals->passed)
             {

@@ -1079,9 +1079,17 @@ bool AbstractInterpretation::actEmptyOn()
     {
         act::checked = true;
         act::on = std::getenv("AE_ACT_EMPTY") != nullptr;
-        if (act::on && std::getenv("AE_PRE_THREADS"))
+        // Parallel C step 3: under overlays (AE_OVL with AE_ENTRY_CALLER) the
+        // pre-scheduled runtime runs at one thread, in its task-DAG order.
+        // More threads wait for step 4 (thread-safe activation state).
+        const char* entryCaller = std::getenv("AE_ENTRY_CALLER");
+        const bool overlays = std::getenv("AE_OVL") && entryCaller && std::atoi(entryCaller) > 0;
+        const char* threadText = std::getenv("AE_PRE_THREADS");
+        const unsigned long threadCount = threadText ? std::strtoul(threadText, nullptr, 10) : 0;
+        if (act::on && threadText && !(overlays && threadCount <= 1))
         {
-            SVFUtil::errs() << "AE_ACT_EMPTY: sequential runs only (unset AE_PRE_THREADS)\n";
+            SVFUtil::errs() << "AE_ACT_EMPTY: sequential runs only (unset AE_PRE_THREADS; "
+                               "AE_PRE_THREADS=1 is allowed under AE_OVL with AE_ENTRY_CALLER)\n";
             std::abort();
         }
     }
@@ -2127,8 +2135,10 @@ void AbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads, No
 {
     reads.set(node->getId());
     writes.set(node->getId());
+    const bool callerOnly = preEntryCallerSets_ && SVFUtil::isa<FunEntryICFGNode>(node);
     for (const ICFGEdge* edge : node->getInEdges())
-        reads.set(edge->getSrcNode()->getId());
+        if (!callerOnly || !SVFUtil::isa<CallCFGEdge>(edge))
+            reads.set(edge->getSrcNode()->getId());
     if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
     {
         // handleFunCall copies the call's state to its return site.
@@ -2139,6 +2149,12 @@ void AbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads, No
     if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
         reads.set(ret->getCallICFGNode()->getId());
     preAddAllocationSizeReads(node, reads);
+}
+
+void AbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads)
+{
+    (void)entry;
+    reads.set(site->getId());
 }
 
 void AbstractInterpretation::preAddAllocationSizeReads(const ICFGNode* node, NodeBS& reads)
@@ -2324,6 +2340,76 @@ void AbstractInterpretation::preparePreSchedule()
         }
     }
 
+    // Parallel C step 3: under overlays (AE_OVL, AE_ENTRY_CALLER) a callee
+    // activation keeps its nodes, and those of every overlay function it
+    // activates, in per-activation frames; the caller sees them only through
+    // the call's record, read at the return site, which reads the call node.
+    // A call to an overlay callee then names the callee closure without the
+    // nodes of the overlay functions it reaches: what remains are shared
+    // slots (roots, recursive functions, which order the tasks that reach
+    // them), the caller chain, and the field-set keys (the PAG is shared).
+    // AE_PRE_OVL_CLOSURE=1 keeps whole closures (A/B).
+    Map<const FunObjVar*, Sets> ovlTrimmed;
+    std::uint64_t trimmedNodes = 0;
+    if (std::getenv("AE_OVL") && entryCallerOnly() && !std::getenv("AE_PRE_OVL_CLOSURE"))
+    {
+        Set<const FunObjVar*> roots;
+        for (FIFOWorkList<const FunObjVar*> entries = collectProgEntryFuns(); !entries.empty();)
+            roots.insert(entries.pop());
+        const auto overlay = [&](const FunObjVar* f) { return !roots.count(f) && !isRecursiveFun(f); };
+        // Overlay entries under C: their sets without call-site reads.
+        Map<const ICFGNode*, Sets> entrySets;
+        preEntryCallerSets_ = true;
+        for (const auto& [fun, nodes] : funNodes)
+        {
+            if (!overlay(fun))
+                continue;
+            const ICFGNode* entry = icfg->getFunEntryICFGNode(fun);
+            Sets& sets = entrySets[entry];
+            preNodeSets(entry, sets.reads, sets.writes);
+            for (NodeID key : nodeSets[entry].reads)
+                if (key >= keyOffset)
+                    sets.reads.set(key);
+            sets.adds = nodeSets[entry].adds;
+        }
+        preEntryCallerSets_ = false;
+        for (const auto& [fun, nodes] : funNodes)
+        {
+            if (!overlay(fun))
+                continue;
+            Set<const FunObjVar*> seen{fun};
+            std::vector<const FunObjVar*> work{fun};
+            NodeBS inside;
+            Sets& trimmed = ovlTrimmed[fun];
+            while (!work.empty())
+            {
+                const FunObjVar* f = work.back();
+                work.pop_back();
+                const auto fn = funNodes.find(f);
+                if (fn == funNodes.end())
+                    continue;
+                for (const ICFGNode* node : fn->second)
+                {
+                    if (overlay(f))
+                        inside.set(node->getId());
+                    const auto c = entrySets.find(node);
+                    const Sets& sets = c != entrySets.end() ? c->second : nodeSets[node];
+                    trimmed.reads |= sets.reads;
+                    trimmed.writes |= sets.writes;
+                    trimmed.adds |= sets.adds;
+                    if (const auto t = callees.find(node); t != callees.end())
+                        for (const FunObjVar* callee : t->second)
+                            if (seen.insert(callee).second)
+                                work.push_back(callee);
+                }
+            }
+            trimmedNodes += closure[fun].writes.count();
+            trimmed.reads.intersectWithComplement(inside);
+            trimmed.writes.intersectWithComplement(inside);
+            trimmedNodes -= trimmed.writes.count();
+        }
+    }
+
     static const bool span = std::getenv("AE_PRE_SPAN") != nullptr;
     // AE_PRE_SPAN: what a callee activation touches outside the functions it
     // may activate (if those had per-activation states): extReads are the
@@ -2486,12 +2572,19 @@ void AbstractInterpretation::preparePreSchedule()
                 continue;
             for (const FunObjVar* callee : targets->second)
             {
-                const auto other = closure.find(callee);
-                if (other == closure.end())
+                const Sets* other = nullptr;
+                if (const auto trimmed = ovlTrimmed.find(callee); trimmed != ovlTrimmed.end())
+                {
+                    other = &trimmed->second;
+                    preEntrySiteReads(icfg->getFunEntryICFGNode(callee), node, sets.reads);
+                }
+                else if (const auto whole = closure.find(callee); whole != closure.end())
+                    other = &whole->second;
+                if (!other)
                     continue;
-                sets.reads |= other->second.reads;
-                sets.writes |= other->second.writes;
-                sets.adds |= other->second.adds;
+                sets.reads |= other->reads;
+                sets.writes |= other->writes;
+                sets.adds |= other->adds;
             }
         }
         return sets;
@@ -2538,9 +2631,18 @@ void AbstractInterpretation::preparePreSchedule()
                         NodeBS waw = before.writes & all[j].writes;
                         NodeBS key = (before.adds & all[j].reads) | (before.reads & all[j].adds);
                         const auto first = [](const NodeBS& bs) { return bs.empty() ? -1 : (int)*bs.begin(); };
-                        std::fprintf(stderr, "AE_PRE_EDGE %u(%u) -> %u(%u) raw=%d(%u) war=%d(%u) waw=%d(%u) key=%d(%u)\n",
+                        const auto funName = [&](int id) -> std::string
+                        {
+                            if (id < 0 || (NodeID)id >= keyOffset)
+                                return "-";
+                            const ICFGNode* n = icfg->getICFGNode((NodeID)id);
+                            return n && n->getFun() ? n->getFun()->getName() : "global";
+                        };
+                        std::fprintf(stderr, "AE_PRE_EDGE %u(%u) -> %u(%u) raw=%d(%u)@%s war=%d(%u)@%s waw=%d(%u)@%s key=%d(%u)\n",
                                      i, nodeOf(comps[i])->getId(), j, here->getId(),
-                                     first(raw), raw.count(), first(war), war.count(), first(waw), waw.count(),
+                                     first(raw), raw.count(), funName(first(raw)).c_str(),
+                                     first(war), war.count(), funName(first(war)).c_str(),
+                                     first(waw), waw.count(), funName(first(waw)).c_str(),
                                      first(key), key.count());
                         const auto name = [&](NodeID k) -> std::string
                         {
@@ -2574,6 +2676,41 @@ void AbstractInterpretation::preparePreSchedule()
             }
             const auto localPreds = conflictPreds(local);
             const auto combinedPreds = conflictPreds(combined);
+            // AE_PRE_EXTRA (diagnostic): the real DAG's edges absent from the
+            // c-v22 model, with the first conflicting node and its function.
+            static const bool extra = std::getenv("AE_PRE_EXTRA") != nullptr;
+            if (extra)
+                for (std::uint32_t j = 0; j < n; ++j)
+                    for (std::uint32_t i : preds[j])
+                    {
+                        if (std::find(combinedPreds[j].begin(), combinedPreds[j].end(), i) != combinedPreds[j].end())
+                            continue;
+                        const NodeBS raw = all[i].writes & all[j].reads;
+                        const NodeBS war = all[i].reads & all[j].writes;
+                        const NodeBS waw = all[i].writes & all[j].writes;
+                        const NodeBS key = (all[i].adds & all[j].reads) | (all[i].reads & all[j].adds);
+                        const auto describe = [&](const char* kind, const NodeBS& bs)
+                        {
+                            if (bs.empty())
+                                return;
+                            const NodeID id = *bs.begin();
+                            std::string where = "key";
+                            int nodeKind = -1;
+                            if (id < keyOffset)
+                            {
+                                const ICFGNode* node = icfg->getICFGNode(id);
+                                where = node && node->getFun() ? node->getFun()->getName() : "global";
+                                nodeKind = node ? (int)node->getNodeKind() : -1;
+                            }
+                            const bool inLocal = local[i].writes.test(id) || local[j].writes.test(id);
+                            std::fprintf(stderr, "AE_PRE_EXTRA %s n=%u node=%u fun=%s kind=%d local_write=%d\n",
+                                         kind, bs.count(), id, where.c_str(), nodeKind, inLocal ? 1 : 0);
+                        };
+                        describe("raw", raw);
+                        describe("war", war);
+                        describe("waw", waw);
+                        describe("key", key);
+                    }
             list.dag.succLocal.assign(n, {});
             list.dag.succStart.assign(n, {});
             for (std::uint32_t j = 0; j < n; ++j)
@@ -2626,9 +2763,11 @@ void AbstractInterpretation::preparePreSchedule()
     }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::fprintf(stderr, "AE_PRE_SCHEDULE lists=%llu components=%llu edges=%llu longest_sum=%llu seconds=%.3f\n",
+    std::fprintf(stderr, "AE_PRE_SCHEDULE lists=%llu components=%llu edges=%llu longest_sum=%llu seconds=%.3f "
+                 "ovl_trimmed_funs=%zu ovl_trimmed_writes=%llu\n",
                  (unsigned long long)lists, (unsigned long long)components,
-                 (unsigned long long)edges, (unsigned long long)depth, seconds);
+                 (unsigned long long)edges, (unsigned long long)depth, seconds,
+                 ovlTrimmed.size(), (unsigned long long)trimmedNodes);
 }
 
 std::string AbstractInterpretation::preVarName(NodeID id) const

@@ -61,6 +61,7 @@ protected:
     using Base::updateValue;
     void copyAbstractState(const ICFGNode*, const ICFGNode*) override;
     void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes) override;
+    void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads) override;
     bool mergeStatesFromPredecessors(const ICFGNode*) override;
     std::unique_ptr<SVF::AbstractDomain> cloneCycleHeadState(const ICFGCycleWTO*) override;
     bool widenCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;
@@ -98,6 +99,7 @@ protected:
                     const SVFType* accessType = nullptr, u64_t alignment = 0) override;
     void recordMemoryDefinition(const ObjVar& object, const ICFGNode* node) override;
     void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes) override;
+    void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads) override;
     void preReserve(std::size_t slots) override
     {
         Base::preReserve(slots);

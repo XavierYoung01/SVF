@@ -134,12 +134,35 @@ void push(GraphRun* graph, std::uint32_t index)
     r.cv.notify_one();
 }
 
+// AE_PRE_SHUFFLE=<seed> (test): pick ready tasks and released successors at
+// random, so one thread runs a seeded random topological order of each DAG.
+unsigned long shuffleSeed()
+{
+    static const unsigned long seed = std::getenv("AE_PRE_SHUFFLE") ? std::strtoul(std::getenv("AE_PRE_SHUFFLE"), nullptr, 10) : 0;
+    return seed;
+}
+std::minstd_rand& shuffleRandom()
+{
+    thread_local std::minstd_rand random(static_cast<unsigned>(shuffleSeed()) ^ (tlsIndex * 7919u));
+    return random;
+}
+
 bool tryPop(Item& item)
 {
     Runtime& r = rt();
     std::lock_guard<std::mutex> lock(r.mutex);
     if (r.ready.empty())
         return false;
+    if (shuffleSeed())
+    {
+        // Only among the innermost graph's items (the trailing run): an outer
+        // task would otherwise run inside a nested activation, whose overlay
+        // chain and activation stack are this thread's.
+        std::size_t run = 1;
+        while (run < r.ready.size() && r.ready[r.ready.size() - 1 - run].graph == r.ready.back().graph)
+            ++run;
+        std::swap(r.ready[r.ready.size() - 1 - shuffleRandom()() % run], r.ready.back());
+    }
     item = r.ready.back();
     r.ready.pop_back();
     return true;
@@ -182,6 +205,20 @@ void execute(GraphRun* graph, std::uint32_t index)
         releaseShared();
         r.tasks.fetch_add(1, std::memory_order_relaxed);
         std::uint32_t next = UINT32_MAX;
+        if (shuffleSeed())
+        {
+            std::vector<std::uint32_t> released;
+            for (std::uint32_t successor : graph->dag->succ[index])
+                if (graph->pending[successor].fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    released.push_back(successor);
+            std::shuffle(released.begin(), released.end(), shuffleRandom());
+            for (std::uint32_t successor : released)
+                if (next == UINT32_MAX && shuffleRandom()() % 2 == 0)
+                    next = successor;
+                else
+                    push(graph, successor);
+        }
+        else
         for (std::uint32_t successor : graph->dag->succ[index])
             if (graph->pending[successor].fetch_sub(1, std::memory_order_acq_rel) == 1)
             {

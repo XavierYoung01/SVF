@@ -868,6 +868,12 @@ protected:
     /// Nodes a node's handling may read and write (ICFG node ids), the
     /// callees it may activate excluded.
     virtual void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes);
+    /// Parallel C step 3: under C a callee entry reads only its activating
+    /// call site. While set, preNodeSets leaves out an entry's reads of call
+    /// sites (call edges, CallPE actuals, routes from call nodes);
+    /// preEntrySiteReads adds those of one site, for the component holding it.
+    bool preEntryCallerSets_ = false;
+    virtual void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads);
     /// Checks at node read the allocation size of every object with a
     /// non-constant size that a pointer operand may reach (Room #1763).
     void preAddAllocationSizeReads(const ICFGNode* node, NodeBS& reads);
