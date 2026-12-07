@@ -401,9 +401,11 @@ void AbstractInterpretation::printExternalWriteCensus()
         std::size_t calls = 0;
         std::map<u32_t, std::string> rules;
         std::set<u32_t> multiLevel;
+        std::set<u32_t> unknown;
     };
     std::map<std::string, CalleeCensus> callees;
     std::size_t calls = 0, ruleCount[6] = {}, multiLevel = 0, globalModel = 0, globalUnmodelled = 0;
+    std::size_t unknownTargets = 0, noTargets = 0;
     for (auto it = icfg->begin(); it != icfg->end(); ++it)
     {
         const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second);
@@ -431,13 +433,25 @@ void AbstractInterpretation::printExternalWriteCensus()
                 ++multiLevel;
                 entry.multiLevel.insert(write.arg);
             }
+            if (write.rule <= ExternalArgWrite::Nested)
+            {
+                const auto& points = pta->getPts(call->getArgument(write.arg)->getId());
+                if (pta->containBlackHoleNode(points))
+                {
+                    ++unknownTargets;
+                    entry.unknown.insert(write.arg);
+                }
+                else if (points.empty())
+                    ++noTargets;
+            }
         }
     }
     for (const auto& [name, entry] : callees)
     {
         SVFUtil::outs() << "AE_EXT_WRITE callee=" << name << " kind=" << entry.kind << " calls=" << entry.calls << " args:";
         for (const auto& [arg, rule] : entry.rules)
-            SVFUtil::outs() << ' ' << arg << '=' << rule << (entry.multiLevel.count(arg) ? "(holds-pointers)" : "");
+            SVFUtil::outs() << ' ' << arg << '=' << rule << (entry.multiLevel.count(arg) ? "(holds-pointers)" : "")
+                            << (entry.unknown.count(arg) ? "(unknown-target)" : "");
         SVFUtil::outs() << '\n';
     }
     SVFUtil::outs() << "AE_EXT_WRITE_SUMMARY flag=" << (Options::ExtUnmodelledWrites() ? "on" : "off")
@@ -449,6 +463,7 @@ void AbstractInterpretation::printExternalWriteCensus()
                     << " exempt_readonly=" << ruleCount[ExternalArgWrite::ExemptReadOnly]
                     << " exempt_list=" << ruleCount[ExternalArgWrite::ExemptList]
                     << " written_holding_pointers=" << multiLevel
+                    << " unknown_target_args=" << unknownTargets << " no_target_args=" << noTargets
                     << " global_model_calls=" << globalModel
                     << " unmodelled_global_calls=" << globalUnmodelled << '\n';
 }
@@ -554,6 +569,8 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         copyAbstractState(globalNode, funEntry);
         handleFunction(funEntry, nullptr);
     }
+    SVFUtil::outs() << "AE_EXT_WRITE_FALLBACK unknown_target=" << externalWritesUnknownTarget_
+                    << " all_cells=" << externalWritesToAllCells_ << '\n';
 }
 
 /// Given a cmp operand, walk its SSA def edge to find the LoadStmt that
