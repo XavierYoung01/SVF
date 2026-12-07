@@ -392,7 +392,7 @@ void AbstractInterpretation::printExternalWriteCensus()
         }
         return false;
     };
-    static const char* ruleNames[] = {"whole", "bounded", "nested", "exempt-annotation",
+    static const char* ruleNames[] = {"whole", "bounded", "nested", "alias-out", "exempt-annotation",
                                       "exempt-readonly", "exempt-list"
                                      };
     struct CalleeCensus
@@ -404,8 +404,35 @@ void AbstractInterpretation::printExternalWriteCensus()
         std::set<u32_t> unknown;
     };
     std::map<std::string, CalleeCensus> callees;
-    std::size_t calls = 0, ruleCount[6] = {}, multiLevel = 0, globalModel = 0, globalUnmodelled = 0;
+    std::size_t calls = 0, ruleCount[7] = {}, multiLevel = 0, globalModel = 0, globalUnmodelled = 0;
     std::size_t unknownTargets = 0, noTargets = 0;
+    // Room #2297/#2300: outputs of these externals with an empty Andersen set
+    // that later reach a store's pointer operand (through copy, gep, phi or
+    // select). The AE reads them as unknown; Andersen and the memory SSA give
+    // the store no target, so a write through them is not seen.
+    std::size_t emptyReturns = 0, emptyReturnStores = 0, emptySlotLoads = 0, emptySlotLoadStores = 0;
+    NodeBS writtenSlots;
+    const auto reachesStore = [&](const SVFVar* start)
+    {
+        NodeBS seen;
+        std::vector<SVFVar*> pending{const_cast<SVFVar*>(start)};
+        while (!pending.empty())
+        {
+            SVFVar* var = pending.back();
+            pending.pop_back();
+            if (seen.test_and_set(var->getId()) == false)
+                continue;
+            if (var->hasIncomingEdges(SVFStmt::Store))
+                for (const SVFStmt* store : var->getIncomingEdges(SVFStmt::Store))
+                    if (store->getDstNode() == var)
+                        return true;
+            for (auto kind : {SVFStmt::Copy, SVFStmt::Gep, SVFStmt::Phi, SVFStmt::Select})
+                if (var->hasOutgoingEdges(kind))
+                    for (const SVFStmt* edge : var->getOutgoingEdges(kind))
+                        pending.push_back(edge->getDstNode());
+        }
+        return false;
+    };
     for (auto it = icfg->begin(); it != icfg->end(); ++it)
     {
         const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second);
@@ -413,6 +440,14 @@ void AbstractInterpretation::printExternalWriteCensus()
         const auto kind = ExtAPI::getExtAPI()->externalWriteKind(callee);
         if (kind == ExtAPI::NoExternalWrite)
             continue;
+        // An unmodelled pointer return that Andersen resolves to nothing.
+        if (const SVFVar* ret = call->getRetICFGNode()->getActualRet())
+            if (ret->isPointer() && pta->getPts(ret->getId()).empty())
+            {
+                ++emptyReturns;
+                if (reachesStore(ret))
+                    ++emptyReturnStores;
+            }
         const auto writes = ExtAPI::getExtAPI()->externalArgWrites(call);
         const bool globals = !ExtAPI::getExtAPI()->externalGlobalWrites(callee).empty();
         const bool unmodelledGlobals = ExtAPI::getExtAPI()->writesUnmodelledGlobals(callee);
@@ -428,13 +463,22 @@ void AbstractInterpretation::printExternalWriteCensus()
         {
             ++ruleCount[write.rule];
             entry.rules[write.arg] = ruleNames[write.rule];
-            if (write.rule <= ExternalArgWrite::Nested && holdsPointers(call->getArgument(write.arg)))
+            if (write.rule <= ExternalArgWrite::AliasOut && holdsPointers(call->getArgument(write.arg)))
             {
                 ++multiLevel;
                 entry.multiLevel.insert(write.arg);
             }
-            if (write.rule <= ExternalArgWrite::Nested)
+            if (write.rule <= ExternalArgWrite::AliasOut)
             {
+                if (holdsPointers(call->getArgument(write.arg)))
+                    for (NodeID id : pta->getPts(call->getArgument(write.arg)->getId()))
+                        if (!svfir->isNullOrBlkObj(id) && svfir->getObjVar(id))
+                        {
+                            const BaseObjVar* base = svfir->getBaseObject(id);
+                            writtenSlots |= svfir->getAllFieldsObjVars(base);
+                            writtenSlots.set(base->getId());
+                            writtenSlots.set(id);
+                        }
                 const auto& points = pta->getPts(call->getArgument(write.arg)->getId());
                 if (pta->containBlackHoleNode(points))
                 {
@@ -445,6 +489,18 @@ void AbstractInterpretation::printExternalWriteCensus()
                     ++noTargets;
             }
         }
+    }
+    for (const SVFStmt* stmt : svfir->getSVFStmtSet(SVFStmt::Load))
+    {
+        const auto* load = SVFUtil::cast<LoadStmt>(stmt);
+        const SVFVar* value = load->getLHSVar();
+        if (!value->isPointer() || !pta->getPts(value->getId()).empty())
+            continue;
+        if (!pta->getPts(load->getRHSVar()->getId()).toNodeBS().intersects(writtenSlots))
+            continue;
+        ++emptySlotLoads;
+        if (reachesStore(value))
+            ++emptySlotLoadStores;
     }
     for (const auto& [name, entry] : callees)
     {
@@ -459,13 +515,18 @@ void AbstractInterpretation::printExternalWriteCensus()
                     << " whole=" << ruleCount[ExternalArgWrite::Whole]
                     << " bounded=" << ruleCount[ExternalArgWrite::Bounded]
                     << " nested=" << ruleCount[ExternalArgWrite::Nested]
+                    << " alias_out=" << ruleCount[ExternalArgWrite::AliasOut]
                     << " exempt_annotation=" << ruleCount[ExternalArgWrite::ExemptAnnotation]
                     << " exempt_readonly=" << ruleCount[ExternalArgWrite::ExemptReadOnly]
                     << " exempt_list=" << ruleCount[ExternalArgWrite::ExemptList]
                     << " written_holding_pointers=" << multiLevel
                     << " unknown_target_args=" << unknownTargets << " no_target_args=" << noTargets
                     << " global_model_calls=" << globalModel
-                    << " unmodelled_global_calls=" << globalUnmodelled << '\n';
+                    << " unmodelled_global_calls=" << globalUnmodelled
+                    << " empty_pts_returns=" << emptyReturns
+                    << " empty_pts_returns_stored_through=" << emptyReturnStores
+                    << " empty_pts_slot_loads=" << emptySlotLoads
+                    << " empty_pts_slot_loads_stored_through=" << emptySlotLoadStores << '\n';
 }
 
 void AbstractInterpretation::analyzeFromAllProgEntries()
@@ -571,7 +632,8 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     }
     SVFUtil::outs() << "AE_EXT_WRITE_FALLBACK unknown_target=" << externalWritesUnknownTarget_
                     << " all_cells=" << externalWritesToAllCells_
-                    << " bytecopy=" << byteCopyUnknownTarget_ << '\n';
+                    << " bytecopy=" << byteCopyUnknownTarget_
+                    << " alias_stores=" << externalAliasStores_ << '\n';
 }
 
 /// Given a cmp operand, walk its SSA def edge to find the LoadStmt that
@@ -1156,6 +1218,8 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     {
         handleCallSite(callNode);
     }
+    else if (const RetICFGNode* retNode = SVFUtil::dyn_cast<RetICFGNode>(node))
+        utils->applyExternalAliasOutputs(retNode);
 
     // Run detectors
     for (auto& detector : detectors)

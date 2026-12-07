@@ -321,6 +321,11 @@ struct WriteSpec
 constexpr ExternalArgWrite::Rule W = ExternalArgWrite::Whole;
 constexpr ExternalArgWrite::Rule B = ExternalArgWrite::Bounded;
 constexpr ExternalArgWrite::Rule N = ExternalArgWrite::Nested;
+constexpr ExternalArgWrite::Rule AO = ExternalArgWrite::AliasOut;
+constexpr s32_t NEW = ExternalArgWrite::MayBeNew;
+constexpr s32_t NUL = ExternalArgWrite::MayBeNull;
+constexpr s32_t SELF = ExternalArgWrite::Self;
+constexpr s32_t WRS = ExternalArgWrite::WritesSource;
 
 /// Functions whose written arguments are listed; every other pointer
 /// argument is read only. Reviewed against the C library contracts.
@@ -355,8 +360,8 @@ const std::unordered_map<std::string, std::vector<WriteSpec>>& namedWrites()
         {"gets", {{0, W}}},
         {"sprintf", {{0, W}}},
         {"vsprintf", {{0, W}}},
-        {"getline", {{0, W}, {1, W}, {2, W}}},
-        {"getdelim", {{0, W}, {1, W}, {3, W}}},
+        {"getline", {{0, AO, -1, NEW | SELF | WRS}, {1, W}, {2, W}}},
+        {"getdelim", {{0, AO, -1, NEW | SELF | WRS}, {1, W}, {3, W}}},
         {"getaddrinfo", {{3, W}}},
         {"stat", {{1, W}}},
         {"lstat", {{1, W}}},
@@ -372,15 +377,19 @@ const std::unordered_map<std::string, std::vector<WriteSpec>>& namedWrites()
         {"uname", {{0, W}}},
         {"getrlimit", {{1, W}}},
         {"getrusage", {{1, W}}},
-        {"strtol", {{1, W}}},
-        {"strtoul", {{1, W}}},
-        {"strtoll", {{1, W}}},
-        {"strtoull", {{1, W}}},
-        {"strtoimax", {{1, W}}},
-        {"strtoumax", {{1, W}}},
-        {"strtod", {{1, W}}},
-        {"strtof", {{1, W}}},
-        {"strtold", {{1, W}}},
+        {"strtol", {{1, AO, 0}}},
+        {"strtoul", {{1, AO, 0}}},
+        {"strtoll", {{1, AO, 0}}},
+        {"strtoull", {{1, AO, 0}}},
+        {"strtoimax", {{1, AO, 0}}},
+        {"strtoumax", {{1, AO, 0}}},
+        {"strtod", {{1, AO, 0}}},
+        {"strtod_l", {{1, AO, 0}}},
+        {"strtof_l", {{1, AO, 0}}},
+        {"wcstol", {{1, AO, 0}}},
+        {"wcstoul", {{1, AO, 0}}},
+        {"strtof", {{1, AO, 0}}},
+        {"strtold", {{1, AO, 0}}},
         {"inet_pton", {{2, W}}},
         {"inet_aton", {{1, W}}},
         {"pipe", {{0, W}}},
@@ -415,7 +424,7 @@ const std::unordered_map<std::string, std::vector<WriteSpec>>& namedWrites()
         {"gcvt", {{2, W}}},
         {"readdir_r", {{1, W}, {2, W}}},
         {"strtok", {{0, W}}},
-        {"strtok_r", {{0, W}, {2, W}}},
+        {"strtok_r", {{0, W}, {2, AO, 0, SELF | WRS}}},
         {"strptime", {{2, W}}},
         {"ctermid", {{0, W}}},
         {"getgroups", {{1, W}}},
@@ -426,7 +435,7 @@ const std::unordered_map<std::string, std::vector<WriteSpec>>& namedWrites()
         {"preadv", {{1, N}}},
         {"recvmsg", {{1, N}}},
         {"recvmmsg", {{1, N}, {4, W}}},
-        {"strsep", {{0, N}}},
+        {"strsep", {{0, AO, -1, SELF | NUL | WRS}}},
     };
     return table;
 }
@@ -586,6 +595,13 @@ const std::vector<std::string>& ExtAPI::externalGlobalWrites(const FunObjVar* ca
         return none;
     const auto found = globalWriters().find(externalBaseName(callee->getName()));
     return found == globalWriters().end() ? none : found->second;
+}
+
+bool ExtAPI::returnsUnknownObject(const FunObjVar* callee)
+{
+    // realpath(p, NULL) returns a new buffer; the extapi.c body returns p.
+    return externalWriteKind(callee) != NoExternalWrite &&
+           externalBaseName(callee->getName()) == "realpath";
 }
 
 bool ExtAPI::writesUnmodelledGlobals(const FunObjVar* callee)
