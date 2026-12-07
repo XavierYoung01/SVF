@@ -666,6 +666,12 @@ protected:
     /// P1 (Room #1763, #1882): a hit is usable only if every node it would
     /// put back holds the run the memo entry describes; otherwise it is a miss.
     bool actHitUsable(const ICFGWTOComp* comp, const ICFGNode* head);
+    /// M4 (Room #1985, #1989): true if the component can reach, through calls,
+    /// a function whose entry also joins a call site outside that reach. The
+    /// memo key does not cover those call sites, so such a hit is refused
+    /// under empty overlays (AE_MEMO_SHARED_MISS=0 turns it off, =1 turns it
+    /// on without them).
+    bool memoSharedCalleeMiss(const ICFGWTOComp* comp, const ICFGNode* head);
     /// Values a node writes at another node's table (a ret writes the call
     /// result at its call node): the part of the W set outside the node.
     static void actOutsideWrites(const ICFGNode* node,

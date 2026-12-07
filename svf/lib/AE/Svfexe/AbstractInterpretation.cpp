@@ -1154,7 +1154,8 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
             input->state.isSubsetOf(previous->second.state) == CheckResult::True &&
-            routesCovered(previous->second) && actHitUsable(comp, head))
+            routesCovered(previous->second) && !memoSharedCalleeMiss(comp, head) &&
+            actHitUsable(comp, head))
         return true;
     if (mergedState)
     {

@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <set>
 #include <map>
+#include <mutex>
 #include <atomic>
 #include <fstream>
 #include <sstream>
@@ -645,6 +646,7 @@ std::uint64_t sizeFallback = 0; // K exception: size reads from a retired table
 std::uint64_t hitRefused = 0;   // P1: hits turned into misses
 std::uint64_t refusedAfterEmptyRun = 0, emptyRuns = 0;
 std::uint64_t hitCandidates = 0, forcedRefusals = 0; // AE_ACT_EMPTY_REFUSE_EVERY
+std::uint64_t liveRefused = 0, hits = 0;
 std::unordered_map<NodeID, bool> lastRunEmpty; // the last run never reached the head
 } // namespace act
 
@@ -776,8 +778,19 @@ bool AbstractInterpretation::actHitUsable(const ICFGWTOComp* comp, const ICFGNod
     }
     for (const ICFGNode* node : nodes)
     {
+        // A component node is live before its component runs when the caller
+        // copied the call state into a ret node (handleFunCall). Put-back
+        // would keep that copy, which lacks the callee's flow (the return
+        // clobber of v2.3 e02a0d45), so recompute.
         if (hasAbsState(node))
-            continue;
+        {
+            ++act::liveRefused;
+            if (act::liveRefused <= 10 && std::getenv("AE_ACT_EMPTY_VERBOSE"))
+                std::fprintf(stderr, "AE_ACT_EMPTY_LIVE_REFUSED head=%u node=%u kind=%d fun=%s\n", head->getId(),
+                             node->getId(), (int)node->getNodeKind(),
+                             node->getFun() ? node->getFun()->getName().c_str() : "?");
+            return false;
+        }
         const auto found = actRetired_.find(node);
         // Only top-level components of a body are memoized, so every table of
         // a component node comes from a run of that component, and a producer
@@ -799,6 +812,90 @@ bool AbstractInterpretation::actHitUsable(const ICFGWTOComp* comp, const ICFGNod
     return true;
 }
 
+namespace m4
+{
+std::mutex mutex;
+std::unordered_map<const ICFGWTOComp*, bool> shared; // per component, fixed by the call graph
+std::atomic<std::uint64_t> candidates{0}; // hits that passed every key check
+std::atomic<std::uint64_t> forced{0};     // of these, components reaching a shared callee
+} // namespace m4
+
+bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const ICFGNode* head)
+{
+    static const int mode = []
+    {
+        const char* text = std::getenv("AE_MEMO_SHARED_MISS");
+        return text ? std::atoi(text) : -1;
+    }();
+    const bool on = mode > 0 || (mode < 0 && actEmptyOn());
+    bool shared = false;
+    {
+        std::lock_guard<std::mutex> lock(m4::mutex);
+        const auto found = m4::shared.find(comp);
+        if (found != m4::shared.end())
+            shared = found->second;
+        else
+        {
+            // Every function the component can call, transitively, through
+            // direct calls and Andersen's indirect targets. Functions without
+            // a WTO (external models) have no entry join.
+            std::vector<const ICFGNode*> own;
+            collectNodes(comp, own);
+            const Set<const ICFGNode*> inside(own.begin(), own.end());
+            const auto& wtos = preAnalysis->getFuncToWTO();
+            std::set<const FunObjVar*> reach;
+            std::vector<const FunObjVar*> pending;
+            const auto calls = [&](const ICFGNode* node)
+            {
+                const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+                if (!call)
+                    return;
+                const auto add = [&](const FunObjVar* fun)
+                {
+                    if (fun && wtos.find(fun) != wtos.end() && reach.insert(fun).second)
+                        pending.push_back(fun);
+                };
+                if (const FunObjVar* callee = call->getCalledFunction())
+                    add(callee);
+                else if (callGraph->hasIndCSCallees(call))
+                    for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
+                        add(callee);
+            };
+            for (const ICFGNode* node : own)
+                calls(node);
+            while (!pending.empty())
+            {
+                const FunObjVar* fun = pending.back();
+                pending.pop_back();
+                std::vector<const ICFGNode*> body;
+                for (const ICFGWTOComp* top : wtos.find(fun)->second->getWTOComponents())
+                    collectNodes(top, body);
+                for (const ICFGNode* node : body)
+                    calls(node);
+            }
+            // A call back into the component's own function is shared as well.
+            shared = reach.count(head->getFun()) != 0;
+            for (const FunObjVar* fun : reach)
+            {
+                if (shared)
+                    break;
+                for (const ICFGEdge* edge : icfg->getFunEntryICFGNode(fun)->getInEdges())
+                    if (SVFUtil::isa<CallCFGEdge>(edge) && !inside.count(edge->getSrcNode()) &&
+                            !reach.count(edge->getSrcNode()->getFun()))
+                    {
+                        shared = true;
+                        break;
+                    }
+            }
+            m4::shared.emplace(comp, shared);
+        }
+    }
+    ++m4::candidates;
+    if (shared)
+        ++m4::forced;
+    return on && shared;
+}
+
 void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
 {
     if (!act::on || act::stack.empty())
@@ -808,15 +905,18 @@ void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
                            : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
     const auto run = act::lastRun.find(head->getId());
     const std::uint64_t memoRun = run == act::lastRun.end() ? 0 : run->second;
+    ++act::hits;
     std::vector<const ICFGNode*> nodes;
     collectNodes(comp, nodes);
     for (const ICFGNode* node : nodes)
     {
-        // Run earlier in this activation: its states are already here.
+        // actHitUsable refused every hit with a live component node.
         if (hasAbsState(node))
         {
             ++act::memoLive;
-            continue;
+            std::fprintf(stderr, "AE_ACT_EMPTY: live component node on a hit (head=%u node=%u)\n",
+                         head->getId(), node->getId());
+            std::abort();
         }
         const auto found = actRetired_.find(node);
         if (found == actRetired_.end())
@@ -929,6 +1029,17 @@ void AbstractInterpretation::actNoteSizeFallback()
 
 void AbstractInterpretation::actFinish()
 {
+    if (!m4::shared.empty())
+    {
+        std::size_t shared = 0;
+        for (const auto& [comp, flag] : m4::shared)
+            shared += flag;
+        const char* text = std::getenv("AE_MEMO_SHARED_MISS");
+        const bool on = text ? std::atoi(text) > 0 : act::on;
+        std::fprintf(stderr, "AE_MEMO_M4 %s candidates=%llu shared_hits=%llu shared_components=%zu checked_components=%zu\n",
+                     on ? "forced" : "off", (unsigned long long)m4::candidates.load(),
+                     (unsigned long long)m4::forced.load(), shared, m4::shared.size());
+    }
     if (!act::on)
         return;
     for (auto& [node, tables] : actRetired_)
@@ -939,8 +1050,10 @@ void AbstractInterpretation::actFinish()
         }
     actRetired_.clear();
     std::fprintf(stderr, "AE_ACT_EMPTY_SIZE retired_reads=%llu\n", (unsigned long long)act::sizeFallback);
-    std::fprintf(stderr, "AE_ACT_EMPTY_P1 hits_refused=%llu forced=%llu after_empty_run=%llu empty_runs=%llu covered_refusals=%llu\n",
-                 (unsigned long long)act::hitRefused, (unsigned long long)act::forcedRefusals,
+    std::fprintf(stderr, "AE_ACT_EMPTY_P1 hits=%llu hits_refused=%llu live_refused=%llu forced=%llu after_empty_run=%llu "
+                 "empty_runs=%llu covered_refusals=%llu\n",
+                 (unsigned long long)act::hits, (unsigned long long)act::hitRefused,
+                 (unsigned long long)act::liveRefused, (unsigned long long)act::forcedRefusals,
                  (unsigned long long)act::refusedAfterEmptyRun, (unsigned long long)act::emptyRuns,
                  (unsigned long long)act::memoMismatch);
     std::fprintf(stderr, "AE_ACT_EMPTY_OUTSIDE put=%llu live=%llu no_state=%llu no_retired=%llu "
