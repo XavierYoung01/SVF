@@ -115,6 +115,7 @@ private:
     bool leqDomain(const AbstractDomain& other) const override;
     std::string domainToString() const override;
     void combine(const InitializationDomain& other, bool join);
+    const Page* findPage(Variable key) const;
 
     InitializationState default_;
     // Copies share the directory and pages. A first write detaches the small
@@ -535,6 +536,21 @@ private:
         InitializationState numeric;
         InitializationState address;
         bool hasInitializedFacet() const;
+    };
+    // An edge reads one immutable source state. Reuse initialization page
+    // lookups for adjacent fields instead of searching two directories each
+    // time.
+    class ObjectInitialization
+    {
+    public:
+        explicit ObjectInitialization(const BoxAddressDomain& state) : state_(state) {}
+        CoordinateInitialization initialization(Variable content);
+
+    private:
+        const BoxAddressDomain& state_;
+        std::optional<Variable> guardKey_;
+        const InitializationDomain::Page* numeric_ = nullptr;
+        const InitializationDomain::Page* address_ = nullptr;
     };
     CoordinateInitialization coordinateInitialization(Variable coordinate) const;
     bool canTransferTrackedBoxFrom(const BoxAddressDomain& source) const;

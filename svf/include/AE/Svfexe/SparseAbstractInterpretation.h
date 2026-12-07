@@ -130,6 +130,9 @@ private:
     MemorySupport memoryDefinitionSupport_{"memory-support", 30};
     /// The call rule's entry snapshots of the memory support (entryOutputSame).
     Map<const ICFGNode*, std::optional<NodeBS>> entrySupport_;
+    // Cache the type of an individual PAG object. Fields added during
+    // analysis get their own entries; field membership is still read live.
+    std::vector<std::pair<const ObjVar*, Variable>> fieldCoordinates_;
 };
 
 } // namespace SVF

@@ -660,6 +660,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         bool canImportFresh = merged.canImportFreshBoxFrom(*values);
         const bool reuseGuards = canImportFresh && values == input &&
                                  sourceAllLive && targetAllLive;
+        State::ObjectInitialization initialization(*input);
         NodeBS pendingBounds;
         std::optional<State> walkSource;
         const auto importFresh = [&](Variable content,
@@ -680,11 +681,18 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             const bool batch = canImportFresh && fields.count() >= 16;
             for (NodeID id : fields)
             {
-                const auto* object =
-                    SVFUtil::dyn_cast<ObjVar>(svfir->getSVFVar(id));
-                if (!object)
-                    continue;
-                const Variable content = adapter_.contentVariable(*object);
+                if (id >= fieldCoordinates_.size())
+                    fieldCoordinates_.resize(std::max<std::size_t>(id + std::size_t{1},
+                                                                    fieldCoordinates_.size() * 2));
+                auto& field = fieldCoordinates_[id];
+                if (!field.first)
+                {
+                    const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getSVFVar(id));
+                    if (!object)
+                        continue;
+                    field = {object, adapter_.contentVariable(*object)};
+                }
+                const auto [object, content] = field;
                 if (needsWalkValue(*object, *values))
                 {
                     // Materialize in a local source so a late field affects
@@ -702,7 +710,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 }
                 if (reuseGuards)
                 {
-                    const auto guards = input->coordinateInitialization(content);
+                    const auto guards = initialization.initialization(content);
                     if (!guards.hasInitializedFacet() && !support.test(id))
                         continue;
                     if (pulled.test_and_set(id))
