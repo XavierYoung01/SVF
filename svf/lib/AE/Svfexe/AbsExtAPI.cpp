@@ -569,6 +569,7 @@ void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
         else
             handleStrcat(call);
     }
+    applyExternalWrites(call);
     const SVFVar* ret = call->getRetICFGNode()->getActualRet();
     if (ret && ret->isPointer() &&
             ((RelationalOptions::NullableExternalReturns() && mayReturnNull(externalName(fun))) ||
@@ -578,6 +579,37 @@ void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
         refinePointerReturn(fun, addresses);
         ae->updateAddressSet(ret, addresses, call);
     }
+}
+
+void AbsExtAPI::applyExternalWrites(const CallICFGNode* call)
+{
+    if (!Options::ExtUnmodelledWrites())
+        return;
+    for (const ExternalArgWrite& write : ExtAPI::getExtAPI()->externalArgWrites(call))
+    {
+        const ValVar* arg = call->getArgument(write.arg);
+        switch (write.rule)
+        {
+        case ExternalArgWrite::Whole:
+            ae->weakenByteCopyDestination(arg, call);
+            break;
+        case ExternalArgWrite::Bounded:
+        {
+            SVF::Interval bytes = ae->getInterval(call->getArgument(write.size), call);
+            if (write.count >= 0)
+                bytes = SVF::multiply(bytes, ae->getInterval(call->getArgument(write.count), call));
+            ae->weakenMemoryRange(arg, bytes, call);
+            break;
+        }
+        case ExternalArgWrite::Nested:
+            ae->weakenReachableMemory(arg, call);
+            break;
+        default:
+            break;
+        }
+    }
+    for (const std::string& global : ExtAPI::getExtAPI()->externalGlobalWrites(call->getCalledFunction()))
+        ae->weakenGlobalObject(global, call);
 }
 
 void AbsExtAPI::refinePointerReturn(const FunObjVar* fun, AddressSet& addresses) const

@@ -1351,6 +1351,132 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
             weakenMemoryCell(*object, AddressSet::bottom(), node);
 }
 
+void AbstractInterpretation::weakenMemoryRange(const ValVar* pointer, const Interval& bytes,
+        const ICFGNode* node)
+{
+    const AddressSet targets = getAddressSet(pointer, node);
+    s64_t length = 0;
+    if (targets.hasUnknownObject() || !targets.isFinite() || bytes.isBottom() ||
+            !bytes.lower().isFinite() || bytes.lower().value() < Rational(0) ||
+            !bytes.upper().isFinite() || !bytes.upper().value().tryToInt64(length))
+    {
+        weakenByteCopyDestination(pointer, node);
+        return;
+    }
+    if (length <= 0)
+        return;
+    NodeBS weakened;
+    const auto weaken = [&](NodeID id)
+    {
+        if (weakened.test_and_set(id))
+            if (const auto* object = svfir->getObjVar(id))
+                weakenMemoryCell(*object, AddressSet::bottom(), node);
+    };
+    for (Location location : targets)
+    {
+        const ObjVar* target = location.isNull() ? nullptr : objectAt(location);
+        if (!target || svfir->isNullOrBlkObj(target->getId()))
+            continue;
+        const BaseObjVar* base = svfir->getBaseObject(target->getId());
+        NodeBS fields = svfir->getAllFieldsObjVars(base);
+        fields.set(base->getId());
+        fields.set(target->getId());
+        const auto* typeInfo = base->getType()->getTypeInfo();
+        const auto& spans = typeInfo->getByteSpans();
+        const auto fieldCount = Options::ModelArrays() ? typeInfo->getNumOfFlattenElements()
+                                : typeInfo->getNumOfFlattenFields();
+        const bool boundedLayout = !base->isHeap() && !base->isFieldInsensitive() &&
+                                   fieldCount <= base->getMaxFieldOffsetLimit();
+        const auto* targetField = SVFUtil::dyn_cast<GepObjVar>(target);
+        const size_t start = targetField ? static_cast<size_t>(targetField->getConstantFieldIdx()) : 0;
+        if (!boundedLayout || start >= spans.size())
+        {
+            for (NodeID id : fields)
+                weaken(id);
+            continue;
+        }
+        const std::uint64_t begin = spans[start].begin;
+        const std::uint64_t end = begin + static_cast<std::uint64_t>(length);
+        for (NodeID id : fields)
+        {
+            const auto* object = svfir->getObjVar(id);
+            const auto* field = object ? SVFUtil::dyn_cast<GepObjVar>(object) : nullptr;
+            // The aggregate base summarizes the whole object.
+            const bool separateField = field || (!base->getType()->isStructTy() &&
+                                                 !base->getType()->isArrayTy());
+            const size_t index = field ? static_cast<size_t>(field->getConstantFieldIdx()) : 0;
+            if (!separateField || index >= spans.size() ||
+                    (spans[index].end > begin && spans[index].begin < end))
+                weaken(id);
+        }
+    }
+}
+
+void AbstractInterpretation::weakenReachableMemory(const ValVar* pointer, const ICFGNode* node)
+{
+    auto* pta = preAnalysis->getPointerAnalysis();
+    const auto& points = pta->getPts(pointer->getId());
+    if (points.empty() || pta->containBlackHoleNode(points))
+    {
+        weakenByteCopyDestination(pointer, node);
+        return;
+    }
+    NodeBS bases;
+    std::vector<NodeID> worklist;
+    const auto reach = [&](NodeID id)
+    {
+        if (svfir->isNullOrBlkObj(id) || !svfir->getObjVar(id))
+            return;
+        const BaseObjVar* base = svfir->getBaseObject(id);
+        if (bases.test_and_set(base->getId()))
+            worklist.push_back(base->getId());
+    };
+    for (NodeID id : points)
+        reach(id);
+    while (!worklist.empty())
+    {
+        const BaseObjVar* base = svfir->getBaseObject(worklist.back());
+        worklist.pop_back();
+        NodeBS fields = svfir->getAllFieldsObjVars(base);
+        fields.set(base->getId());
+        for (NodeID field : fields)
+            for (NodeID id : pta->getPts(field))
+                reach(id);
+    }
+    for (NodeID baseId : bases)
+    {
+        const BaseObjVar* base = svfir->getBaseObject(baseId);
+        NodeBS fields = svfir->getAllFieldsObjVars(base);
+        fields.set(base->getId());
+        for (NodeID id : fields)
+            if (const auto* object = svfir->getObjVar(id))
+                weakenMemoryCell(*object, AddressSet::bottom(), node);
+    }
+}
+
+void AbstractInterpretation::weakenGlobalObject(const std::string& name, const ICFGNode* node)
+{
+    static Map<std::string, NodeID> globals;
+    static bool indexed = false;
+    if (!indexed)
+    {
+        indexed = true;
+        for (auto it = svfir->begin(); it != svfir->end(); ++it)
+            if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(it->second))
+                if (base->isGlobalObj())
+                    globals.emplace(base->getName(), base->getId());
+    }
+    const auto found = globals.find(name);
+    if (found == globals.end())
+        return;
+    const BaseObjVar* base = svfir->getBaseObject(found->second);
+    NodeBS fields = svfir->getAllFieldsObjVars(base);
+    fields.set(base->getId());
+    for (NodeID id : fields)
+        if (const auto* object = svfir->getObjVar(id))
+            weakenMemoryCell(*object, AddressSet::bottom(), node);
+}
+
 void AbstractInterpretation::storeValue(const ValVar* pointer,
                                         const SVF::Interval& interval,
                                         const SVF::AddressSet& addresses,

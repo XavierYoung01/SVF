@@ -35,6 +35,7 @@
 #include <algorithm>
 #include "Util/SVFUtil.h"
 #include "AE/Svfexe/RelationalOptions.h"
+#include "Util/Options.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
 #include "SVF-LLVM/BasicTypes.h"
@@ -1357,7 +1358,7 @@ void LLVMModuleSet::buildFunToFunMap()
     // A sole annotation containing OVERWRITE keeps these cloned bodies
     // classified as ordinary functions by both is_ext implementations.
     if (RelationalOptions::NullableExternalReturns() ||
-            RelationalOptions::SearchInteriorReturns())
+            RelationalOptions::SearchInteriorReturns() || Options::ExtUnmodelledWrites())
         for (const Function* clone : clonedFuncs)
             if (!clone->isDeclaration())
                 newFun2AnnoMap[clone->getName().str()] = {"OVERWRITE_EXTAPI_BODY"};

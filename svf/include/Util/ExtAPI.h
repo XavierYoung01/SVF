@@ -41,6 +41,25 @@ namespace SVF
 {
 
 class FunObjVar;
+class CallICFGNode;
+
+/// How an external call writes one pointer argument (Room #2253/#2260).
+struct ExternalArgWrite
+{
+    enum Rule : u8_t
+    {
+        Whole,            ///< every cell of the objects the argument points to
+        Bounded,          ///< bytes [offset, offset + size * count) of those objects
+        Nested,           ///< every object reachable from the argument (Andersen closure)
+        ExemptAnnotation, ///< an ExtAPI annotation models the write
+        ExemptReadOnly,   ///< LLVM readonly/readnone/byval parameter
+        ExemptList,       ///< reviewed read-only or separately modelled function
+    };
+    u32_t arg = 0;
+    Rule rule = Whole;
+    s32_t size = -1;  ///< argument holding the byte size (Bounded)
+    s32_t count = -1; ///< argument holding an element count (fread)
+};
 
 class ExtAPI
 {
@@ -54,6 +73,8 @@ private:
 
     // Map SVFFunction to its annotations
     Map<const FunObjVar*, std::vector<std::string>> funObjVar2Annotations;
+
+    Map<const CallICFGNode*, u64_t> readOnlyArgs;
 
     // extapi.bc file path
     static std::string extBcPath;
@@ -107,6 +128,24 @@ public:
     bool is_realloc(const FunObjVar *F);
 
     bool is_ext(const FunObjVar* funObjVar);
+
+    /// Unannotated external writes (Room #2253). Kind of callee: 0 none,
+    /// 1 declaration, 2 extapi.c body without a write model.
+    enum ExternalWriteKind : u8_t { NoExternalWrite = 0, ExternalDeclaration = 1, ExternalBody = 2 };
+    ExternalWriteKind externalWriteKind(const FunObjVar* callee);
+    /// Pointer arguments of a direct call and how the call writes them.
+    /// Empty when the callee is not an external without a write model.
+    std::vector<ExternalArgWrite> externalArgWrites(const CallICFGNode* call);
+    /// Globals the callee writes (getopt: optind, optarg, optopt).
+    const std::vector<std::string>& externalGlobalWrites(const FunObjVar* callee);
+    /// The callee writes library-owned globals this model leaves out (census).
+    bool writesUnmodelledGlobals(const FunObjVar* callee);
+    /// LLVM parameter attributes recorded by the PAG builder.
+    void setReadOnlyArgs(const CallICFGNode* call, u64_t mask)
+    {
+        readOnlyArgs[call] = mask;
+    }
+    static std::string externalBaseName(const std::string& name);
 
 private:
     // Set the annotation of (F)

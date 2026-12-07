@@ -28,6 +28,8 @@
  */
 
 #include "Util/Options.h"
+#include "Util/ExtAPI.h"
+#include <algorithm>
 #include "MemoryModel/PointerAnalysisImpl.h"
 #include "MSSA/MemRegion.h"
 #include "MSSA/MSSAMuChi.h"
@@ -624,8 +626,60 @@ bool MRGenerator::handleCallsiteModRef(NodeBS& mod, NodeBS& ref, const CallICFGN
     bool refchanged = addRefSideEffectOfCallSite(cs, ref);
     // add mod set
     bool modchanged = addModSideEffectOfCallSite(cs, mod);
+    if (Options::ExtUnmodelledWrites())
+    {
+        const NodeBS& written = externalWriteTargets(cs);
+        if (!written.empty())
+        {
+            refchanged |= addRefSideEffectOfCallSite(cs, written);
+            modchanged |= addUnfilteredModSideEffectOfCallSite(cs, written);
+        }
+    }
 
     return refchanged || modchanged;
+}
+
+const NodeBS& MRGenerator::externalWriteTargets(const CallICFGNode* cs)
+{
+    const auto cached = externalWriteTargets_.find(cs);
+    if (cached != externalWriteTargets_.end())
+        return cached->second;
+    NodeBS& targets = externalWriteTargets_[cs];
+    PAG* pag = pta->getPAG();
+    const auto addObject = [&](NodeID id)
+    {
+        if (pag->isNullOrBlkObj(id) || !pag->getGNode(id) || !SVFUtil::isa<ObjVar>(pag->getGNode(id)))
+            return;
+        const BaseObjVar* base = pag->getBaseObject(id);
+        targets.set(base->getId());
+        targets |= pag->getAllFieldsObjVars(base);
+        targets.set(id);
+    };
+    for (const ExternalArgWrite& write : ExtAPI::getExtAPI()->externalArgWrites(cs))
+    {
+        if (write.rule != ExternalArgWrite::Whole && write.rule != ExternalArgWrite::Bounded &&
+                write.rule != ExternalArgWrite::Nested)
+            continue;
+        const NodeID arg = cs->getArgument(write.arg)->getId();
+        for (NodeID id : pta->getPts(arg))
+        {
+            addObject(id);
+            if (write.rule == ExternalArgWrite::Nested && !pag->isNullOrBlkObj(id))
+            {
+                const NodeBS chain = CollectPtsChain(id);
+                for (NodeID reached : chain)
+                    addObject(reached);
+            }
+        }
+    }
+    const auto& globals = ExtAPI::getExtAPI()->externalGlobalWrites(cs->getCalledFunction());
+    if (!globals.empty())
+        for (auto it = pag->begin(); it != pag->end(); ++it)
+            if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(it->second))
+                if (base->isGlobalObj() &&
+                        std::find(globals.begin(), globals.end(), base->getName()) != globals.end())
+                    addObject(base->getId());
+    return targets;
 }
 
 /*!

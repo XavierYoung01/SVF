@@ -337,6 +337,12 @@ protected:
     /// Get Mod-Ref of a callee function
     virtual bool handleCallsiteModRef(NodeBS& mod, NodeBS& ref, const CallICFGNode* cs, const FunObjVar* fun);
 
+    /// Objects an external call without a write model may write (Room #2253):
+    /// all fields of the objects its written pointer arguments point to, the
+    /// Andersen closure for nested arguments, and named library globals.
+    const NodeBS& externalWriteTargets(const CallICFGNode* cs);
+    Map<const CallICFGNode*, NodeBS> externalWriteTargets_;
+
     /// Extension hooks for specialised MRGenerators: no-op in the base. They
     /// run during the mod/ref fixpoint, before MemorySSA creates callsite
     /// MU/CHI nodes; subclasses use them when a call boundary needs non-standard
