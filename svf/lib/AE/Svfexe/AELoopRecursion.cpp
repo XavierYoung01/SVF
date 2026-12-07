@@ -322,12 +322,16 @@ namespace
 struct LoopSkipCheckStats
 {
     u64_t checked = 0, boxDiff = 0, packDiff = 0, printed = 0;
+    // Of the Box differences: seen by narrowing (an interval of a variable the
+    // narrowing reads), M_{k+1} below M_k, M_{k+1} above M_k.
+    u64_t narrowSees = 0, below = 0, above = 0;
     ~LoopSkipCheckStats()
     {
         // Static destruction order across files is unspecified, so no option read here.
         if (checked)
             std::cerr << "AE_LOOP_SKIP_CHECK checked=" << checked << " differ_box=" << boxDiff
-                      << " differ_pack=" << packDiff << "\n";
+                      << " differ_pack=" << packDiff << " box_narrowing_sees=" << narrowSees
+                      << " box_next_below=" << below << " box_next_above=" << above << "\n";
     }
 } loopSkipCheckStats;
 }
@@ -379,10 +383,28 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             ++loopSkipCheckStats.checked;
             loopSkipCheckStats.boxDiff += difference & 1u;
             loopSkipCheckStats.packDiff += (difference >> 1) & 1u;
+            bool sees = false, isBelow = false, isAbove = false;
+            if (difference & 1u)
+            {
+                const auto& mk = static_cast<const State&>(*skippedInput);
+                const auto& mk1 = static_cast<const State&>(*again);
+                for (SVF::Variable variable : static_cast<const State&>(*previous).initializedVariables())
+                    if (!(mk.interval(variable) == mk1.interval(variable)))
+                    {
+                        sees = true;
+                        break;
+                    }
+                isBelow = mk1.isSubsetOf(mk) == CheckResult::True;
+                isAbove = mk.isSubsetOf(mk1) == CheckResult::True;
+                loopSkipCheckStats.narrowSees += sees;
+                loopSkipCheckStats.below += isBelow;
+                loopSkipCheckStats.above += isAbove;
+            }
             if (difference && loopSkipCheckStats.printed++ < 200)
                 std::cerr << "AE_LOOP_SKIP_DIFF fun=" << cycle_head->getFun()->getName()
                           << " head=" << cycle_head->getId() << " box=" << (difference & 1u)
-                          << " pack=" << ((difference >> 1) & 1u) << " "
+                          << " pack=" << ((difference >> 1) & 1u) << " sees=" << sees
+                          << " below=" << isBelow << " above=" << isAbove << " "
                           << cycle_head->getSourceLoc() << "\n";
             skippedInput.reset();
         }
