@@ -738,6 +738,15 @@ Counter hitRefused{0};   // P1: hits turned into misses
 Counter refusedAfterEmptyRun{0}, emptyRuns{0};
 Counter hitCandidates{0}, forcedRefusals{0}; // AE_ACT_EMPTY_REFUSE_EVERY
 Counter liveRefused{0}, hits{0};
+// AE_MEMO_HEADS_ALL (diagnostic): live refusals by component head.
+std::mutex liveByHeadMutex;
+std::map<NodeID, std::pair<std::string, std::uint64_t>> liveByHead;
+// AE_MEMO_CALL_PHASE: comparisons at calls whose verdict the result reset
+// would flip from uncovered to covered, by call kind. Only direct calls to a
+// function with a body are aligned; indirect calls set the result by the
+// RetPE join, or Top for an external target, and stay unaligned.
+Counter phaseConsidered{0}, phaseAligned{0}, phaseIndirect{0}, phaseIndirectExternal{0},
+        phaseIndirectNoTargets{0}, phaseIndirectMulti{0}, phaseDirectExternal{0}, phaseNoValue{0};
 std::vector<std::uint8_t> lastRunEmpty; // by head id: the last run never reached the head
 // AE_ACT_HIT_CASES (diagnostic): a hit whose memo run had the same parent
 // activation as the current one (a loop in the caller) or another parent.
@@ -1438,41 +1447,65 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
         if (alignCallPhase && uncovered && before)
             if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
             {
+                ++act::phaseConsidered;
                 const SVFVar* actual = call->getRetICFGNode()->getActualRet();
                 const auto* value = actual ? SVFUtil::dyn_cast<ValVar>(actual) : nullptr;
-                bool internal = value != nullptr;
+                const FunObjVar* direct = call->getCalledFunction();
                 const auto& wtos = preAnalysis->getFuncToWTO();
+                bool internal = true, external = false;
+                std::size_t targets = 0;
                 const auto check = [&](const FunObjVar* f)
                 {
-                    internal &= f && !f->isDeclaration() && wtos.find(f) != wtos.end();
+                    ++targets;
+                    const bool body = f && !f->isDeclaration() && wtos.find(f) != wtos.end();
+                    internal &= body;
+                    external |= !body;
                 };
-                if (const FunObjVar* callee = call->getCalledFunction())
-                    check(callee);
+                if (direct)
+                    check(direct);
                 else if (callGraph->hasIndCSCallees(call))
                     for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
                         check(callee);
-                // An indirect call without targets runs nothing: its result
-                // gets the default fill from its first reader, a later component.
                 if (explain)
                 {
                     SVFUtil::errs() << "AE_ACT_MEMO_PHASE call=" << call->getId() << " result="
-                                    << (value ? (long)value->getId() : -1L) << " internal=" << internal
-                                    << " targets=";
-                    if (const FunObjVar* callee = call->getCalledFunction())
-                        SVFUtil::errs() << callee->getName() << (callee->isDeclaration() ? "(decl)" : "");
+                                    << (value ? (long)value->getId() : -1L) << " direct=" << (direct != nullptr)
+                                    << " internal=" << internal << " targets=";
+                    if (direct)
+                        SVFUtil::errs() << direct->getName() << (direct->isDeclaration() ? "(decl)" : "");
                     else if (callGraph->hasIndCSCallees(call))
                         for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
                             SVFUtil::errs() << callee->getName() << (callee->isDeclaration() ? "(decl) " : " ");
                     SVFUtil::errs() << '\n';
                 }
-                if (internal && adapter_.contains(*value))
+                bool resetCovers = false;
+                if (value && adapter_.contains(*value))
                 {
                     const Variable result = adapter_.variable(*value);
                     State cached = *before;
                     State fresh = live->second;
                     cached.resetValue(result);
                     fresh.resetValue(result);
-                    uncovered = fresh.isSubsetOf(cached) != CheckResult::True;
+                    resetCovers = fresh.isSubsetOf(cached) == CheckResult::True;
+                }
+                else
+                    ++act::phaseNoValue;
+                if (resetCovers)
+                {
+                    if (direct && internal)
+                    {
+                        ++act::phaseAligned;
+                        uncovered = false;
+                    }
+                    else if (direct)
+                        ++act::phaseDirectExternal;
+                    else
+                    {
+                        ++act::phaseIndirect;
+                        act::phaseIndirectExternal += external;
+                        act::phaseIndirectNoTargets += targets == 0;
+                        act::phaseIndirectMulti += targets > 1;
+                    }
                 }
             }
         grew |= uncovered;
@@ -1555,6 +1588,15 @@ bool AbstractInterpretation::actHitUsable(const ICFGWTOComp* comp, const ICFGNod
         if (hasAbsState(node))
         {
             ++act::liveRefused;
+            static const bool byHead = std::getenv("AE_MEMO_HEADS_ALL") != nullptr;
+            if (byHead)
+            {
+                std::lock_guard<std::mutex> guard(act::liveByHeadMutex);
+                auto& entry = act::liveByHead[head->getId()];
+                if (entry.first.empty())
+                    entry.first = head->getFun() ? head->getFun()->getName() : "?";
+                ++entry.second;
+            }
             if (act::liveRefused <= 10 && std::getenv("AE_ACT_EMPTY_VERBOSE"))
                 std::fprintf(stderr, "AE_ACT_EMPTY_LIVE_REFUSED head=%u node=%u kind=%d fun=%s\n", head->getId(),
                              node->getId(), (int)node->getNodeKind(),
@@ -2111,6 +2153,18 @@ void AbstractInterpretation::actFinish()
                  (unsigned long long)act::liveRefused, (unsigned long long)act::forcedRefusals,
                  (unsigned long long)act::refusedAfterEmptyRun, (unsigned long long)act::emptyRuns,
                  (unsigned long long)act::memoMismatch);
+    if (std::getenv("AE_MEMO_CALL_PHASE"))
+        std::fprintf(stderr, "AE_MEMO_CALL_PHASE_SUMMARY considered=%llu aligned_direct=%llu "
+                     "indirect_unaligned=%llu indirect_external=%llu indirect_no_targets=%llu "
+                     "indirect_multi=%llu direct_external_unaligned=%llu no_result=%llu\n",
+                     (unsigned long long)act::phaseConsidered, (unsigned long long)act::phaseAligned,
+                     (unsigned long long)act::phaseIndirect, (unsigned long long)act::phaseIndirectExternal,
+                     (unsigned long long)act::phaseIndirectNoTargets, (unsigned long long)act::phaseIndirectMulti,
+                     (unsigned long long)act::phaseDirectExternal, (unsigned long long)act::phaseNoValue);
+    if (std::getenv("AE_MEMO_HEADS_ALL"))
+        for (const auto& [head, entry] : act::liveByHead)
+            std::fprintf(stderr, "AE_ACT_LIVE_REFUSED_HEAD head=%u function=%s count=%llu\n", head,
+                         entry.first.c_str(), (unsigned long long)entry.second);
     std::fprintf(stderr, "AE_ACT_HIT_CASES same_parent=%llu other_parent=%llu same_activation=%llu\n",
                  (unsigned long long)act::hitSameParent, (unsigned long long)act::hitOtherParent,
                  (unsigned long long)act::hitRoot);

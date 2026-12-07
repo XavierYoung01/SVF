@@ -337,7 +337,8 @@ void AbstractInterpretation::analyse()
             uncovered += check.uncovered;
             outcomes += check.outcomes;
             inventory += check.inventory;
-            if (!check.narrower && !check.uncovered && !check.outcomes && !check.inventory)
+            static const bool all = std::getenv("AE_MEMO_HEADS_ALL") != nullptr;
+            if (!all && !check.narrower && !check.uncovered && !check.outcomes && !check.inventory)
                 continue;
             SVFUtil::outs() << "AE_COMPONENT_MEMO_HEAD pass=" << label
                             << " head=" << head->getId() << " function=" << head->getFun()->getName()
