@@ -879,9 +879,11 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     std::shared_ptr<const summary::Entry> matched;
     std::uint64_t generation = 0;
     std::optional<summary::Cache::Key> key;
-    if (cache.enabled() && caller && pre::inPhase())
+    // At one thread tasks nest like calls, so the cache's journal frames stay
+    // balanced (measurement only, AE_PRE_SPAN); more threads are unsupported.
+    if (cache.enabled() && caller && pre::inPhase() && pre::threads() > 1)
     {
-        SVFUtil::errs() << "AE_PRE_THREADS: the summary cache is not supported under the pre-scheduled runtime\n";
+        SVFUtil::errs() << "AE_PRE_THREADS: the summary cache needs AE_PRE_THREADS=1 under the pre-scheduled runtime\n";
         std::abort();
     }
     if (cache.enabled() && caller)
