@@ -172,6 +172,13 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     }
                     // Calculate access offset and check for potential overflow
                     Interval accessOffset = accessOffsetForObject(*this, object, gepOffset);
+                    static const long traceNode = std::getenv("AE_SIZE_TRACE_NODE") ? std::atol(std::getenv("AE_SIZE_TRACE_NODE")) : -1;
+                    if (traceNode >= 0 && (traceNode == 0 || static_cast<long>(node->getId()) == traceNode))
+                        SVFUtil::errs() << "AE_SIZE_TRACE node=" << node->getId() << " gep=" << gep->getEdgeID()
+                                        << " obj=" << objId << " base=" << svfir->getBaseObject(objId)->getId()
+                                        << " basename=" << svfir->getBaseObject(objId)->getName()
+                                        << " allocnode=" << (allocation ? static_cast<long>(allocation->getICFGNode()->getId()) : -1L)
+                                        << " size=[" << lower << "," << size << "] off=" << accessOffset.toString() << '\n';
                     if (std::getenv("AE_RELATIONAL_SIZE_DEBUG") && upperAtLeast(accessOffset, lower))
                         SVFUtil::errs() << "AE_SIZE_CAND gep=" << gep->getEdgeID() << " node=" << node->getId()
                                         << " alloc=" << (allocation ? 1 : 0) << " base=" << SVFUtil::isa<BaseObjVar>(object)
@@ -205,6 +212,13 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         addBugToReporter(stmt->getICFGNode(),
                         {Interval::closed(Rational(lower), Rational(size)), accessOffset}, stmt);
                     }
+                }
+                {
+                    static const long endNode = std::getenv("AE_SIZE_TRACE_NODE") ? std::atol(std::getenv("AE_SIZE_TRACE_NODE")) : -1;
+                    if (endNode >= 0 && (endNode == 0 || static_cast<long>(node->getId()) == endNode))
+                        SVFUtil::errs() << "AE_SIZE_TRACE_END node=" << node->getId() << " unknown=" << hasUnknownSizeTarget
+                                        << " bottom=" << objAddrs.isBottom() << " finite=" << objAddrs.isFinite()
+                                        << " ptr=" << gep->getRHSVar()->getId() << '\n';
                 }
                 if (observer_ && hasUnknownSizeTarget)
                     observer_({node, gep, gep->getRHSVar(), nullptr, nullptr, nullptr,

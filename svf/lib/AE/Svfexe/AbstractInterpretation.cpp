@@ -930,10 +930,22 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
 
+    static const char* traceFun = std::getenv("AE_TRACE_FUN");
+    const bool tracing = traceFun && fun->getName() == traceFun;
     const auto runComponent = [&](const ICFGWTOComp* comp)
     {
         bool inputInstalled = false;
-        if (!isInputCoveredByPreIteration(comp, inputInstalled))
+        const bool covered = isInputCoveredByPreIteration(comp, inputInstalled);
+        if (tracing)
+        {
+            const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+            const ICFGNode* h = single ? single->getICFGNode()
+                                : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+            SVFUtil::errs() << "AE_TRACE_COMP fun=" << traceFun << " head=" << h->getId()
+                            << (covered ? " covered" : " ran") << " caller=" << (caller ? static_cast<long>(caller->getId()) : -1L)
+                            << " has_state=" << (abstractTrace_.count(h) ? 1 : 0) << '\n';
+        }
+        if (!covered)
         {
             handleWTOComponent(comp, caller, inputInstalled);
             const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
@@ -1080,7 +1092,9 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     const summary::Cache::Key key{head, callContext()};
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
-    if (previous != componentMemo_.inputs.end() &&
+    // AE_NO_MEMO (experiment): never reuse a component run, so every check runs.
+    static const bool noMemo = std::getenv("AE_NO_MEMO") != nullptr;
+    if (!noMemo && previous != componentMemo_.inputs.end() &&
             lastContexts.find(head) != lastContexts.end() &&
             lastContexts.at(head) == callContext() &&
             input->hasDefinedValues == previous->second.hasDefinedValues &&

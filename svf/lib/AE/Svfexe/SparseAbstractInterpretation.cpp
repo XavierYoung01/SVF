@@ -271,6 +271,36 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
             for (const auto& offset : gep->getOffsetVarAndGepTypePairVec())
                 copyValue(offset.first);
     }
+    // AE_MEMO_SIZE (experiment): the detectors read the allocation size of
+    // every object a pointer operand may reach; key on those size values too.
+    static const bool memoSize = std::getenv("AE_MEMO_SIZE") != nullptr;
+    if (!memoSize)
+        return;
+    auto* pta = preAnalysis->getPointerAnalysis();
+    PAG* pag = PAG::getPAG();
+    const auto pointer = [&](const SVFVar* var)
+    {
+        if (!var || !SVFUtil::isa<ValVar>(var) || !var->isPointer())
+            return;
+        for (NodeID id : pta->getPts(var->getId()))
+        {
+            const BaseObjVar* base = pag->getBaseObject(id);
+            if (!base || base->isConstantByteSize() || !base->getICFGNode())
+                continue;
+            for (const SVFStmt* statement : base->getICFGNode()->getSVFStmts())
+                if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement))
+                    for (const SVFVar* size : address->getArrSize())
+                        copyValue(size);
+        }
+    };
+    for (const SVFStmt* statement : node->getSVFStmts())
+    {
+        pointer(statement->getSrcNode());
+        pointer(statement->getDstNode());
+    }
+    if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+        for (const SVFVar* argument : call->getActualParms())
+            pointer(argument);
 }
 
 std::unique_ptr<SVF::AbstractDomain>
