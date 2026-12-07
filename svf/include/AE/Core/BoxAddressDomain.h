@@ -489,6 +489,8 @@ public:
 
 private:
     friend class FullSparseAbstractInterpretation;
+    // preValueUnchanged (pre-scheduled runtime) reads coordinates directly.
+    friend class AbstractInterpretation;
 
     struct CoordinateInitialization
     {
@@ -497,6 +499,10 @@ private:
         bool hasInitializedFacet() const;
     };
     CoordinateInitialization coordinateInitialization(Variable coordinate) const;
+    bool tracksInitialization() const
+    {
+        return trackInitialization_;
+    }
     bool canTransferTrackedBoxFrom(const BoxAddressDomain& source) const;
     bool canImportFreshBoxFrom(const BoxAddressDomain& source) const;
     void assignBoxCoordinateFrom(Variable target, const BoxAddressDomain& sourceState,

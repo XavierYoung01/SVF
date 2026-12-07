@@ -304,6 +304,7 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
             const ObjVar* base = object;
             if (isFreedMemory(location, node))
                 base = SVFUtil::cast<ObjVar>(svfir->getGNode(svfir->getBlackHoleNode()));
+            preCheckAdd(svfir->getBaseObject(base->getId())->getId());
             const NodeID field = svfir->getGepObjVar(base->getId(), index);
             result.insert(locationOf(SVFUtil::cast<ObjVar>(svfir->getGNode(field))));
         }
@@ -607,7 +608,7 @@ void AbstractInterpretation::fillUndefinedValue(const ValVar* var, const SVF::Va
         if (found != abstractTrace_.end() && found->second.hasValue(variable))
             return false;
         const auto defined = std::as_const(definedValues_).find(node);
-        return defined == definedValues_.end() || !defined->second.test(var->getId());
+        return defined == definedValues_.end() || !defined->second.testShared(var->getId());
     };
     if (!missing())
         return;
@@ -721,7 +722,7 @@ bool AbstractInterpretation::hasAbsValue(const ValVar* var,
     const auto defined = definedValues_.find(node);
     return found != abstractTrace_.end() && adapter_.contains(*var) &&
            (found->second.hasValue(adapter_.variable(*var)) ||
-            (defined != definedValues_.end() && defined->second.test(var->getId())));
+            (defined != definedValues_.end() && defined->second.testShared(var->getId())));
 }
 
 bool AbstractInterpretation::hasAbsValue(const ObjVar* var,
@@ -1172,6 +1173,7 @@ NodeBS AbstractInterpretation::overlappingStoreCells(
     // There is no byte-span index for these field IDs. Include the whole base
     // when the starting cell cannot contain the write.
     const BaseObjVar* base = staticMemoryCell(object).base;
+    preCheckRead(base->getId());
     NodeBS fields = svfir->getAllFieldsObjVars(base);
     fields.set(base->getId());
     fields.set(object.getId());
@@ -1214,6 +1216,7 @@ void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFG
     const bool boundedLayout = !base.isHeap() && !base.isFieldInsensitive() &&
                                fieldCount <= base.getMaxFieldOffsetLimit();
     State& state = ensureState(node);
+    preCheckRead(base.getId());
     NodeBS fields = svfir->getAllFieldsObjVars(&base);
     fields.set(base.getId());
     for (NodeID id : fields)
@@ -1275,11 +1278,15 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
     {
         // Points-to analysis can still name candidate bases when Box lost an
         // address facet. If it also has an unknown target, weaken all cells.
+        // Iterate: PointsTo::test moves a cursor shared with other readers.
         const auto& points = preAnalysis->getPointerAnalysis()->getPts(pointer->getId());
-        if (points.empty() || preAnalysis->getPointerAnalysis()->containBlackHoleNode(points))
+        const NodeID blackHole = svfir->getBlackHoleNode();
+        if (points.empty() || std::any_of(points.begin(), points.end(),
+                                          [&](NodeID id) { return id == blackHole; }))
         {
             if (std::getenv("AE_BOX_WIDTH_CENSUS"))
                 SVFUtil::errs() << "AE_BOX_WIDTH_UNRESOLVED copy " << node->getId() << '\n';
+            preCheckAll();
             for (const auto& [location, content] : ensureState(node).memoryLayout().cells())
                 if (const auto* object = objectAt(location))
                     if (!svfir->isNullOrBlkObj(object->getId()))
@@ -1300,6 +1307,7 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
     for (NodeID id : destinations)
     {
         const BaseObjVar* base = svfir->getBaseObject(id);
+        preCheckRead(base->getId());
         cells |= svfir->getAllFieldsObjVars(base);
         cells.set(base->getId());
         cells.set(id);
@@ -1349,6 +1357,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             // slots. Update each representative that may alias the write.
             const bool exact = SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType);
             const auto* base = cellInfo.base;
+            preCheckRead(base->getId());
             NodeBS aliases = svfir->getAllFieldsObjVars(base);
             aliases.set(base->getId());
             for (NodeID id : aliases)
@@ -1382,6 +1391,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         {
             // Both modeled IDs denote the first member of this allocation.
             const BaseObjVar* base = cellInfo.base;
+            preCheckRead(base->getId());
             NodeBS aliases = svfir->getAllFieldsObjVars(base);
             aliases.set(base->getId());
             for (NodeID id : aliases)
@@ -1426,6 +1436,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             if (points.empty() || pta->containBlackHoleNode(points))
                 SVFUtil::errs() << "AE_BOX_WIDTH_UNRESOLVED store " << node->getId() << '\n';
         }
+        preCheckAll();
         for (const auto& [location, content] :
                 denseState.memoryLayout().cells())
         {

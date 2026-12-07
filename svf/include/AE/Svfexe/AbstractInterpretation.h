@@ -593,6 +593,49 @@ protected:
     {
         std::vector<const ICFGWTOComp*> comps;
         pre::Dag dag;
+        // Field-set keys of each component (E1), for the runtime check.
+        std::vector<NodeBS> keyReads, keyAdds;
+    };
+    /// Field-set keys (Room #1688 E1). Field creation (GEP address
+    /// computation, string models) and field-set walks (stores, byte-copy and
+    /// zeroing models, the sparse merge, whole-layout walks on unknown
+    /// targets) of the same base run in list order. Keys follow the ICFG node
+    /// ids: ALL (whole-layout walks; every creator adds it), ANY (a creator
+    /// with unknown bases; every per-base walk reads it), then one per base.
+    /// Creations commute, so creators conflict only with walks.
+    virtual void preBaseKeys(const ICFGNode* node, NodeBS& reads, NodeBS& adds);
+    /// The running task's keys must cover each creation and walk; a miss is
+    /// counted (AE_PRE_KEYS) and means the run is not covered by the claim.
+    /// Set the read key of every base in bases (and ANY) in reads.
+    static void preAddBaseReads(const NodeBS& bases, NodeBS& reads);
+    static void preCheckAdd(NodeID baseId);
+    static void preCheckRead(NodeID baseId);
+    static void preCheckAll();
+    static void preReportKeys();
+    /// The node being handled on this thread (AE_PRE_KEYS_VERBOSE reports).
+    static void preNoteNode(const ICFGNode* node);
+    /// Whether node belongs to the cycle headed by head (nested cycles included).
+    bool preInCycle(const ICFGNode* head, const ICFGNode* node) const;
+    /// True when updateValue(var, interval, addresses, node) would change
+    /// nothing; it only reads, since other tasks may read node at the same time.
+    bool preValueUnchanged(const ValVar* var, const SVF::Interval& interval,
+                           const SVF::AddressSet& addresses, const ICFGNode* node) const;
+    /// A cycle head's write-back changed a value defined outside the cycle
+    /// (not ordered by the DAG; counted in AE_PRE_SCATTER).
+    static void preNoteOutsideWrite(bool changed);
+    /// AE_PRE_SCATTER_COUNT: count write-backs outside the cycle in a
+    /// sequential run as well (Room #1726).
+    static bool preCountScatter();
+    void preparePreCycles();
+    Map<const ICFGNode*, NodeBS> preCycleNodes_;
+    struct KeyScope
+    {
+        const NodeBS* savedReads;
+        const NodeBS* savedAdds;
+        KeyScope(const NodeBS& reads, const NodeBS& adds);
+        ~KeyScope();
+        KeyScope(const KeyScope&) = delete;
+        KeyScope& operator=(const KeyScope&) = delete;
     };
     /// Nodes a node's handling may read and write (ICFG node ids), the
     /// callees it may activate excluded.

@@ -572,6 +572,7 @@ Location AbsExtAPI::getStringField(const ObjVar& object, u32_t index)
     if (offset < 0 || offset >= base->getNumOfElements() ||
             offset >= base->getMaxFieldOffsetLimit() || offset >= Options::MaxFieldLimit())
         return Location::null();
+    AbstractInterpretation::preCheckAdd(base->getId());
     const NodeID field = svfir->getGepObjVar(object.getId(), index);
     return ae->locationOf(SVFUtil::cast<ObjVar>(svfir->getSVFVar(field)));
 }

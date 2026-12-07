@@ -292,6 +292,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             pre::run(list.dag, [&](std::uint32_t index)
             {
                 ContextScope scope(base);
+                KeyScope keys(list.keyReads[index], list.keyAdds[index]);
                 handleWTOComponent(list.comps[index], caller);
             });
         }

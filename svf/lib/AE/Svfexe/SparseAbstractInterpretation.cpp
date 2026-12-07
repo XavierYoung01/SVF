@@ -273,7 +273,22 @@ void SemiSparseAbstractInterpretation::scatterCycleValues(const State& snapshot,
 {
     for (SVF::Variable variable : snapshot.initializedVariables())
         if (const ValVar* var = adapter_.value(variable))
-            updateValue(var, snapshot.interval(variable), snapshot.addressSet(variable), node);
+        {
+            const SVF::Interval interval = snapshot.interval(variable);
+            const SVF::AddressSet addresses = snapshot.addressSet(variable);
+            const ICFGNode* target = var->getICFGNode() ? var->getICFGNode() : node;
+            // Pre-scheduled runtime: a value defined outside the cycle is not
+            // in the cycle's write set and other tasks may read or write it.
+            // Write it only when the write changes it (counted; Room #1714).
+            if ((pre::inPhase() || preCountScatter()) && !preInCycle(node, target))
+            {
+                const bool unchanged = preValueUnchanged(var, interval, addresses, target);
+                preNoteOutsideWrite(!unchanged);
+                if (unchanged && pre::inPhase())
+                    continue;
+            }
+            updateValue(var, interval, addresses, node);
+        }
 }
 
 bool SemiSparseAbstractInterpretation::widenCycleState(const SVF::AbstractDomain& previous,
@@ -384,11 +399,14 @@ void FullSparseAbstractInterpretation::storeValue(const ValVar* pointer,
             recordMemoryDefinition(*object, node);
     };
     if (targets.hasUnknownObject())
+    {
+        preCheckAll();
         for (const auto& [location, variable] : adapter_.memoryLayout().cells())
         {
             (void)variable;
             record(location);
         }
+    }
     else
         for (Location location : targets)
             record(location);
@@ -515,6 +533,8 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         const NodeBS& support = source == node ? previousSupport
                                 : sourceSupport != memoryDefinitionSupport_.end() ? sourceSupport->second
                                 : noSupport;
+        // Other merges may read the same source's support (no shared cursor).
+        NodeBS::Reader supportReader(support);
         const bool sourceAllLive = values->lifetimes().isBottom();
         bool canImportFresh = merged.canImportFreshBoxFrom(*values);
         const bool reuseGuards = canImportFresh && values == input &&
@@ -530,6 +550,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         {
             if (dropped.test(base))
                 continue;
+            // No field-set key (E1): a field created by a concurrent task has
+            // no value and no definition at the source, which the DAG orders
+            // before this merge, so the loop below skips it. Batched and
+            // single imports copy the same bounds.
             const auto& fields = svfir->getAllFieldsObjVars(svfir->getBaseObject(base));
             const bool batch = canImportFresh && fields.count() >= 16;
             for (NodeID id : fields)
@@ -542,7 +566,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 if (reuseGuards)
                 {
                     const auto guards = input->coordinateInitialization(content);
-                    if (!guards.hasInitializedFacet() && !support.test(id))
+                    if (!guards.hasInitializedFacet() && !supportReader.test(id))
                         continue;
                     if (pulled.test_and_set(id))
                         importFresh(content, guards, batch);
@@ -552,7 +576,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     continue;
                 }
 
-                if (!input->hasValue(content) && !support.test(id))
+                if (!input->hasValue(content) && !supportReader.test(id))
                     continue;
                 // Live objects use the same typed coordinate as the presence test.
                 const auto location = adapter_.location(*object);

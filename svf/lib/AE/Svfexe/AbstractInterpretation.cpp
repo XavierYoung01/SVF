@@ -324,6 +324,8 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         preparePreSchedule();
         pre::beginPhase();
     }
+    else if (preCountScatter())
+        preparePreCycles();
     while (!entryFunctions.empty())
     {
         const FunObjVar* entryFun = entryFunctions.pop();
@@ -355,7 +357,10 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     {
         pre::endPhase();
         pre::printStats();
+        preReportKeys();
     }
+    else if (preCountScatter())
+        preReportKeys();
 }
 
 /// Given a cmp operand, walk its SSA def edge to find the LoadStmt that
@@ -839,6 +844,7 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     }
 
     beginAbstractState(node);
+    preNoteNode(node);
 
     __atomic_fetch_add(&stat->getBlockTrace(), 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&stat->getICFGNodeTrace(), 1, __ATOMIC_RELAXED);
@@ -932,6 +938,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         pre::run(list.dag, [&](std::uint32_t index)
         {
             ContextScope scope(base);
+            KeyScope keys(list.keyReads[index], list.keyAdds[index]);
             runComponent(list.comps[index]);
         });
     }
