@@ -61,6 +61,8 @@ protected:
     using Base::updateValue;
     void copyAbstractState(const ICFGNode*, const ICFGNode*) override;
     bool mergeStatesFromPredecessors(const ICFGNode*) override;
+    enum class BranchMemory { Infeasible, Refined, Unrefined };
+    BranchMemory refineBranchMemory(const IntraCFGEdge*, const State&, std::optional<State>&);
     std::unique_ptr<SVF::AbstractDomain> cloneCycleHeadState(const ICFGCycleWTO*) override;
     bool widenCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;
     bool narrowCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;

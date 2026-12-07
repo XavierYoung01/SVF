@@ -40,6 +40,11 @@
 namespace SVF
 {
 
+static const Option<bool> PreserveFeasibleBranchMemory(
+    "ae-preserve-feasible-branch-memory",
+    "Keep unrefined memory when flow enters an arm whose memory refinement fails",
+    true);
+
 SemiSparseAbstractInterpretation::SemiSparseAbstractInterpretation()
 {
     preAnalysis->initCycleValVars();
@@ -180,6 +185,17 @@ void SemiSparseAbstractInterpretation::copyAbstractState(const ICFGNode* source,
     updateFlowState(destination, std::move(incoming));
 }
 
+SemiSparseAbstractInterpretation::BranchMemory SemiSparseAbstractInterpretation::refineBranchMemory(
+    const IntraCFGEdge* branch, const State& input, std::optional<State>& refined)
+{
+    // Feasibility belongs to the control edge, even when a memory route
+    // carries values from a different snapshot.
+    if (!isBranchEdgeFeasibleAt(branch, branch->getSrcNode()))
+        return BranchMemory::Infeasible;
+    refined.emplace(input);
+    return collectBranchRefinement(branch, *refined) ? BranchMemory::Refined : BranchMemory::Unrefined;
+}
+
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
     State merged = bottomState();
@@ -194,10 +210,12 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
                 !hasAbsState(SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode())) continue;
         if (branch && branch->getCondition())
         {
-            if (!isBranchEdgeFeasibleAt(branch, predecessor)) continue;
-            State incoming = state(predecessor);
-            collectBranchRefinement(branch, incoming);
-            merged.joinWith(propagatedState(incoming));
+            const State& input = state(predecessor);
+            std::optional<State> refined;
+            const BranchMemory decision = refineBranchMemory(branch, input, refined);
+            if (decision == BranchMemory::Infeasible) continue;
+            merged.joinWith(propagatedState(decision == BranchMemory::Unrefined &&
+                                            PreserveFeasibleBranchMemory() ? input : *refined));
         }
         else
             merged.joinWith(propagatedState(state(predecessor)));
@@ -452,12 +470,12 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         const State* values = input;
         if (sourceNode->branch)
         {
-            if (!isBranchEdgeFeasibleAt(sourceNode->branch, source))
+            const BranchMemory decision = refineBranchMemory(sourceNode->branch, *input, refined);
+            if (decision == BranchMemory::Infeasible ||
+                    (decision == BranchMemory::Unrefined && !PreserveFeasibleBranchMemory()))
                 continue;
-            refined = *input;
-            if (!collectBranchRefinement(sourceNode->branch, *refined))
-                continue;
-            values = &*refined;
+            if (decision == BranchMemory::Refined)
+                values = &*refined;
         }
         const auto& support =
             source == node ? previousSupport : memoryDefinitionSupport_[source];
