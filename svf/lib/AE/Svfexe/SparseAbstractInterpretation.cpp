@@ -375,13 +375,13 @@ void FullSparseAbstractInterpretation::recordMemoryDefinition(
 }
 
 std::optional<FullSparseAbstractInterpretation::ComponentInput>
-FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node)
+FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool exact)
 {
     const auto oldSupport = std::as_const(memoryDefinitionSupport_).find(node);
     std::optional<NodeBS> support;
     if (oldSupport != memoryDefinitionSupport_.end())
         support = oldSupport->second;
-    auto input = Base::probeComponentInput(node);
+    auto input = Base::probeComponentInput(node, exact);
     const auto current = memoryDefinitionSupport_.find(node);
     if (input && current != memoryDefinitionSupport_.end())
         input->memorySupport = std::move(current->second);

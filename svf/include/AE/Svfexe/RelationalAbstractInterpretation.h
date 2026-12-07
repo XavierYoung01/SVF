@@ -51,7 +51,7 @@ protected:
     void copyAbstractState(const ICFGNode* source, const ICFGNode* destination) override;
     /// Component memoization (native) must also see the pack input, and its
     /// probe must not leave the node's pack state changed.
-    std::optional<ComponentInput> probeComponentInput(const ICFGNode* node) override;
+    std::optional<ComponentInput> probeComponentInput(const ICFGNode* node, bool exact) override;
 
 private:
     using PackState = std::vector<OctagonDomain>;

@@ -51,7 +51,7 @@ protected:
     void handleExtCall(const CallICFGNode* call) override;
     /// Component memoization (native) must also see the pack inputs, and its
     /// probe must not leave pack versions changed.
-    std::optional<ComponentInput> probeComponentInput(const ICFGNode* node) override;
+    std::optional<ComponentInput> probeComponentInput(const ICFGNode* node, bool exact) override;
     void installComponentInput(const ICFGNode* node, ComponentInput input) override;
     void skipRecursionWithTop(const CallICFGNode* call) override;
 

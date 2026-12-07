@@ -84,7 +84,7 @@ public:
     ~FullSparseAbstractInterpretation() override;
 protected:
     bool mergeStatesFromPredecessors(const ICFGNode* node) override;
-    std::optional<ComponentInput> probeComponentInput(const ICFGNode*) override;
+    std::optional<ComponentInput> probeComponentInput(const ICFGNode*, bool exact) override;
     void installComponentInput(const ICFGNode*, ComponentInput) override;
     void collectComponentRouteInputs(const ICFGNode*, const Set<const ICFGNode*>&,
                                      ComponentRoutes&) override;

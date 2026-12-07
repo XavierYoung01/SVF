@@ -409,14 +409,14 @@ bool RelationalAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
 }
 
 std::optional<AbstractInterpretation::ComponentInput>
-RelationalAbstractInterpretation::probeComponentInput(const ICFGNode* node)
+RelationalAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool exact)
 {
     // The native probe merges (through mergeStatesFromPredecessors) and then
     // restores its own state; restore the node's pack state too.
     std::optional<PackState> saved;
     if (const auto it = packTrace_.find(node); it != packTrace_.end())
         saved = it->second;
-    auto input = Base::probeComponentInput(node);
+    auto input = Base::probeComponentInput(node, exact);
     std::optional<PackState> merged;
     if (const auto it = packTrace_.find(node); input && it != packTrace_.end())
         merged = it->second;
@@ -431,7 +431,8 @@ RelationalAbstractInterpretation::probeComponentInput(const ICFGNode* node)
     bool covered = previous != componentPackInputs_.end() && merged;
     if (covered)
         for (std::size_t p = 0; p < rules_.packs().size(); ++p)
-            if ((*merged)[p].isSubsetOf(previous->second[p]) != CheckResult::True)
+            if ((exact ? (*merged)[p].isEquivalentTo(previous->second[p]) :
+                         (*merged)[p].isSubsetOf(previous->second[p])) != CheckResult::True)
             {
                 covered = false;
                 break;

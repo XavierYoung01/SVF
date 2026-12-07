@@ -45,6 +45,10 @@
 using namespace SVF;
 using namespace SVFUtil;
 
+static const Option<bool> ComponentMemoEnabled(
+    "ae-component-memo",
+    "Reuse completed WTO components when their memo inputs match",
+    true);
 static const Option<bool> ComponentMemoCheckOption(
     "ae-component-memo-check",
     "Reexecute component memo hits and count changed states and query outcomes",
@@ -56,7 +60,15 @@ static const Option<bool> ComponentMemoRoutesOption(
 static const Option<bool> ComponentMemoSkipSharedCalls(
     "ae-component-memo-skip-shared-calls",
     "Recompute components containing a call to a function also called outside the component",
-    false);
+    true);
+static const Option<bool> ComponentMemoSkipInternalCalls(
+    "ae-component-memo-skip-internal-calls",
+    "Recompute components that can write a separate internal call return slot",
+    true);
+static const Option<bool> ComponentMemoExactLoadInputs(
+    "ae-component-memo-exact-load-inputs",
+    "Require exact memo inputs for loads and external model calls",
+    true);
 static const Option<bool> ComponentMemoInvalidateReturns(
     "ae-component-memo-invalidate-returns",
     "Invalidate a component's memo result when a call replaces its return state",
@@ -1154,7 +1166,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
 }
 
 std::optional<AbstractInterpretation::ComponentInput>
-AbstractInterpretation::probeComponentInput(const ICFGNode* node)
+AbstractInterpretation::probeComponentInput(const ICFGNode* node, bool)
 {
     std::optional<State> output;
     const auto previous = std::as_const(abstractTrace_).find(node);
@@ -1237,19 +1249,14 @@ bool AbstractInterpretation::hasOutsideCalleeCaller(
 bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* comp,
                                                          bool& inputInstalled)
 {
+    if (!ComponentMemoEnabled())
+        return false;
+
     const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
     const ICFGNode* head = singleton ? singleton->getICFGNode()
                            : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
-    auto input = probeComponentInput(head);
-    if (!input)
-        return false;
-
-    // Keep the merged flow state separate from the enriched memoization key.
-    std::optional<State> mergedState;
-    if (Options::AESparsity() == AESparsity::Sparse)
-        mergedState = input->state;
-    collectComponentScalarInputs(head, input->state);
     Set<const ICFGNode*> visited{head};
+    std::vector<const ICFGNode*> body;
     if (!singleton)
     {
         std::vector<const ICFGWTOComp*> pending{comp};
@@ -1269,22 +1276,63 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                     pending.push_back(child);
             }
             if (visited.insert(node).second)
-                collectComponentScalarInputs(node, input->state);
+                body.push_back(node);
         }
-        if (ComponentMemoRoutesOption())
-            for (const auto* node : visited)
-                if (node != head)
-                    collectComponentRouteInputs(node, visited, input->routes);
     }
     if (ComponentMemoSkipSharedCalls())
         for (const auto* node : visited)
             if (hasOutsideCalleeCaller(node, visited))
                 return false;
+    if (ComponentMemoSkipInternalCalls())
+        for (const auto* node : visited)
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node); call && !isExtCall(call))
+                return false;
+    const bool exactInput = ComponentMemoExactLoadInputs() &&
+        std::any_of(visited.begin(), visited.end(), [](const ICFGNode* node)
+    {
+        // Include models and their stub-function detector reads without
+        // keeping a second list of which externals inspect memory.
+        if (SVFUtil::isa<CallICFGNode>(node))
+            return true;
+        const auto& statements = node->getSVFStmts();
+        return std::any_of(statements.begin(), statements.end(), [](const SVFStmt* statement)
+        {
+            return SVFUtil::isa<LoadStmt>(statement);
+        });
+    });
+    // Re-entering a cycle reads its old body and pack states. Equality of
+    // entry and outside routes alone does not cover that warm start.
+    if (exactInput && !singleton)
+        return false;
+
+    const summary::Cache::Key key{head, activeCallContext_};
+    auto input = probeComponentInput(head, exactInput);
+    if (!input)
+    {
+        // A relational probe can reject a new pack input before returning
+        // its Box input. The next execution supersedes the old Box key too.
+        if (exactInput)
+            componentMemo_.inputs.erase(key);
+        return false;
+    }
+
+    // Keep the merged flow state separate from the enriched memoization key.
+    std::optional<State> mergedState;
+    if (Options::AESparsity() == AESparsity::Sparse)
+        mergedState = input->state;
+    collectComponentScalarInputs(head, input->state);
+    for (const auto* node : body)
+        collectComponentScalarInputs(node, input->state);
+    if (!singleton && ComponentMemoRoutesOption())
+        for (const auto* node : visited)
+            if (node != head)
+                collectComponentRouteInputs(node, visited, input->routes);
+    if (exactInput)
+        input->layoutGeneration = summaryGeneration();
     if (ComponentMemoGEPOffsets())
         for (const auto& detector : detectors)
             if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
                 input->gepOffsetRevision = overflow->gepOffsetRevision();
-    const summary::Cache::Key key{head, activeCallContext_};
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
     const bool covered = previous != componentMemo_.inputs.end() &&
@@ -1294,8 +1342,11 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
             input->gepOffsetRevision == previous->second.gepOffsetRevision &&
-            input->state.isSubsetOf(previous->second.state) == CheckResult::True &&
-            previous->second.coversRoutes(*input);
+            input->layoutGeneration == previous->second.layoutGeneration &&
+            (exactInput ? input->state.isIdenticalTo(previous->second.state) :
+                          input->state.isSubsetOf(previous->second.state) == CheckResult::True) &&
+            (exactInput ? previous->second.routes == input->routes :
+                          previous->second.coversRoutes(*input));
     if (covered)
     {
         // Verification keeps the fresh output. Associate it with the input

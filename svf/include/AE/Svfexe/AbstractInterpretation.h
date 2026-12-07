@@ -418,6 +418,7 @@ protected:
         bool hasDefinedValues;
         ComponentRoutes routes{};
         std::uint64_t gepOffsetRevision = 0;
+        std::uint64_t layoutGeneration = 0;
         bool coversRoutes(const ComponentInput& current) const;
     };
     /// Exact equality for summary-cache inputs: every facet of the state,
@@ -445,6 +446,7 @@ protected:
                    left.definedValues == right.definedValues &&
                    left.memorySupport == right.memorySupport &&
                    left.gepOffsetRevision == right.gepOffsetRevision &&
+                   left.layoutGeneration == right.layoutGeneration &&
                    left.state.isIdenticalTo(right.state) && left.routes == right.routes;
         }
         static std::size_t retentionCost(const ComponentInput& value)
@@ -459,7 +461,7 @@ protected:
     /// Changes when the PAG or the memory layout grows; summaries recorded
     /// under another generation never match.
     std::uint64_t summaryGeneration() const;
-    virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node);
+    virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node, bool exact);
     virtual void installComponentInput(const ICFGNode* node, ComponentInput input);
     virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}
     virtual void collectComponentRouteInputs(const ICFGNode*,
