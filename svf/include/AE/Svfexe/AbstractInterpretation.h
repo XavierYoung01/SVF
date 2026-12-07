@@ -585,6 +585,12 @@ protected:
     NodeBS overlappingStoreCells(const SVFType* access, const ObjVar& object,
                                 const SVFType* cellType = nullptr) const;
     virtual void recordMemoryDefinition(const ObjVar&, const ICFGNode*) {}
+    bool needsWalkValue(const ObjVar& object, const State& state) const;
+    void materializeWalkValue(const ObjVar& object, State& state) const;
+    void representWalkValue(const ObjVar& object, State& state) const;
+    void recordWalk(State& state, const BaseObjVar& base, State::WalkEffect effect,
+                    const NodeBS& fields, bool replaces = false) const;
+    void recordWeakWalks(const NodeBS& destinations, const ICFGNode* node);
     /// Strong writes require a definite, non-summary, live memory cell.
     bool canStrongStore(const SVF::AddressSet& pointees,
                         const ObjVar& object, const State& state);

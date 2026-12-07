@@ -359,6 +359,7 @@ propagatedState(const State& source) const
     State result = topState();
     result.lifetimes() = source.lifetimes();
     result.copyAllocationSizesFrom(source);
+    result.copyWalkMarkersFrom(source);
     return result;
 }
 
@@ -484,6 +485,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         const bool reuseGuards = canImportFresh && values == input &&
                                  sourceAllLive && targetAllLive;
         NodeBS pendingBounds;
+        std::optional<State> walkSource;
         const auto importFresh = [&](Variable content,
                                      State::CoordinateInitialization guards, bool batch)
         {
@@ -501,6 +503,21 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 if (!object)
                     continue;
                 const Variable content = adapter_.contentVariable(*object);
+                if (needsWalkValue(*object, *values))
+                {
+                    // Materialize in a local source so a late field affects
+                    // this predecessor even when another already defined it.
+                    if (!walkSource)
+                        walkSource = *values;
+                    materializeWalkValue(*object, *walkSource);
+                    const Variable from = memoryVariable(*object, *walkSource);
+                    const Variable to = memoryVariable(*object, merged);
+                    if (pulled.test_and_set(id))
+                        merged.assignValueFrom(to, *walkSource, from);
+                    else
+                        merged.joinValueFrom(to, *walkSource, from);
+                    continue;
+                }
                 if (reuseGuards)
                 {
                     const auto guards = input->coordinateInitialization(content);

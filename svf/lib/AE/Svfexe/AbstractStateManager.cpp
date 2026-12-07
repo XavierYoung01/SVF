@@ -664,6 +664,117 @@ SVF::Variable AbstractInterpretation::memoryVariable(
     return adapter_.contentVariable(object);
 }
 
+bool AbstractInterpretation::needsWalkValue(const ObjVar& object, const State& state) const
+{
+    if (!state.hasWalkMarkers())
+        return false;
+    const auto* base = staticMemoryCell(object).base;
+    const auto* marker = state.walkMarker(base->getId());
+    if (!marker)
+        return false;
+    const auto content = memoryVariable(object, state);
+    return content.id() == svfir->getBlackHoleNode() ||
+           !marker->represented.test(object.getId()) || !state.hasValue(content);
+}
+
+void AbstractInterpretation::representWalkValue(const ObjVar& object, State& state) const
+{
+    if (state.hasWalkMarkers())
+        state.representWalkField(staticMemoryCell(object).base->getId(), object.getId());
+}
+
+void AbstractInterpretation::materializeWalkValue(const ObjVar& object, State& state) const
+{
+    static const bool traceWalks = std::getenv("AE_WALK_VALUES") != nullptr;
+    if (!needsWalkValue(object, state))
+    {
+        if (traceWalks)
+            if (const auto* field = SVFUtil::dyn_cast<GepObjVar>(&object))
+            {
+                const auto content = memoryVariable(object, state);
+                if (!state.hasValue(content))
+                    SVFUtil::errs() << "AE_WALK_VALUE absent base=" << field->getBaseNode()
+                                    << " field=" << field->getId()
+                                    << " initial=" << state.interval(content).toString()
+                                    << " addresses=" << state.addressSet(content).toString() << '\n';
+            }
+        return;
+    }
+    const auto* base = staticMemoryCell(object).base;
+    const auto effect = state.walkMarker(base->getId())->effect;
+    const auto content = memoryVariable(object, state);
+    const auto* type = inferredHeapCellType(object);
+    if (!type)
+        type = boxMemoryCellType(object);
+    const auto* integer = type ? SVFUtil::dyn_cast<SVFIntegerType>(type) : nullptr;
+    const bool pointer = type && type->isPointerTy();
+    const bool exactZeroType = (integer && integer->getBitWidth()) ||
+                               (pointer && svfir->hasZeroNullPointerLayout()) ||
+                               content.type().kind == NumericKind::IEEEFloat;
+    const bool blackHole = content.id() == svfir->getBlackHoleNode();
+    const bool weak = (effect & State::WeakenedAlternative) || !exactZeroType || blackHole;
+    State incoming = topState();
+    if (weak)
+    {
+        const unsigned width = integer ? integer->getBitWidth() : 0;
+        incoming.setInterval(content, width && !blackHole ? integerRange(width, width != 1) : Interval::top());
+        if (pointer || blackHole)
+            incoming.setAddressSet(content, AddressSet::top());
+    }
+    else if (pointer)
+        incoming.setAddressSet(content, AddressSet::singleton(Location::null()));
+    else
+        incoming.setInterval(content, Interval::singleton(Rational(0)));
+    const bool absent = !state.hasValue(content);
+    if (traceWalks)
+        SVFUtil::errs() << "AE_WALK_VALUE materialized base=" << base->getId()
+                        << " field=" << object.getId()
+                        << " before=" << state.interval(content).toString()
+                        << " incoming=" << incoming.interval(content).toString()
+                        << " addresses=" << incoming.addressSet(content).toString() << '\n';
+    if (absent)
+        state.assignValueFrom(content, incoming, content);
+    else
+        state.joinValueFrom(content, incoming, content);
+    if (weak || (effect & State::NoWalk))
+    {
+        state.addUninitializedNumericalAlternative(content);
+        state.addUninitializedAddressAlternative(content);
+    }
+    representWalkValue(object, state);
+}
+
+void AbstractInterpretation::recordWalk(State& state, const BaseObjVar& base,
+        State::WalkEffect effect, const NodeBS& fields, bool replaces) const
+{
+    if (!RelationalOptions::WalkMarkers())
+        return;
+    NodeBS represented;
+    for (NodeID id : fields)
+        if (state.memoryLayout().contains(Location(id)))
+            if (const auto* object = svfir->getObjVar(id);
+                    object && (replaces || !needsWalkValue(*object, state)))
+                represented.set(id);
+    state.observeWalk(base.getId(), effect, std::move(represented), replaces);
+}
+
+void AbstractInterpretation::recordWeakWalks(const NodeBS& destinations, const ICFGNode* node)
+{
+    if (!RelationalOptions::WalkMarkers() || destinations.empty())
+        return;
+    NodeBS bases;
+    for (NodeID id : destinations)
+        bases.set(svfir->getBaseObject(id)->getId());
+    auto& state = ensureState(node);
+    for (NodeID id : bases)
+    {
+        const auto* base = svfir->getBaseObject(id);
+        NodeBS fields = svfir->getAllFieldsObjVars(base);
+        fields.set(id);
+        recordWalk(state, *base, State::WeakWalk, fields);
+    }
+}
+
 void AbstractInterpretation::forgetValue(State& denseState,
         SVF::Variable variable) const
 {
@@ -713,7 +824,8 @@ SVF::Interval AbstractInterpretation::getDefinedInterval(const ValVar* var,
 SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
         const ICFGNode* node)
 {
-    const State& denseState = ensureState(node);
+    State& denseState = ensureState(node);
+    materializeWalkValue(*var, denseState);
     const SVF::Variable content = memoryVariable(*var, denseState);
     return denseState.interval(content);
 }
@@ -755,7 +867,8 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ValVar* var,
 SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
         const ICFGNode* node)
 {
-    const State& denseState = ensureState(node);
+    State& denseState = ensureState(node);
+    materializeWalkValue(*var, denseState);
     const SVF::Variable content = memoryVariable(*var, denseState);
     SVF::AddressSet contents = denseState.addressSet(content);
     // A sparse route can start at a later write, and subobjects may use
@@ -798,7 +911,7 @@ bool AbstractInterpretation::hasAbsValue(const ObjVar* var,
     // Defined Top is a real incoming definition even without a payload slot.
     // Inspect both guards because aggregate cells can carry either facet.
     const SVF::Variable content = adapter_.contentVariable(*var);
-    return stateIterator->second.hasValue(content);
+    return stateIterator->second.hasValue(content) || needsWalkValue(*var, stateIterator->second);
 }
 
 bool AbstractInterpretation::hasAbsValue(const SVFVar* var,
@@ -849,6 +962,7 @@ void AbstractInterpretation::updateValue(const ObjVar* var,
     State& denseState = ensureState(node);
     assignMemoryValue(denseState, memoryVariable(*var, denseState), interval,
                       addresses);
+    representWalkValue(*var, denseState);
 }
 
 SVF::Interval AbstractInterpretation::getMemoryInterval(
@@ -1037,6 +1151,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         }
         if (denseState.memoryLayout().contains(location))
         {
+            materializeWalkValue(*object, denseState);
             const SVF::Variable content = memoryVariable(*object, denseState);
             numericalMayBeUninitialized |=
                 denseState.numericalMayBeUninitialized(content);
@@ -1231,6 +1346,7 @@ void AbstractInterpretation::weakenMemoryCell(
     auto& state = ensureState(node);
     if (!state.memoryLayout().contains(adapter_.location(object)))
         return;
+    materializeWalkValue(object, state);
     const Variable content = memoryVariable(object, state);
     const SVFType* type = inferredHeapCellType(object);
     if (!type)
@@ -1245,6 +1361,7 @@ void AbstractInterpretation::weakenMemoryCell(
     assignMemoryValue(state, content, width ? integerRange(width, width != 1) : Interval::top(), addresses);
     if (mayBeUninitialized)
         state.addUninitializedNumericalAlternative(content);
+    representWalkValue(object, state);
     recordMemoryDefinition(object, node);
 }
 
@@ -1271,6 +1388,7 @@ void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFG
         const SVFType* type = inferredHeapCellType(*object);
         if (!type)
             type = boxMemoryCellType(*object);
+        materializeWalkValue(*object, state);
         bool covered = whole;
         if (!covered)
         {
@@ -1310,8 +1428,12 @@ void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFG
             assignMemoryValue(zero, content, interval, addresses);
             state.joinValueFrom(content, zero, content);
         }
+        representWalkValue(*object, state);
         recordMemoryDefinition(*object, node);
     }
+    const bool strongZero = whole &&
+                            canStrongStore(AddressSet::singleton(adapter_.location(base)), base, state);
+    recordWalk(state, base, strongZero ? State::ZeroWalk : State::WeakWalk, fields, strongZero);
 }
 
 void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, const ICFGNode* node)
@@ -1365,6 +1487,7 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
     for (NodeID id : cells)
         if (const auto* object = svfir->getObjVar(id))
             weakenMemoryCell(*object, AddressSet::bottom(), node);
+    recordWeakWalks(destinations, node);
 }
 
 void AbstractInterpretation::weakenMemoryRange(const ValVar* pointer, const Interval& bytes,
@@ -1387,6 +1510,7 @@ void AbstractInterpretation::weakenMemoryRange(const ValVar* pointer, const Inte
     if (length <= 0)
         return;
     NodeBS weakened;
+    NodeBS walkedBases;
     const auto weaken = [&](NodeID id)
     {
         if (weakened.test_and_set(id))
@@ -1399,6 +1523,8 @@ void AbstractInterpretation::weakenMemoryRange(const ValVar* pointer, const Inte
         if (!target || svfir->isNullOrBlkObj(target->getId()))
             continue;
         const BaseObjVar* base = svfir->getBaseObject(target->getId());
+        if (RelationalOptions::WalkMarkers())
+            walkedBases.set(base->getId());
         NodeBS fields = svfir->getAllFieldsObjVars(base);
         fields.set(base->getId());
         fields.set(target->getId());
@@ -1431,6 +1557,7 @@ void AbstractInterpretation::weakenMemoryRange(const ValVar* pointer, const Inte
                 weaken(id);
         }
     }
+    recordWeakWalks(walkedBases, node);
 }
 
 void AbstractInterpretation::weakenExternalPointees(const ValVar* pointer, const ICFGNode* node)
@@ -1482,6 +1609,7 @@ void AbstractInterpretation::weakenExternalPointees(const ValVar* pointer, const
     for (NodeID id : cells)
         if (const auto* object = svfir->getObjVar(id))
             weakenMemoryCell(*object, AddressSet::bottom(), node);
+    recordWeakWalks(destinations, node);
 }
 
 void AbstractInterpretation::weakenReachableMemory(const ValVar* pointer, const ICFGNode* node)
@@ -1524,6 +1652,7 @@ void AbstractInterpretation::weakenReachableMemory(const ValVar* pointer, const 
             if (const auto* object = svfir->getObjVar(id))
                 weakenMemoryCell(*object, AddressSet::bottom(), node);
     }
+    recordWeakWalks(bases, node);
 }
 
 void AbstractInterpretation::weakenGlobalObject(const std::string& name, const ICFGNode* node)
@@ -1547,6 +1676,7 @@ void AbstractInterpretation::weakenGlobalObject(const std::string& name, const I
     for (NodeID id : fields)
         if (const auto* object = svfir->getObjVar(id))
             weakenMemoryCell(*object, AddressSet::bottom(), node);
+    recordWalk(ensureState(node), *base, State::WeakWalk, fields);
 }
 
 void AbstractInterpretation::weakenSlotPointees(const ValVar* pointer, const ICFGNode* node)
@@ -1595,6 +1725,7 @@ void AbstractInterpretation::weakenSlotPointees(const ValVar* pointer, const ICF
     for (NodeID id : cells)
         if (const auto* object = svfir->getObjVar(id))
             weakenMemoryCell(*object, AddressSet::bottom(), node);
+    recordWeakWalks(destinations, node);
 }
 
 SVF::AddressSet AbstractInterpretation::interiorAddresses(const SVF::AddressSet& pointees)
@@ -1680,10 +1811,13 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
     const SVF::AddressSet pointees = getAddressSet(pointer, node);
     NodeBS weakened;
     NodeBS writtenHeapCells;
+    NodeBS walkedBases;
     // Normalize the same input at most once per coordinate type.
     std::vector<std::pair<Variable, State>> storedValues;
-    const auto weakStore = [&](Variable content)
+    const auto weakStore = [&](const ObjVar& object)
     {
+        materializeWalkValue(object, denseState);
+        const auto content = memoryVariable(object, denseState);
         auto source = std::find_if(storedValues.begin(), storedValues.end(), [&](const auto& value)
         {
             return value.first.type() == content.type();
@@ -1694,6 +1828,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             assignMemoryValue(source->second, content, interval, addresses);
         }
         denseState.joinValueFrom(content, source->second, source->first);
+        representWalkValue(object, denseState);
     };
     auto write = [&](SVF::Location location)
     {
@@ -1711,6 +1846,8 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             // slots. Update each representative that may alias the write.
             const bool exact = SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType);
             const auto* base = cellInfo.base;
+            if (RelationalOptions::WalkMarkers())
+                walkedBases.set(base->getId());
             NodeBS aliases = svfir->getAllFieldsObjVars(base);
             aliases.set(base->getId());
             for (NodeID id : aliases)
@@ -1719,7 +1856,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
                     {
                         if (exact)
                         {
-                            weakStore(memoryVariable(*alias, denseState));
+                            weakStore(*alias);
                             recordMemoryDefinition(*alias, node);
                         }
                         else
@@ -1730,6 +1867,8 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         const NodeBS overlapping = overlappingStoreCells(accessType, *object, cellType);
         if (!overlapping.empty())
         {
+            if (RelationalOptions::WalkMarkers())
+                walkedBases.set(cellInfo.base->getId());
             for (NodeID id : overlapping)
                 if (weakened.test_and_set(id))
                     if (const auto* affected = svfir->getObjVar(id))
@@ -1756,7 +1895,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
                         weakenMemoryCell(*alias, addresses, node);
                     else
                     {
-                        weakStore(memoryVariable(*alias, denseState));
+                        weakStore(*alias);
                         recordMemoryDefinition(*alias, node);
                     }
                 }
@@ -1770,13 +1909,14 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         if (canStrongStore(pointees, *object, denseState))
         {
             assignMemoryValue(denseState, content, interval, addresses);
+            representWalkValue(*object, denseState);
             return;
         }
         // This cell may not be written (or may summarize several concrete
         // cells). Retain the unchanged alternative, including initialization
         // and address facets. Sequential weak writes overapproximate the
         // choice of one target; they do not assert that all targets changed.
-        weakStore(content);
+        weakStore(*object);
     };
 
     if (pointees.hasUnknownObject())
@@ -1793,6 +1933,9 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         {
 
             (void)content;
+            if (RelationalOptions::WalkMarkers())
+                if (const auto* object = objectAt(location); object && !svfir->isNullOrBlkObj(object->getId()))
+                    walkedBases.set(staticMemoryCell(*object).base->getId());
             write(location);
         }
     }
@@ -1801,6 +1944,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         for (SVF::Location location : pointees.locations())
             write(location);
     }
+    recordWeakWalks(walkedBases, node);
 }
 
 void AbstractInterpretation::assumeBranch(const IntraCFGEdge* edge,

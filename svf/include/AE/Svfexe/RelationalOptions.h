@@ -34,6 +34,7 @@ struct RelationalOptions
     static const Option<bool> JoinGepOffsets;
     static const Option<bool> UnclampedDetectorOffsets;
     static const Option<bool> DynamicExtentCeiling;
+    static const Option<bool> WalkMarkers;
     static const Option<bool> WidenLoopValues;
     static const Option<u32_t> LoopAddressGrowth;
     static const Option<bool> HostedArgv;

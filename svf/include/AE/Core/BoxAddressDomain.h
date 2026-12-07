@@ -27,6 +27,7 @@
 #include "AE/Core/AbstractDomain.h"
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/BoxDomain.h"
+#include "Util/SparseBitVector.h"
 
 #include <cstdlib>
 #include <cassert>
@@ -310,6 +311,37 @@ public:
     /// Preserve an uninitialized alternative alongside the current numerical
     /// payload. The payload remains conditional on the initialized case.
     void addUninitializedNumericalAlternative(Variable variable);
+    void addUninitializedAddressAlternative(Variable variable);
+
+    // The represented fields already contain the effect in their payload.
+    // A later field, or an incoming route missing a payload, needs the mark.
+    enum WalkEffect : unsigned
+    {
+        NoWalk = 1,
+        ZeroWalk = 2,
+        WeakenedAlternative = 4,
+        WeakWalk = NoWalk | ZeroWalk | WeakenedAlternative
+    };
+    using WalkFields = SparseBitVector<>;
+    struct WalkMarker
+    {
+        unsigned effect;
+        WalkFields represented;
+        bool operator==(const WalkMarker& rhs) const
+        {
+            return effect == rhs.effect && represented == rhs.represented;
+        }
+    };
+    bool hasWalkMarkers() const { return bool(walkMarkers_); }
+    const WalkMarker* walkMarker(std::uint32_t base) const;
+    void observeWalk(std::uint32_t base, WalkEffect effect, WalkFields represented,
+                     bool replaces);
+    void representWalkField(std::uint32_t base, std::uint32_t field);
+    void copyWalkMarkersFrom(const BoxAddressDomain& source)
+    {
+        walkMarkers_ = source.walkMarkers_;
+    }
+
     Interval interval(Variable variable) const;
     AddressSet addressSet(Variable variable) const;
     bool hasValue(Variable variable) const;
@@ -550,6 +582,7 @@ private:
             return;
         }
         combineAllocationSizes(product, Combination::Join);
+        joinWalkMarkers(product);
         if (trackInitialization_)
         {
             combineInitialized(product, Combination::Join);
@@ -593,6 +626,7 @@ private:
             return;
         }
         combineAllocationSizes(product, Combination::Widen);
+        joinWalkMarkers(product);
         if (trackInitialization_)
         {
             combineInitialized(product, Combination::Widen);
@@ -635,7 +669,7 @@ private:
         // conservatively project it as Address Top. Likewise, absent lifetime
         // facts impose no release constraint. This is the canonical
         // unconstrained flow state used by dense and sparse AE.
-        return numerical_->isTop() && addresses_.isTop() && !allocationSizes_ &&
+        return numerical_->isTop() && addresses_.isTop() && !allocationSizes_ && !walkMarkers_ &&
                lifetimes_.isBottom() &&
                (!trackInitialization_ || (numericalInitialization_.isTop() &&
                                           addressInitialization_.isTop()));
@@ -646,7 +680,8 @@ private:
         const BoxAddressDomain& product = requireProduct(other);
         if (isBottomDomain())
             return true;
-        if (product.isBottomDomain() || !allocationSizesCoveredBy(product))
+        if (product.isBottomDomain() || !allocationSizesCoveredBy(product) ||
+                !walkMarkersCoveredBy(product))
             return false;
         if (product.isTopDomain())
             return true;
@@ -692,6 +727,12 @@ private:
     enum class Combination { Join, Meet, Widen };
     using AllocationSizes = std::map<std::uint32_t, Interval>;
     std::shared_ptr<AllocationSizes> allocationSizes_;
+    using WalkMarkers = std::map<std::uint32_t, WalkMarker>;
+    std::shared_ptr<WalkMarkers> walkMarkers_;
+    WalkMarkers& writableWalkMarkers();
+    bool sameWalkMarkers(const BoxAddressDomain& other) const;
+    bool walkMarkersCoveredBy(const BoxAddressDomain& other) const;
+    void joinWalkMarkers(const BoxAddressDomain& other);
     bool allocationSizesCoveredBy(const BoxAddressDomain& other) const;
     bool sameAllocationSizes(const BoxAddressDomain& other) const;
     void combineAllocationSizes(const BoxAddressDomain& other, Combination operation);

@@ -40,6 +40,8 @@ const Option<bool> RelationalOptions::UnclampedDetectorOffsets(
     "ae-unclamped-detector-offsets", "Use signed, unclamped byte offsets in the overflow detector", true);
 const Option<bool> RelationalOptions::DynamicExtentCeiling(
     "ae-dynamic-extent-ceiling", "Keep the field-limit proof ceiling for dynamic allocation extents", false);
+const Option<bool> RelationalOptions::WalkMarkers(
+    "ae-walk-markers", "Carry whole-object effects to late memory fields", true);
 const Option<bool> RelationalOptions::WidenLoopValues(
     "ae-widen-loop-values", "Join every abstract state facet at widening points", true);
 const Option<u32_t> RelationalOptions::LoopAddressGrowth(

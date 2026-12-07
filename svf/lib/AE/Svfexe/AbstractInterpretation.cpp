@@ -1496,7 +1496,9 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         for (const auto* node : visited)
             if (node != head)
                 collectComponentRouteInputs(node, visited, input->routes);
-    if (exactInput)
+    if (exactInput || input->state.hasWalkMarkers() ||
+            std::any_of(input->routes.begin(), input->routes.end(),
+                        [](const auto& route) { return route.second.state.hasWalkMarkers(); }))
         input->layoutGeneration = summaryGeneration();
     if (ComponentMemoGEPOffsets())
         for (const auto& detector : detectors)
