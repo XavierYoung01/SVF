@@ -11,6 +11,11 @@
  * CASE 2 (field first): the same program with a strlen before setstring, so
  * the byte fields exist when the walk runs and the later strlen reuses them.
  * The census must report zero.
+ *
+ * CASE 3 (unknown target): a store through a pointer loaded from fresh heap
+ * walks every cell that exists (all_cells_walk=1); the buffer indexed
+ * afterwards gets its fields only then, on a base with no fields at the walk.
+ * The census must report them as late.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +30,17 @@ static void setstring(char *destination, const char *text)
 int main(int argc, char **argv)
 {
     (void)argv;
+#if CASE == 3
+    int **slot = malloc(sizeof *slot);
+    if (!slot)
+        return 0;
+    **slot = 1;
+    char *late = malloc(16);
+    if (!late)
+        return 0;
+    late[argc & 7] = 1;
+    return late[(argc + 1) & 7];
+#endif
     char *buffer = malloc(16);
     if (!buffer)
         return 0;

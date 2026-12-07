@@ -1393,10 +1393,14 @@ void AbstractInterpretation::s1WalkAll(const ICFGNode* node, const char* kind) c
         }
         return;
     }
+    // The walk iterates the layout's cells. A field the frontend created
+    // but the layout does not hold yet is not covered, so it is not marked;
+    // fields created later on any base, including bases without fields at
+    // the walk, are counted as late.
     S1Mark mark;
-    for (const auto& item : *svfir)
-        if (SVFUtil::isa<GepObjVar>(item.second))
-            mark.fields.set(item.first);
+    for (const auto& [location, content] : adapter_.memoryLayout().cells())
+        if (const auto* object = objectAt(location))
+            mark.fields.set(object->getId());
     mark.node = node;
     mark.kind = kind;
     s1AllMark_ = std::move(mark);
