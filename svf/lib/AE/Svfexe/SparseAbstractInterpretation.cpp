@@ -462,6 +462,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     memoryDefinitionSupport_.erase(node);
     if (!Base::mergeStatesFromPredecessors(node))
         return false;
+    const double memoryStart = pre::spanClock();
     State& merged = ensureState(node);
     NodeBS pulled;
     std::vector<std::uint32_t> boundIds;
@@ -598,6 +599,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             merged.importFreshObjectBounds(*values, boundIds);
         }
     }
+    // AE_PRE_SPAN: memory merges over 64 or more objects could be split by
+    // object (route b); their time is reported separately.
+    if (memoryStart > 0 && pulled.count() >= 64)
+        pre::addSplittable(pre::spanClock() - memoryStart);
     if (!pulled.empty())
         memoryDefinitionSupport_.insert_or_assign(node, std::move(pulled));
     return true;

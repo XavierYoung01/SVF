@@ -28,6 +28,8 @@ struct GraphRun
     // AE_PRE_SPAN: each task's span (seconds) as built, with private callee
     // states keeping v2.2's entry join (c-v22), and fully private (c-full).
     std::vector<double> span, spanSite, spanLocal;
+    // The same with large merges split over unbounded threads (route b).
+    std::vector<double> spanB, spanSiteB;
 };
 
 // AE_PRE_SPAN (meaningful at one thread): a task's span is its own time
@@ -37,6 +39,8 @@ struct SpanFrame
 {
     double nestedWall = 0;
     double nestedSpan = 0, nestedSite = 0, nestedLocal = 0;
+    double nestedSpanB = 0, nestedSiteB = 0;
+    double splittable = 0; // own time in large merges
 };
 thread_local SpanFrame* tlsSpanFrame = nullptr;
 bool spanOn()
@@ -48,7 +52,8 @@ double now()
 {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-double rootWall = 0, rootSpan = 0, rootSite = 0, rootLocal = 0;
+double rootWall = 0, rootSpan = 0, rootSite = 0, rootLocal = 0, rootSpanB = 0, rootSiteB = 0, rootSplittable = 0;
+double rootOwnSplittable = 0; // splittable time outside any task
 
 struct Item
 {
@@ -159,6 +164,9 @@ void execute(GraphRun* graph, std::uint32_t index)
             graph->span[index] = own + frame.nestedSpan;
             graph->spanSite[index] = own + frame.nestedSite;
             graph->spanLocal[index] = own + frame.nestedLocal;
+            graph->spanB[index] = own - frame.splittable + frame.nestedSpanB;
+            graph->spanSiteB[index] = own - frame.splittable + frame.nestedSiteB;
+            rootSplittable += frame.splittable;
         }
         else
             (*graph->body)(index);
@@ -269,6 +277,8 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
         graph.span.assign(dag.n, 0);
         graph.spanSite.assign(dag.n, 0);
         graph.spanLocal.assign(dag.n, 0);
+        graph.spanB.assign(dag.n, 0);
+        graph.spanSiteB.assign(dag.n, 0);
     }
 
     const int held = tlsShared;
@@ -328,8 +338,29 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
             for (std::uint32_t j : dag.succStart[i])
                 siteStart[j] = std::max(siteStart[j], siteStart[i]);
         }
+        // Route b on the as-built DAG and on c-v22.
+        std::vector<double> finishB(dag.n, 0), siteStartB(dag.n, 0), siteFinishB(dag.n, 0);
+        double longestB = 0, siteLongestB = 0;
+        for (std::uint32_t i = 0; i < dag.n; ++i)
+        {
+            finishB[i] += graph.spanB[i];
+            longestB = std::max(longestB, finishB[i]);
+            for (std::uint32_t j : dag.succ[i])
+                finishB[j] = std::max(finishB[j], finishB[i]);
+            if (!alt)
+                continue;
+            siteFinishB[i] = siteStartB[i] + graph.spanSiteB[i];
+            siteLongestB = std::max(siteLongestB, siteFinishB[i]);
+            for (std::uint32_t j : dag.succLocal[i])
+                siteStartB[j] = std::max(siteStartB[j], siteFinishB[i]);
+            for (std::uint32_t j : dag.succStart[i])
+                siteStartB[j] = std::max(siteStartB[j], siteStartB[i]);
+        }
         if (!alt)
+        {
             localLongest = siteLongest = longest;
+            siteLongestB = longestB;
+        }
         const double wall = now() - runStart;
         if (tlsSpanFrame)
         {
@@ -337,6 +368,8 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
             tlsSpanFrame->nestedSpan += longest;
             tlsSpanFrame->nestedSite += siteLongest;
             tlsSpanFrame->nestedLocal += localLongest;
+            tlsSpanFrame->nestedSpanB += longestB;
+            tlsSpanFrame->nestedSiteB += siteLongestB;
         }
         else
         {
@@ -344,6 +377,8 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
             rootSpan += longest;
             rootSite += siteLongest;
             rootLocal += localLongest;
+            rootSpanB += longestB;
+            rootSiteB += siteLongestB;
         }
     }
     for (int i = 0; i < held; ++i)
@@ -376,6 +411,19 @@ void exclusive(const std::function<void()>& fn)
         acquireShared();
 }
 
+double spanClock()
+{
+    return spanOn() ? now() : 0;
+}
+
+void addSplittable(double seconds)
+{
+    if (tlsSpanFrame)
+        tlsSpanFrame->splittable += seconds;
+    else
+        rootOwnSplittable += seconds;
+}
+
 bool inExclusive()
 {
     return tlsExclusive > 0;
@@ -394,6 +442,12 @@ void printStats()
                      rootWall, rootSpan, rootSpan > 0 ? rootWall / rootSpan : 0.0,
                      rootSite, rootSite > 0 ? rootWall / rootSite : 0.0,
                      rootLocal, rootLocal > 0 ? rootWall / rootLocal : 0.0);
+    if (spanOn())
+        std::fprintf(stderr, "AE_PRE_SPAN_B large_merges=%.3f (%.1f%% of work) b_span=%.3f b_parallelism=%.2f "
+                     "b_c_v22_span=%.3f b_c_v22_parallelism=%.2f (merges split over unbounded threads)\n",
+                     rootSplittable, rootWall > 0 ? 100 * rootSplittable / rootWall : 0.0,
+                     rootSpanB, rootSpanB > 0 ? rootWall / rootSpanB : 0.0,
+                     rootSiteB, rootSiteB > 0 ? rootWall / rootSiteB : 0.0);
 }
 
 } // namespace pre

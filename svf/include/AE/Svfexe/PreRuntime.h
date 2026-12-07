@@ -61,6 +61,11 @@ bool inExclusive();
 
 void printStats();
 
+/// AE_PRE_SPAN: a clock reading (0 when off) and time inside the current task
+/// that could be split across threads (large memory merges, route b).
+double spanClock();
+void addSplittable(double seconds);
+
 } // namespace pre
 } // namespace SVF
 
