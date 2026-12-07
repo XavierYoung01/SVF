@@ -208,6 +208,11 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     return hasFeasiblePredecessor;
 }
 
+static const Option<bool> ComponentMemoTransferOperands(
+    "ae-component-memo-transfer-operands",
+    "Include store destinations and actual call arguments in the component memo key",
+    true);
+
 void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
     const ICFGNode* node, State& input)
 {
@@ -221,6 +226,7 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
             input.assignValueFrom(key, state(getICFGNode(var)), key);
         }
     };
+    const bool includeTransferOperands = ComponentMemoTransferOperands();
     for (const SVFStmt* statement : node->getSVFStmts())
     {
         if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
@@ -231,6 +237,10 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
         else
             copyValue(statement->getSrcNode());
 
+        if (includeTransferOperands)
+            if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement))
+                copyValue(store->getDstNode());
+
         if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(statement))
             for (const auto& offset : gep->getOffsetVarAndGepTypePairVec())
                 copyValue(offset.first);
@@ -239,6 +249,10 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
                 for (const auto* factor : address->getArrSize())
                     copyValue(factor);
     }
+    if (includeTransferOperands)
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+            for (const auto* argument : call->getActualParms())
+                copyValue(argument);
 }
 
 std::unique_ptr<SVF::AbstractDomain>
