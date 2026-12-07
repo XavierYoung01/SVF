@@ -677,8 +677,11 @@ bool AbstractInterpretation::needsWalkValue(const ObjVar& object, const State& s
     if (!marker)
         return false;
     const auto content = memoryVariable(object, state);
+    // States share markers copy-on-write, and other threads read the same
+    // set: test it with a private cursor (TSan 92562).
     return content.id() == svfir->getBlackHoleNode() ||
-           !marker->represented.test(object.getId()) || !state.hasValue(content);
+           !SparseBitVector<>::Reader(marker->represented).test(object.getId()) ||
+           !state.hasValue(content);
 }
 
 void AbstractInterpretation::representWalkValue(const ObjVar& object, State& state) const

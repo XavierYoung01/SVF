@@ -249,7 +249,9 @@ public:
     //@{
     inline bool containBlackHoleNode(const PointsTo& pts)
     {
-        return pts.test(pag->getBlackHoleNode());
+        // The pre-scheduled AE runtime tests shared points-to sets from
+        // several threads (external-write models, TSan 92562).
+        return pts.testShared(pag->getBlackHoleNode());
     }
     inline bool containConstantNode(const PointsTo& pts)
     {
