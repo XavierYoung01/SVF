@@ -132,6 +132,12 @@ private:
     void build();
 
 public:
+    /// Number of annotated functions in the loaded ExtAPI module (0 when none loaded)
+    std::size_t extApiAnnotatedFunctions() const
+    {
+        return ExtFun2Annotations.size();
+    }
+
     ~LLVMModuleSet();
 
     static inline LLVMModuleSet* getLLVMModuleSet()
