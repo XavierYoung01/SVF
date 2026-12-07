@@ -30,15 +30,23 @@
 
 namespace
 {
+/// Adds seconds to an atomic counter (concurrent events under threads).
+void addSeconds(std::atomic<double>& total, double seconds)
+{
+    double old = total.load(std::memory_order_relaxed);
+    while (!total.compare_exchange_weak(old, old + seconds, std::memory_order_relaxed))
+        ;
+}
+
 /// Adds the lifetime of the object to a seconds counter.
 struct Timer
 {
-    double& total;
+    std::atomic<double>& total;
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-    explicit Timer(double& t) : total(t) {}
+    explicit Timer(std::atomic<double>& t) : total(t) {}
     ~Timer()
     {
-        total += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        addSeconds(total, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
 };
 
@@ -47,6 +55,14 @@ SVF::OctagonDomain emptyPack()
     SVF::OctagonConfig config;
     config.storage = SVF::OctagonStorageKind::ComponentDense;
     return SVF::OctagonDomain::top(config);
+}
+
+/// -ae-integrated-reuse keeps its first-entry state (resetCycles_, restored pass-1 states)
+/// outside the journal, so a rerun after an abort would see the aborted attempt's changes.
+[[noreturn]] void reuseUnderThreads()
+{
+    SVF::SVFUtil::errs() << "AE_PAR: -ae-integrated-reuse is not supported under threads; unset AE_PAR_THREADS\n";
+    std::abort();
 }
 }
 
@@ -778,7 +794,7 @@ void FullSparseRelationalAbstractInterpretation::buildPackSSA()
     SVFUtil::outs() << "AE_RELATIONAL_SCOPE functions=" << scopes.size() << " scoped_packs=" << scoped
                     << " packs=" << all.size() << '\n';
     SVFUtil::outs() << "AE_RELATIONAL_PACKSSA versions=" << ssa_->versions().size()
-                    << " defining_nodes=" << definedNodes_ << '\n';
+                    << " defining_nodes=" << definedNodes_.load() << '\n';
 }
 
 RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(bool eager)
@@ -870,7 +886,7 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
                     << " sparse_box_s=" << boxSeconds << " reached=" << getAnalyzedNodes().size() << '\n';
     Timer setup(tSetup_);
     if (eager)
-        tSetup_ += boxSeconds;
+        addSeconds(tSetup_, boxSeconds);
     return makePublishedImpactPacks(packingSource_, *icfg, *this, accesses);
 }
 
@@ -1063,8 +1079,8 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
                             << " icfg_nodes=" << icfg->nodeNum << '\n';
             integratedPass2_ = true;
             Base::runOnModule();
-            SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED pass1_s=" << pass1 << " reuse_cycle_resets=" << reuseResets_
-                            << " reuse_restored_nodes=" << reuseRestored_ << '\n';
+            SVFUtil::outs() << "AE_RELATIONAL_INTEGRATED pass1_s=" << pass1 << " reuse_cycle_resets=" << reuseResets_.load()
+                            << " reuse_restored_nodes=" << reuseRestored_.load() << '\n';
         }
     }
     else
@@ -1091,17 +1107,17 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
     const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (RelationalOptions::PostCheck())
         postCheck();
-    SVFUtil::outs() << "AE_RELATIONAL_TIME setup_s=" << tSetup_ << " run_s=" << total << " merge_s=" << tMerge_
-                    << " statement_s=" << tStatement_ << " read_s=" << tRead_ << " cycle_s=" << tCycle_
-                    << " nondecreasing_narrow=" << nonDecreasingNarrow_ << '\n';
+    SVFUtil::outs() << "AE_RELATIONAL_TIME setup_s=" << tSetup_.load() << " run_s=" << total << " merge_s=" << tMerge_.load()
+                    << " statement_s=" << tStatement_.load() << " read_s=" << tRead_.load() << " cycle_s=" << tCycle_.load()
+                    << " nondecreasing_narrow=" << nonDecreasingNarrow_.load() << '\n';
     std::size_t coordinates = 0;
     for (const auto& [version, pack] : values_)
     {
         (void)version;
         coordinates += pack.supportVariables().size();
     }
-    SVFUtil::outs() << "AE_RELATIONAL_TRANSFERS relational=" << relational_ << " interval=" << interval_
-                    << " assumptions=" << assumptions_ << '\n';
+    SVFUtil::outs() << "AE_RELATIONAL_TRANSFERS relational=" << relational_.load() << " interval=" << interval_.load()
+                    << " assumptions=" << assumptions_.load() << '\n';
     SVFUtil::outs() << "AE_RELATIONAL_STORAGE versions_with_value=" << values_.size()
                     << " coordinates=" << coordinates << '\n';
 }
@@ -1397,6 +1413,8 @@ void FullSparseRelationalAbstractInterpretation::handleLoopOrRecursion(const ICF
     // -ae-integrated-reuse: a forced function's cycle body has no pass-1 state
     // in pass 2 (set aside), so its first entry starts from bottom as in the
     // eager run.
+    if (integratedPass2_ && RelationalOptions::IntegratedReuse() && par::active())
+        reuseUnderThreads();
     if (integratedPass2_ && RelationalOptions::IntegratedReuse() &&
             resetCycles_.insert(cycle->head()->getICFGNode()).second)
         ++reuseResets_;
@@ -1407,6 +1425,8 @@ void FullSparseRelationalAbstractInterpretation::componentCovered(const ICFGWTOC
 {
     if (!integratedPass2_ || !RelationalOptions::IntegratedReuse())
         return;
+    if (par::active())
+        reuseUnderThreads();
     const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
     const ICFGNode* head = single ? single->getICFGNode() : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
     const auto nodes = componentNodes_.find(head);
@@ -1430,12 +1450,15 @@ void FullSparseRelationalAbstractInterpretation::componentCovered(const ICFGWTOC
 bool FullSparseRelationalAbstractInterpretation::componentDefines(const ICFGNode* head)
 {
     componentReads(head);
+    std::lock_guard<std::mutex> lock(componentMutex_);
     const auto it = componentDefines_.find(head);
     return it == componentDefines_.end() || it->second;
 }
 
 const std::vector<PackSSA::VersionID>& FullSparseRelationalAbstractInterpretation::componentReads(const ICFGNode* head)
 {
+    // Filled lazily, possibly by concurrent events; references stay valid as the map only grows.
+    std::lock_guard<std::mutex> lock(componentMutex_);
     const auto found = componentReads_.find(head);
     if (found != componentReads_.end())
         return found->second;
@@ -1519,7 +1542,7 @@ const std::vector<PackSSA::VersionID>& FullSparseRelationalAbstractInterpretatio
             }
             const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
             const ICFGNode* h = single ? single->getICFGNode() : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
-            componentReads_[h] = readsOf(nodes);
+            componentReads_.try_emplace(h, readsOf(nodes));
             bool defines = false;
             for (const ICFGNode* n : nodes)
             {
@@ -1528,7 +1551,7 @@ const std::vector<PackSSA::VersionID>& FullSparseRelationalAbstractInterpretatio
                     if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming))
                         defines |= !ssa_->edgeDefinitions(edge).empty();
             }
-            componentDefines_[h] = defines;
+            componentDefines_.try_emplace(h, defines);
             if (!single)
                 for (const auto* child : SVFUtil::cast<ICFGCycleWTO>(comp)->getWTOComponents())
                     visit(child);
@@ -2046,8 +2069,30 @@ std::unique_ptr<SVF::AbstractDomain> FullSparseRelationalAbstractInterpretation:
     const ICFGCycleWTO* cycle)
 {
     auto clone = Base::cloneCycleHeadState(cycle);
-    snapshots_[clone.get()] = snapshotHead(cycle->head()->getICFGNode());
+    Values snapshot = snapshotHead(cycle->head()->getICFGNode());
+    std::lock_guard<std::mutex> lock(snapshotsMutex_);
+    snapshots_[clone.get()] = std::move(snapshot);
     return clone;
+}
+
+FullSparseRelationalAbstractInterpretation::Values FullSparseRelationalAbstractInterpretation::snapshotOf(
+    const SVF::AbstractDomain* state, const ICFGNode* head)
+{
+    {
+        std::lock_guard<std::mutex> lock(snapshotsMutex_);
+        const auto it = snapshots_.find(state);
+        if (it != snapshots_.end())
+            return it->second;
+    }
+    return snapshotHead(head);
+}
+
+void FullSparseRelationalAbstractInterpretation::dropSnapshots(const SVF::AbstractDomain* previous,
+        const SVF::AbstractDomain* current)
+{
+    std::lock_guard<std::mutex> lock(snapshotsMutex_);
+    snapshots_.erase(previous);
+    snapshots_.erase(current);
 }
 
 
@@ -2076,8 +2121,8 @@ bool FullSparseRelationalAbstractInterpretation::widenCycleState(const SVF::Abst
     const bool boxFixpoint = Base::widenCycleState(previous, current, cycle);
     Timer timer(tCycle_);
     const ICFGNode* head = cycle->head()->getICFGNode();
-    const Values before = snapshots_.count(&previous) ? snapshots_.at(&previous) : snapshotHead(head);
-    const Values after = snapshots_.count(&current) ? snapshots_.at(&current) : snapshotHead(head);
+    const Values before = snapshotOf(&previous, head);
+    const Values after = snapshotOf(&current, head);
     Values widened;
     for (const auto& [version, pack] : after)
     {
@@ -2088,8 +2133,7 @@ bool FullSparseRelationalAbstractInterpretation::widenCycleState(const SVF::Abst
     cycleDebug("widen", head, boxFixpoint, packFixpoint, before, after, widened);
     for (auto& [version, pack] : widened)
         values_.insert_or_assign(version, pack);
-    snapshots_.erase(&previous);
-    snapshots_.erase(&current);
+    dropSnapshots(&previous, &current);
     return boxFixpoint && packFixpoint;
 }
 
@@ -2099,8 +2143,8 @@ bool FullSparseRelationalAbstractInterpretation::narrowCycleState(const SVF::Abs
     const bool boxFixpoint = Base::narrowCycleState(previous, current, cycle);
     Timer timer(tCycle_);
     const ICFGNode* head = cycle->head()->getICFGNode();
-    const Values before = snapshots_.count(&previous) ? snapshots_.at(&previous) : snapshotHead(head);
-    const Values after = snapshots_.count(&current) ? snapshots_.at(&current) : snapshotHead(head);
+    const Values before = snapshotOf(&previous, head);
+    const Values after = snapshotOf(&current, head);
     Values narrowed;
     bool decreasing = true;
     for (const auto& [version, pack] : after)
@@ -2131,8 +2175,7 @@ bool FullSparseRelationalAbstractInterpretation::narrowCycleState(const SVF::Abs
     cycleDebug("narrow", head, boxFixpoint, packFixpoint, before, after, narrowed);
     for (auto& [version, pack] : narrowed)
         values_.insert_or_assign(version, pack);
-    snapshots_.erase(&previous);
-    snapshots_.erase(&current);
+    dropSnapshots(&previous, &current);
     return boxFixpoint && packFixpoint;
 }
 
@@ -2305,9 +2348,12 @@ bool FullSparseRelationalAbstractInterpretation::relationalOffsetBelowSize(const
 
 bool FullSparseRelationalAbstractInterpretation::onCycle(const ICFGNode* start)
 {
-    const auto cached = onCycle_.find(start);
-    if (cached != onCycle_.end())
-        return cached->second;
+    {
+        std::lock_guard<std::mutex> lock(onCycleMutex_);
+        const auto cached = onCycle_.find(start);
+        if (cached != onCycle_.end())
+            return cached->second;
+    }
     std::set<const ICFGNode*> seen;
     std::vector<const ICFGNode*> work;
     for (const auto* edge : start->getOutEdges())
@@ -2326,7 +2372,8 @@ bool FullSparseRelationalAbstractInterpretation::onCycle(const ICFGNode* start)
                     work.push_back(edge->getDstNode());
     }
     // Recursion re-enters the function with fresh SSA values, which is fine.
-    onCycle_[start] = found;
+    std::lock_guard<std::mutex> lock(onCycleMutex_);
+    onCycle_.emplace(start, found);
     return found;
 }
 
@@ -2362,9 +2409,12 @@ bool FullSparseRelationalAbstractInterpretation::baseIsAllocation(const SVFVar* 
     if (!object || !object->isStack())
         return false;
     const auto key = std::make_pair(slotPointer, address);
-    const auto cached = slotHoldsAllocation_.find(key);
-    if (cached != slotHoldsAllocation_.end())
-        return cached->second;
+    {
+        std::lock_guard<std::mutex> lock(slotHoldsAllocationMutex_);
+        const auto cached = slotHoldsAllocation_.find(key);
+        if (cached != slotHoldsAllocation_.end())
+            return cached->second;
+    }
     bool ok = true;
     std::size_t stores = 0;
     // No escape: the slot address is only loaded from or stored through.
@@ -2378,6 +2428,7 @@ bool FullSparseRelationalAbstractInterpretation::baseIsAllocation(const SVFVar* 
             ok &= store->getRHSVar() == address->getLHSVar();
         }
     ok &= stores >= 1;
-    slotHoldsAllocation_[key] = ok;
+    std::lock_guard<std::mutex> lock(slotHoldsAllocationMutex_);
+    slotHoldsAllocation_.emplace(key, ok);
     return ok;
 }

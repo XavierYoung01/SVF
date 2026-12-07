@@ -17,7 +17,9 @@
 #include "AE/Svfexe/PackSSA.h"
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
 
+#include <atomic>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <memory>
 #include <functional>
@@ -90,9 +92,13 @@ private:
         }
     };
     summary::JournaledSet<std::set<const ICFGCycleWTO*>> widenOnly_{"widen-only", 15};
+    /// Memo tables below are filled lazily by concurrent events under threads (P1); each has
+    /// its own lock, and their values depend only on the program, so the fill order is irrelevant.
     std::map<const ICFGNode*, bool> onCycle_;
+    std::mutex onCycleMutex_;
     bool onCycle(const ICFGNode* node);
     std::map<std::pair<const SVFVar*, const AddrStmt*>, bool> slotHoldsAllocation_;
+    std::mutex slotHoldsAllocationMutex_;
     bool hostedArgvIndexBelowArgc(const GepStmt* gep, const AddrStmt* address,
                                  const ICFGNode* node, bool strict, u32_t firstSlot = 0) override;
     bool baseIsAllocation(const SVFVar* base, const AddrStmt* address); ///< cycles whose narrowing stopped decreasing (T-111)
@@ -101,7 +107,12 @@ private:
     summary::JournaledMap<Values, OctagonEqual> values_{"pack-values", 70};
     std::map<const IntraCFGEdge*, PackRules::Assumptions> edgeAssumptions_;
     summary::JournaledValue<const ICFGNode*> current_{"current-node", nullptr, 5};
+    /// Pack values of a cloned cycle-head state, keyed by the clone; clones are made and
+    /// consumed within one event attempt, but the map is shared, hence the lock.
     std::map<const SVF::AbstractDomain*, Values> snapshots_;
+    std::mutex snapshotsMutex_;
+    Values snapshotOf(const SVF::AbstractDomain* state, const ICFGNode* head);
+    void dropSnapshots(const SVF::AbstractDomain* previous, const SVF::AbstractDomain* current);
     std::map<Variable, const ObjVar*> contentObjects_;
     /// Interface inputs: call-site (or callee-exit) versions feeding a
     /// formal-in (or actual-out) version, with their source node.
@@ -113,10 +124,11 @@ private:
     /// Packed memory cells an external call may write (through its arguments).
     std::map<const ICFGNode*, std::map<std::size_t, std::vector<Variable>>> externalWrites_;
     std::optional<OctagonDomain> interfaceValue(const ICFGNode* node, std::size_t pack, PackSSA::VersionID version);
-    std::size_t relational_ = 0, interval_ = 0, assumptions_ = 0, definedNodes_ = 0;
+    /// Statistics; atomic because concurrent events update them (reruns count again).
+    std::atomic<std::size_t> relational_{0}, interval_{0}, assumptions_{0}, definedNodes_{0};
     /// Seconds spent in the relational parts (T-107 cost attribution).
-    std::size_t nonDecreasingNarrow_ = 0;
-    double tMerge_ = 0, tStatement_ = 0, tRead_ = 0, tCycle_ = 0, tSetup_ = 0;
+    std::atomic<std::size_t> nonDecreasingNarrow_{0};
+    std::atomic<double> tMerge_{0}, tStatement_{0}, tRead_{0}, tCycle_{0}, tSetup_{0};
 
     void computePacks();
     RelationPacking runImpactBoxAndPack(bool eager);
@@ -148,6 +160,7 @@ private:
     const std::vector<PackSSA::VersionID>& componentReads(const ICFGNode* head);
     /// Whether a component (by head) defines any pack version (an absent head: true).
     std::map<const ICFGNode*, bool> componentDefines_;
+    std::mutex componentMutex_; ///< guards componentReads_ and componentDefines_
     bool componentDefines(const ICFGNode* head);
     /// Integrated on-demand mode: true during the relational pass.
     bool integratedPass2_ = false;
@@ -164,7 +177,7 @@ private:
     std::map<const ICFGNode*, std::vector<const ICFGNode*>> componentNodes_;
     std::set<const ICFGNode*> demandNodes_;
     std::set<const ICFGNode*> resetCycles_;
-    std::size_t reuseResets_ = 0;
+    std::atomic<std::size_t> reuseResets_{0};
     void forgetNode(const ICFGNode* node);
     bool holdsDemand(const ICFGNode* head) const;
     void handleLoopOrRecursion(const ICFGCycleWTO* cycle, const CallICFGNode* caller) override;
@@ -176,7 +189,7 @@ private:
         std::optional<NodeBS> defined, support;
     };
     std::map<const ICFGNode*, Pass1State> pass1States_;
-    std::size_t reuseRestored_ = 0;
+    std::atomic<std::size_t> reuseRestored_{0};
     void componentCovered(const ICFGWTOComp* comp) override;
     void resetPackState();
     void buildPackSSA();
