@@ -823,12 +823,12 @@ SVF::Interval AbstractInterpretation::getDefinedInterval(const ValVar* var,
     return denseState.interval(variable);
 }
 
-bool AbstractInterpretation::observeUnroutedRead(const ObjVar& object, const SVFType* type,
+bool AbstractInterpretation::observeUnroutedRead(const ObjVar& object, bool addressFacet,
         const ICFGNode* node, const State& box)
 {
     if (!lacksMemoryRoute(object, node, box))
         return false;
-    auto& reads = type && type->isPointerTy() ? unroutedPointerReads_ : unroutedIntegerReads_;
+    auto& reads = addressFacet ? unroutedPointerReads_ : unroutedIntegerReads_;
     reads.emplace(node->getId(), object.getId());
     return RelationalOptions::UnroutedLoads();
 }
@@ -863,8 +863,9 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
     materializeWalkValue(*var, denseState);
     const SVF::Variable content = memoryVariable(*var, denseState);
     const Interval interval = denseState.interval(content);
-    if (reachable && interval.isBottom() && !var->isPointer() &&
-            observeUnroutedRead(*var, boxMemoryCellType(*var), node, denseState))
+    // Room #2709 U2: widen the requested facet whatever the declared type.
+    if (reachable && interval.isBottom() &&
+            observeUnroutedRead(*var, false, node, denseState))
         return unroutedInterval(boxMemoryCellType(*var));
     return interval;
 }
@@ -915,8 +916,8 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     // separate cells. The vector summary still includes its startup values.
     if (hostedArgvAllocation(var))
         contents.joinWith(hostedArgvStartupContents());
-    if (reachable && contents.isBottom() && var->isPointer() &&
-            observeUnroutedRead(*var, var->getType(), node, denseState))
+    if (reachable && contents.isBottom() &&
+            observeUnroutedRead(*var, true, node, denseState))
         return AddressSet::top();
     return contents;
 }
@@ -1196,7 +1197,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         if (hasSlot)
             materializeWalkValue(*object, denseState);
         if ((!pointerResult || !hostedArgvAllocation(object)) &&
-                observeUnroutedRead(*object, accessType, node, denseState))
+                observeUnroutedRead(*object, pointerResult, node, denseState))
         {
             if (pointerResult)
                 addresses.joinWith(AddressSet::top());

@@ -460,6 +460,15 @@ bool FullSparseAbstractInterpretation::lacksMemoryRoute(
         const auto source = supports.find(origin);
         if (source != supports.end() && source->second.test(object.getId()))
             return true;
+        // Room #2709 U1: model writes (updateMemoryValue: string and scanf
+        // models, hosted argv, loop and recursion Top) leave a value without
+        // recording support. An origin holding a value can also supply it.
+        if (hasAbsState(origin))
+        {
+            const State& before = state(origin);
+            if (!before.isBottom() && before.hasValue(memoryVariable(object, before)))
+                return true;
+        }
     }
     return false;
 }

@@ -614,7 +614,7 @@ protected:
     {
         return false;
     }
-    bool observeUnroutedRead(const ObjVar&, const SVFType*, const ICFGNode*, const State&);
+    bool observeUnroutedRead(const ObjVar&, bool addressFacet, const ICFGNode*, const State&);
     void reportUnroutedReads() const;
     std::set<std::pair<NodeID, NodeID>> unroutedIntegerReads_;
     std::set<std::pair<NodeID, NodeID>> unroutedPointerReads_;
