@@ -375,7 +375,14 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
             {
                 (callee->isDeclaration() ? external : internal) += 1;
                 if (callee->isDeclaration())
+                {
                     names += " " + callee->getName();
+                    SVFUtil::outs() << "AE_IND_EXT_TARGET call=" << call->getId()
+                                    << " target=" << callee->getName() << " annotations:";
+                    for (const auto& annotation : ExtAPI::getExtAPI()->getExtFuncAnnotations(callee))
+                        SVFUtil::outs() << ' ' << annotation;
+                    SVFUtil::outs() << '\n';
+                }
             }
             if (!external)
                 continue;
