@@ -14,6 +14,7 @@
 #include "AE/Svfexe/PreRuntime.h"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -23,6 +24,27 @@
 
 namespace SVF
 {
+
+/// Per-activation overlays (parallel C, Room #2090). A table that enables an
+/// overlay keeps the slots of an overlay function's nodes in the activation's
+/// frame instead of the shared slot vector. resolve() finds the frame for a
+/// node id on the running task's chain (nullptr: the shared slot).
+namespace ovl
+{
+struct Frame;
+extern bool on;
+extern std::vector<std::int32_t> funOf;    // node id -> overlay function index, or -1
+extern std::vector<std::uint32_t> localOf; // node id -> index among its function's nodes
+extern std::vector<std::uint32_t> funSize; // overlay function index -> node count
+Frame* resolve(std::size_t node);
+/// The activation that produced node's table in frame (0: none).
+std::uint64_t producerAt(const Frame* frame, std::size_t node);
+/// The frame's table `table`, created by make(size) on first use. drop frees
+/// a table; keep(table, i) clears every slot but i (a frame trimmed to its exit).
+void* table(Frame* frame, std::uint32_t table, void* (*make)(std::size_t), void (*drop)(void*),
+            void (*keep)(void*, std::size_t));
+std::uint32_t registerTable();
+} // namespace ovl
 
 template <typename Node, typename V>
 class NodeSlotMap
@@ -118,6 +140,7 @@ public:
             if (other.slots_[i])
                 slots_[i] = std::make_unique<value_type>(*other.slots_[i]);
         size_.store(other.size_.load());
+        overlay_ = other.overlay_;
         return *this;
     }
 
@@ -127,21 +150,30 @@ public:
         if (slots_.size() < count)
             slots_.resize(count);
     }
+    /// Keep overlay functions' nodes in activation frames (ovl::on).
+    void enableOverlay()
+    {
+        if (overlay_ < 0)
+            overlay_ = static_cast<std::int32_t>(ovl::registerTable());
+    }
 
     iterator find(key_type key)
     {
-        const std::size_t index = key->getId();
-        return index < slots_.size() && slots_[index] ? iterator(&slots_, index) : end();
+        std::size_t index = key->getId();
+        Slots* slots = locate(index);
+        return slots && index < slots->size() && (*slots)[index] ? iterator(slots, index) : end();
     }
     const_iterator find(key_type key) const
     {
-        const std::size_t index = key->getId();
-        return index < slots_.size() && slots_[index] ? const_iterator(&slots_, index) : end();
+        std::size_t index = key->getId();
+        const Slots* slots = const_cast<NodeSlotMap*>(this)->locate(index);
+        return slots && index < slots->size() && (*slots)[index] ? const_iterator(slots, index) : end();
     }
     std::size_t count(key_type key) const
     {
-        const std::size_t index = key->getId();
-        return index < slots_.size() && slots_[index] ? 1 : 0;
+        std::size_t index = key->getId();
+        const Slots* slots = const_cast<NodeSlotMap*>(this)->locate(index);
+        return slots && index < slots->size() && (*slots)[index] ? 1 : 0;
     }
     V& at(key_type key)
     {
@@ -164,26 +196,32 @@ public:
     template <typename M>
     std::pair<iterator, bool> insert_or_assign(key_type key, M&& value)
     {
-        std::unique_ptr<value_type>& slot = slotFor(key);
+        std::size_t index = key->getId();
+        Slots* slots = nullptr;
+        std::unique_ptr<value_type>& slot = slotFor(key, slots, index);
         if (slot)
         {
             slot->second = std::forward<M>(value);
-            return {iterator(&slots_, key->getId()), false};
+            return {iterator(slots, index), false};
         }
         slot = std::make_unique<value_type>(key, std::forward<M>(value));
-        size_.fetch_add(1, std::memory_order_relaxed);
-        return {iterator(&slots_, key->getId()), true};
+        if (slots == &slots_)
+            size_.fetch_add(1, std::memory_order_relaxed);
+        return {iterator(slots, index), true};
     }
     template <typename... Args>
     std::pair<iterator, bool> try_emplace(key_type key, Args&&... args)
     {
-        std::unique_ptr<value_type>& slot = slotFor(key);
+        std::size_t index = key->getId();
+        Slots* slots = nullptr;
+        std::unique_ptr<value_type>& slot = slotFor(key, slots, index);
         if (slot)
-            return {iterator(&slots_, key->getId()), false};
+            return {iterator(slots, index), false};
         slot = std::make_unique<value_type>(std::piecewise_construct, std::forward_as_tuple(key),
                                             std::forward_as_tuple(std::forward<Args>(args)...));
-        size_.fetch_add(1, std::memory_order_relaxed);
-        return {iterator(&slots_, key->getId()), true};
+        if (slots == &slots_)
+            size_.fetch_add(1, std::memory_order_relaxed);
+        return {iterator(slots, index), true};
     }
     template <typename... Args>
     std::pair<iterator, bool> emplace(key_type key, Args&&... args)
@@ -192,19 +230,23 @@ public:
     }
     std::size_t erase(key_type key)
     {
-        const std::size_t index = key->getId();
-        if (index >= slots_.size() || !slots_[index])
+        std::size_t index = key->getId();
+        Slots* slots = locate(index);
+        if (!slots || index >= slots->size() || !(*slots)[index])
             return 0;
-        slots_[index].reset();
-        size_.fetch_sub(1, std::memory_order_relaxed);
+        (*slots)[index].reset();
+        if (slots == &slots_)
+            size_.fetch_sub(1, std::memory_order_relaxed);
         return 1;
     }
     iterator erase(iterator position)
     {
         const std::size_t index = position.index_;
-        slots_[index].reset();
-        size_.fetch_sub(1, std::memory_order_relaxed);
-        return iterator(&slots_, next(slots_, index + 1));
+        Slots* slots = position.slots_;
+        (*slots)[index].reset();
+        if (slots == &slots_)
+            size_.fetch_sub(1, std::memory_order_relaxed);
+        return iterator(slots, next(*slots, index + 1));
     }
     iterator begin()
     {
@@ -245,9 +287,40 @@ private:
             ++index;
         return index < slots.size() ? index : npos;
     }
-    std::unique_ptr<value_type>& slotFor(key_type key)
+    static void* makeSlots(std::size_t size)
     {
-        const std::size_t index = key->getId();
+        return new Slots(size);
+    }
+    static void dropSlots(void* slots)
+    {
+        delete static_cast<Slots*>(slots);
+    }
+    static void keepSlot(void* slots, std::size_t keep)
+    {
+        Slots& all = *static_cast<Slots*>(slots);
+        for (std::size_t i = 0; i < all.size(); ++i)
+            if (i != keep)
+                all[i].reset();
+    }
+    /// The slot vector holding node `index`, with index rewritten to the
+    /// node's position in it: an activation frame's table or the shared one.
+    Slots* locate(std::size_t& index)
+    {
+        if (overlay_ >= 0 && ovl::on)
+            if (ovl::Frame* frame = ovl::resolve(index))
+            {
+                index = ovl::localOf[index];
+                return static_cast<Slots*>(ovl::table(frame, static_cast<std::uint32_t>(overlay_),
+                                                      &makeSlots, &dropSlots, &keepSlot));
+            }
+        return &slots_;
+    }
+    std::unique_ptr<value_type>& slotFor(key_type key, Slots*& slots, std::size_t& index)
+    {
+        index = key->getId();
+        slots = locate(index);
+        if (slots != &slots_)
+            return (*slots)[index];
         if (index >= slots_.size())
         {
             if (pre::inPhase())
@@ -262,6 +335,7 @@ private:
 
     Slots slots_;
     std::atomic<std::size_t> size_{0};
+    std::int32_t overlay_ = -1;
 };
 
 /// A node set with one flag per node id (same rules as NodeSlotMap).

@@ -29,6 +29,7 @@
 #include <mutex>
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/RelationalOptions.h"
+#include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
 #include "Graphs/CallGraph.h"
@@ -378,6 +379,13 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     else if (preCountScatter())
         preparePreCycles();
     preCensusPrepare();
+    {
+        std::vector<const FunObjVar*> roots;
+        FIFOWorkList<const FunObjVar*> copy = entryFunctions;
+        while (!copy.empty())
+            roots.push_back(copy.pop());
+        ovlPrepare(roots);
+    }
     while (!entryFunctions.empty())
     {
         const FunObjVar* entryFun = entryFunctions.pop();
@@ -415,6 +423,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         preReportKeys();
     preCensusReport();
     actFinish();
+    ovlReport();
     preDigest();
 }
 
@@ -964,6 +973,7 @@ bool AbstractInterpretation::recordBranchRefinement(
  */
 void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 {
+    OvlAt ovlAt(node);
     // Check reachability: pre-state must have been propagated by predecessors
     bool isFunEntry = SVFUtil::isa<FunEntryICFGNode>(node);
     if (!hasAbsState(node))
@@ -1013,6 +1023,21 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
                             << " loc=" << node->getSourceLoc().substr(0, 60)
                             << " content=" << getAddressSet(object, node).toString().substr(0, 60) << '\n';
 
+    // Overlays drop callee tables, so the reach-error query (ae.cpp reads the
+    // final call-node state otherwise) is recorded on every visit instead.
+    if (ovlOn() && RelationalOptions::ReachErrorQueries())
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+            if (const auto* callee = call->getCalledFunction())
+            {
+                const std::string& name = callee->getName();
+                if (name == "reach_error" || name == "__VERIFIER_error" || name == "__assert_fail")
+                {
+                    QueryLedger::instance().visit(call, nullptr, "assert");
+                    if (!getAbstractState(call).isBottom())
+                        QueryLedger::instance().alarm(call, nullptr, "assert");
+                }
+            }
+
     // Handle call sites
     if (const CallICFGNode* callNode = SVFUtil::dyn_cast<CallICFGNode>(node))
     {
@@ -1040,6 +1065,7 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller)
 {
     callContext().push_back(caller);
+    OvlAt ovlAt(nullptr);
     const FunObjVar* fun = funEntry->getFun();
     summary::Cache& cache = componentMemo_.activations;
     // A called activation whose recorded inputs all equal the current cells
@@ -1127,11 +1153,16 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             handleWTOComponent(comp, caller, inputInstalled);
             componentMemo_.lastContexts.insert_or_assign(head, callContext());
             actRan(head);
+            ovlShadowRan(head);
             if (checking)
             {
                 auto& counts = componentMemoChecks_[head];
                 ++counts.hits;
                 bool stateChanged = false, stateGrew = false;
+                // Under overlays the journal's keys include nodes of callee
+                // activations already committed to records; the outcome comes
+                // from actCheckChanged below, so the per-table counts are skipped.
+                if (!ovlOn())
                 for (const auto& [table, count, grew] : journal.changedCells())
                 {
                     const std::string name = table;
@@ -1360,8 +1391,8 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     // under empty overlays, before any put-back or lastContexts write.
     const bool covered = !noMemo && !noMemoHeads.count(head->getId()) &&
             previous != componentMemo_.inputs.end() &&
-            lastContexts.find(head) != lastContexts.end() &&
-            lastContexts.at(head) == callContext() &&
+            (ovlHead(head) ? ovlHitPossible(head)
+             : lastContexts.find(head) != lastContexts.end() && lastContexts.at(head) == callContext()) &&
             input->hasDefinedValues == previous->second.hasDefinedValues &&
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
@@ -1517,6 +1548,7 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
 bool AbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
+    OvlAt ovlAt(node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
     NodeBS defined;
@@ -1524,6 +1556,9 @@ bool AbstractInterpretation::mergeStatesFromPredecessors(
     for (const ICFGEdge* edge : node->getInEdges())
     {
         const ICFGNode* predecessor = edge->getSrcNode();
+        // C: other call sites are not read at all (overlays keep them elsewhere).
+        if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor))
+            continue;
         if (abstractTrace_.count(predecessor) == 0)
             continue;
 
@@ -1742,7 +1777,7 @@ void AbstractInterpretation::updateStateOnCall(const CallPE* callPE)
     for (u32_t i = 0; i < callPE->getOpVarNum(); i++)
     {
         const ICFGNode* opICFGNode = callPE->getOpCallICFGNode(i);
-        if (hasAbsState(opICFGNode) && entryJoins(node, opICFGNode))
+        if (entryJoins(node, opICFGNode) && hasAbsState(opICFGNode))
         {
             CensusVia via(opICFGNode);
             interval.joinWith(getInterval(callPE->getOpVar(i), opICFGNode));

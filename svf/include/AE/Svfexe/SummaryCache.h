@@ -696,6 +696,12 @@ public:
         if constexpr (NodeSlotted<Base>::value)
             map_.reserveNodes(count);
     }
+    /// Keep overlay functions' nodes in activation frames (ovl::on).
+    void enableOverlay()
+    {
+        if constexpr (NodeSlotted<Base>::value)
+            map_.enableOverlay();
+    }
 
     // Under the pre-scheduled runtime the schedule keeps tasks on disjoint
     // keys; the lock covers only the table's structure (lookups shared,

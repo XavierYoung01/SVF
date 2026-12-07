@@ -74,6 +74,11 @@ class AbstractInterpretation
 
 public:
     using State = SVF::BoxAddressDomain;
+    /// Overlays recorded the reach-error queries during the analysis.
+    bool ovlRecordsReachError() const
+    {
+        return ovlRan_;
+    }
 
     /*
      * For recursive test case
@@ -707,9 +712,33 @@ protected:
     static bool actEmptyOn();
     virtual void actTake(const ICFGNode* node, ActTables& out);
     virtual void actPut(const ICFGNode* node, ActTables& in);
+    /// Parallel C overlays (AE_OVL=1 with C; Room #2090): each activation of
+    /// a non-recursive, non-root function keeps its node tables in a frame.
+    static bool ovlOn();
+    /// The node belongs to a function whose activations use frames.
+    static bool ovlHead(const ICFGNode* node);
+    virtual void ovlEnableTables();
+    void ovlPrepare(const std::vector<const FunObjVar*>& roots);
+    /// Reads at a return site go to the callee activation its call ran.
+    struct OvlAt
+    {
+        NodeID saved;
+        explicit OvlAt(const ICFGNode* node);
+        ~OvlAt();
+        OvlAt(const OvlAt&) = delete;
+        OvlAt& operator=(const OvlAt&) = delete;
+    };
+    /// Under overlays: the previous activation from this call site (in this
+    /// caller activation) ran head in the same context.
+    bool ovlHitPossible(const ICFGNode* head) const;
+    void ovlShadowRan(const ICFGNode* head);
+    void ovlReport();
+    bool ovlRan_ = false;
     struct ActScope
     {
         bool active;
+        void* frame = nullptr;
+        const ICFGNode* caller = nullptr;
         ActScope(AbstractInterpretation& engine, const FunObjVar* fun, const ICFGNode* entry,
                  bool root, bool recursive);
         ~ActScope();
@@ -719,6 +748,7 @@ protected:
     static void actHandled(const ICFGNode* node);
     static void actRan(const ICFGNode* head);
     void actCovered(const ICFGWTOComp* comp);
+    void actCoveredOverlay(const ICFGWTOComp* comp, const ICFGNode* head, void* frame);
     /// P1 (Room #1763, #1882): a hit is usable only if every node it would
     /// put back holds the run the memo entry describes; otherwise it is a miss.
     bool actHitUsable(const ICFGWTOComp* comp, const ICFGNode* head);

@@ -258,16 +258,18 @@ void SemiSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
 
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
+    OvlAt ovlAt(node);
     CensusAt censusAt(node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
     for (const ICFGEdge* edge : node->getInEdges())
     {
         const ICFGNode* predecessor = edge->getSrcNode();
+        // C: other call sites are not read at all (overlays keep them elsewhere).
+        if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor)) continue;
         if (!hasAbsState(predecessor)) continue;
         const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
         if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
-        if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor)) continue;
         if (SVFUtil::isa<RetCFGEdge>(edge))
             preCensusRead(node, SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode(), CensusRead::Flow);
         if (SVFUtil::isa<RetCFGEdge>(edge) && Options::HandleRecur() != TOP &&
@@ -297,6 +299,7 @@ static const Option<bool> ComponentMemoTransferOperands(
 void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
     const ICFGNode* node, State& input)
 {
+    OvlAt ovlAt(node);
     const auto copyValue = [&](const SVFVar* operand)
     {
         const auto* var = SVFUtil::dyn_cast<ValVar>(operand);
@@ -626,17 +629,19 @@ void FullSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
 void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNode* node,
         const Set<const ICFGNode*>& inside, ComponentRoutes& inputs)
 {
+    OvlAt ovlAt(node);
     for (const auto* edge : objRoutes_->getInputs(node))
     {
         const auto* source = edge->getSrcNode()->getICFGNode();
-        if (inside.count(source) || inputs.count(source->getId()) || !hasAbsState(source))
-            continue;
         // C: a callee output at a return site whose call is in the component
-        // comes from the component's own run.
+        // comes from the component's own run (tested first: under overlays
+        // that callee has no record before the component runs).
         if (entryCallerOnly() && source->getFun() != node->getFun())
             if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
                 if (inside.count(ret->getCallICFGNode()))
                     continue;
+        if (inside.count(source) || inputs.count(source->getId()) || !hasAbsState(source))
+            continue;
         auto sourceState = state(source);
         collectComponentScalarInputs(source, sourceState);
         const auto support = std::as_const(memoryDefinitionSupport_).find(source);
@@ -648,6 +653,7 @@ void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNod
 bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
+    OvlAt ovlAt(node);
     std::optional<State> previous;
     NodeBS previousSupport;
     const auto& edges = objRoutes_->getInputs(node);
@@ -677,6 +683,16 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         // C: memory enters a callee only through its activating call site.
         if (entry && source != node && SVFUtil::isa<CallICFGNode>(source) && !entryJoins(node, source))
             continue;
+        // Overlays: a return site's routes from another function come from
+        // the callee exit its call ran (Room #2095 P2).
+        if (ovlOn() && source != node && source->getFun() && source->getFun() != node->getFun() &&
+                !SVFUtil::isa<FunEntryICFGNode>(node) &&
+                !(SVFUtil::isa<RetICFGNode>(node) && SVFUtil::isa<FunExitICFGNode>(source)))
+        {
+            SVFUtil::errs() << "AE_OVL: route from another function into node " << node->getId()
+                            << " from " << source->getId() << "\n";
+            std::abort();
+        }
         if (source != node || previous)
             preCensusRead(node, source, CensusRead::Route);
         const State* input =
@@ -837,6 +853,12 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
 }
 
 } // namespace SVF
+
+void SVF::FullSparseAbstractInterpretation::ovlEnableTables()
+{
+    Base::ovlEnableTables();
+    memoryDefinitionSupport_.enableOverlay();
+}
 
 void SVF::FullSparseAbstractInterpretation::actTake(const ICFGNode* node, ActTables& out)
 {

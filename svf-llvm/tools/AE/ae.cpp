@@ -87,7 +87,8 @@ int main(int argc, char** argv)
         ae.setPackingSource(packingSource);
     }
     ae.runOnModule();
-    if (RelationalOptions::ReachErrorQueries())
+    // Under overlays the engine records these queries during the analysis.
+    if (RelationalOptions::ReachErrorQueries() && !ae.ovlRecordsReachError())
     {
         // SV-COMP style assertions: a call to an error function is an "assert"
         // query, Safe when the analysis gives the call no reachable state.
