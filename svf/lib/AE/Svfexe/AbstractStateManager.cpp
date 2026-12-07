@@ -180,6 +180,7 @@ SVF::Interval AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
 SVF::Interval AbstractInterpretation::getGepByteOffset(const GepStmt* gep, bool preserveSignedRange)
 {
     const ICFGNode* node = gep->getICFGNode();
+    const bool unclamped = RelationalOptions::UnclampedDetectorOffsets();
     if (gep->isConstantOffset())
         return SVF::Interval::singleton(SVF::Rational(
                                             static_cast<s64_t>(gep->accumulateConstantByteOffset())));
@@ -204,7 +205,7 @@ SVF::Interval AbstractInterpretation::getGepByteOffset(const GepStmt* gep, bool 
                 elementSize =
                     gep->getAccessPath().gepSrcPointeeType()->getByteSize();
 
-            if (preserveSignedRange)
+            if (preserveSignedRange || unclamped)
             {
                 const auto constant = gep->getAccessPath().constantIndex(variable);
                 Interval index = constant ? finiteInterval(*constant, *constant) :
@@ -269,6 +270,9 @@ SVF::Interval AbstractInterpretation::getGepByteOffset(const GepStmt* gep, bool 
             std::abort();
         }
     }
+    if (unclamped && !preserveSignedRange && !result.isBottom() && !result.isSingleton() &&
+            result.upper().isFinite() && result.upper().value() > Rational(Options::MaxFieldLimit()))
+        return Interval(result.lower(), Bound::plusInfinity());
     return result;
 }
 
@@ -438,11 +442,11 @@ AbstractInterpretation::getAllocationSizeAt(
         return static_cast<u32_t>(std::max<s64_t>(0, finiteEndpoint(endpoint, 0)));
     };
     auto lower = clamp(size->lower());
-    // GEP byte offsets can use the field limit as a fallback for an
-    // unbounded index. Keep the legacy proof ceiling for dynamic objects
-    // so an extent larger than the limit cannot turn that fallback into a
-    // proof. Retain the full extent in the abstract state for memoization.
-    if (!allocation || !allocation->isHostedArgv())
+    // The legacy offset ablation needs its proof ceiling. Signed
+    // detector offsets may use the full dynamic extent.
+    if ((!RelationalOptions::UnclampedDetectorOffsets() ||
+            RelationalOptions::DynamicExtentCeiling()) &&
+            (!allocation || !allocation->isHostedArgv()))
         lower = std::min(lower, Options::MaxFieldLimit());
     return AllocationSizeBounds{lower, clamp(size->upper())};
 }

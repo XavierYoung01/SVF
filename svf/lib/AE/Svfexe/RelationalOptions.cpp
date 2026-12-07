@@ -36,6 +36,10 @@ const Option<bool> RelationalOptions::SearchInteriorReturns(
     "Allow unknown interior addresses in library search and tokenizer returns", true);
 const Option<bool> RelationalOptions::JoinGepOffsets(
     "ae-join-gep-offsets", "Join detector offsets for each GEP field object", true);
+const Option<bool> RelationalOptions::UnclampedDetectorOffsets(
+    "ae-unclamped-detector-offsets", "Use signed, unclamped byte offsets in the overflow detector", true);
+const Option<bool> RelationalOptions::DynamicExtentCeiling(
+    "ae-dynamic-extent-ceiling", "Keep the field-limit proof ceiling for dynamic allocation extents", false);
 const Option<bool> RelationalOptions::WidenLoopValues(
     "ae-widen-loop-values", "Join every abstract state facet at widening points", true);
 const Option<u32_t> RelationalOptions::LoopAddressGrowth(
