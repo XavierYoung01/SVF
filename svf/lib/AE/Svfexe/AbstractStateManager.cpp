@@ -353,7 +353,9 @@ AbstractInterpretation::getAllocaInstByteSize(const AddrStmt* address)
     };
     for (const SVFVar* value : address->getArrSize())
     {
-        const SVF::Interval size = getInterval(value, node);
+        SVF::Interval size = getInterval(value, node);
+        if (actRetiredInterval(value, size))
+            actNoteSizeFallback();
         const u64_t lb = size.isBottom() ? 0 : static_cast<u64_t>(std::clamp<s64_t>(
                 finiteEndpoint(size.lower(), 0), 0, Options::MaxFieldLimit()));
         const u64_t ub = size.isBottom() ? Options::MaxFieldLimit() :

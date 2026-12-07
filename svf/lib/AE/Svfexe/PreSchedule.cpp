@@ -638,6 +638,10 @@ std::vector<std::uint64_t> handledBy;              // by ICFG node id
 std::unordered_map<NodeID, std::uint64_t> lastRun; // component head -> activation
 std::uint64_t activations = 0, skippedRecursive = 0, retired = 0, memoPut = 0,
               memoMismatch = 0, memoLive = 0, finishPut = 0;
+// Covered components' writes outside their own nodes (Room #1799, false Safe B).
+std::uint64_t outsidePut = 0, outsideLive = 0, outsideNoState = 0, outsideNoRetired = 0,
+              outsideMismatch = 0, outsideRetSite = 0;
+std::uint64_t sizeFallback = 0; // K exception: size reads from a retired table
 } // namespace act
 
 bool AbstractInterpretation::actEmptyOn()
@@ -774,6 +778,96 @@ void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
         actRetired_.erase(found);
         ++act::memoPut;
     }
+    // The rest of the W set: values the component writes at nodes outside it,
+    // such as a ret's call result at its call node. Each comes back from the
+    // retired table of that node, written by the run the memo entry describes,
+    // unless this activation has already written it.
+    auto outside = actOutside_.find(comp);
+    if (outside == actOutside_.end())
+    {
+        std::vector<std::pair<const ValVar*, const ICFGNode*>> writes;
+        const std::set<const ICFGNode*> own(nodes.begin(), nodes.end());
+        for (const ICFGNode* node : nodes)
+        {
+            std::vector<std::pair<const ValVar*, const ICFGNode*>> one;
+            actOutsideWrites(node, one);
+            for (const auto& write : one)
+                if (!own.count(write.second))
+                    writes.push_back(write);
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+                if (!own.count(call->getRetICFGNode()))
+                    ++act::outsideRetSite;
+        }
+        outside = actOutside_.emplace(comp, std::move(writes)).first;
+    }
+    for (const auto& [var, at] : outside->second)
+    {
+        if (hasAbsValue(var, at))
+        {
+            ++act::outsideLive;
+            continue;
+        }
+        if (!hasAbsState(at))
+        {
+            ++act::outsideNoState;
+            continue;
+        }
+        const auto retired = actRetired_.find(at);
+        if (retired == actRetired_.end())
+        {
+            ++act::outsideNoRetired;
+            continue;
+        }
+        if (actPutValue(at, var, retired->second))
+            ++act::outsidePut;
+        else
+            ++act::outsideMismatch;
+    }
+}
+
+void AbstractInterpretation::actOutsideWrites(const ICFGNode* node,
+        std::vector<std::pair<const ValVar*, const ICFGNode*>>& out)
+{
+    // The writes of the sparse preNodeSets: a value is written at its raw
+    // definition node, which can differ from the node that writes it.
+    const auto add = [&](const SVFVar* operand)
+    {
+        const auto* var = operand ? SVFUtil::dyn_cast<ValVar>(operand) : nullptr;
+        if (var && var->getICFGNode() && var->getICFGNode() != node)
+            out.emplace_back(var, var->getICFGNode());
+    };
+    for (const SVFStmt* statement : node->getSVFStmts())
+        if (!SVFUtil::isa<StoreStmt>(statement))
+            add(statement->getDstNode());
+    if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+        add(call->getRetICFGNode()->getActualRet());
+    else if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+        add(ret->getActualRet());
+    else if (const auto* entry = SVFUtil::dyn_cast<FunEntryICFGNode>(node))
+        for (const SVFVar* parameter : entry->getFormalParms())
+            add(parameter);
+}
+
+bool AbstractInterpretation::actPutValue(const ICFGNode* at, const ValVar* var, const ActTables& retired)
+{
+    if (!adapter_.contains(*var))
+        return false;
+    const SVF::Variable key = adapter_.variable(*var);
+    const bool valued = retired.state && retired.state->hasValue(key);
+    const bool defined = retired.defined && retired.defined->test(var->getId());
+    if (!valued && !defined)
+        return false;
+    State& live = ensureState(at);
+    if (valued)
+        live.assignValueFrom(key, *retired.state, key);
+    if (defined)
+        definedValues_[at].set(var->getId());
+    return true;
+}
+
+void AbstractInterpretation::actNoteSizeFallback()
+{
+    ++act::sizeFallback;
 }
 
 void AbstractInterpretation::actFinish()
@@ -787,6 +881,12 @@ void AbstractInterpretation::actFinish()
             ++act::finishPut;
         }
     actRetired_.clear();
+    std::fprintf(stderr, "AE_ACT_EMPTY_SIZE retired_reads=%llu\n", (unsigned long long)act::sizeFallback);
+    std::fprintf(stderr, "AE_ACT_EMPTY_OUTSIDE put=%llu live=%llu no_state=%llu no_retired=%llu "
+                 "no_value=%llu call_ret_site_outside=%llu\n",
+                 (unsigned long long)act::outsidePut, (unsigned long long)act::outsideLive,
+                 (unsigned long long)act::outsideNoState, (unsigned long long)act::outsideNoRetired,
+                 (unsigned long long)act::outsideMismatch, (unsigned long long)act::outsideRetSite);
     std::fprintf(stderr, "AE_ACT_EMPTY activations=%llu recursive_skipped=%llu retired=%llu memo_put=%llu "
                  "memo_live=%llu memo_mismatch=%llu finish_put=%llu\n",
                  (unsigned long long)act::activations, (unsigned long long)act::skippedRecursive,

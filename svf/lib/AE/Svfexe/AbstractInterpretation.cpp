@@ -1089,18 +1089,72 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             }
         }
     }
+    static const bool memoRoutes = std::getenv("AE_MEMO_ROUTES") != nullptr;
+    if (memoRoutes && !singleton)
+    {
+        Set<const ICFGNode*> inside;
+        std::vector<const ICFGNode*> order;
+        std::vector<const ICFGWTOComp*> pending{comp};
+        while (!pending.empty())
+        {
+            const ICFGWTOComp* next = pending.back();
+            pending.pop_back();
+            if (const auto* bodyNode = SVFUtil::dyn_cast<ICFGSingletonWTO>(next))
+            {
+                if (inside.insert(bodyNode->getICFGNode()).second)
+                    order.push_back(bodyNode->getICFGNode());
+                continue;
+            }
+            const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(next);
+            if (inside.insert(cycle->head()->getICFGNode()).second)
+                order.push_back(cycle->head()->getICFGNode());
+            for (const auto* child : cycle->getWTOComponents())
+                pending.push_back(child);
+        }
+        for (const ICFGNode* node : order)
+            if (node != head)
+                collectComponentRouteInputs(node, inside, input->routeInputs);
+    }
+    const auto routesCovered = [&](const ComponentInput& before)
+    {
+        const auto& now = input->routeInputs;
+        if (now.size() != before.routeInputs.size())
+            return false;
+        for (std::size_t i = 0; i < now.size(); ++i)
+            if (now[i].first != before.routeInputs[i].first ||
+                    now[i].second.isSubsetOf(before.routeInputs[i].second) != CheckResult::True)
+                return false;
+        return true;
+    };
     const summary::Cache::Key key{head, callContext()};
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
     // AE_NO_MEMO (experiment): never reuse a component run, so every check runs.
     static const bool noMemo = std::getenv("AE_NO_MEMO") != nullptr;
-    if (!noMemo && previous != componentMemo_.inputs.end() &&
+    // AE_NO_MEMO_HEADS=<id,id,...> (experiment): no hits for these component heads.
+    static const std::set<NodeID> noMemoHeads = []
+    {
+        std::set<NodeID> heads;
+        if (const char* text = std::getenv("AE_NO_MEMO_HEADS"))
+            for (const char* p = text; *p;)
+            {
+                char* end = nullptr;
+                const unsigned long id = std::strtoul(p, &end, 10);
+                if (end == p)
+                    break;
+                heads.insert(static_cast<NodeID>(id));
+                p = *end ? end + 1 : end;
+            }
+        return heads;
+    }();
+    if (!noMemo && !noMemoHeads.count(head->getId()) && previous != componentMemo_.inputs.end() &&
             lastContexts.find(head) != lastContexts.end() &&
             lastContexts.at(head) == callContext() &&
             input->hasDefinedValues == previous->second.hasDefinedValues &&
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
-            input->state.isSubsetOf(previous->second.state) == CheckResult::True)
+            input->state.isSubsetOf(previous->second.state) == CheckResult::True &&
+            routesCovered(previous->second))
         return true;
     if (mergedState)
     {

@@ -400,6 +400,9 @@ protected:
         NodeBS definedValues;
         NodeBS memorySupport;
         bool hasDefinedValues;
+        /// AE_MEMO_ROUTES (experiment): states of route sources outside the
+        /// component that feed its body nodes directly (Room #1815, M3).
+        std::vector<std::pair<NodeID, State>> routeInputs{};
     };
     /// Exact equality for summary-cache inputs: every facet of the state,
     /// including lifetimes and initialization guards.
@@ -434,6 +437,8 @@ protected:
     virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node);
     virtual void installComponentInput(const ICFGNode* node, ComponentInput input);
     virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}
+    virtual void collectComponentRouteInputs(const ICFGNode*, const Set<const ICFGNode*>&,
+            std::vector<std::pair<NodeID, State>>&) {}
 
     /// Handle a function body via worklist-driven WTO traversal starting from
     /// funEntry
@@ -658,6 +663,18 @@ protected:
     static void actHandled(const ICFGNode* node);
     static void actRan(const ICFGNode* head);
     void actCovered(const ICFGWTOComp* comp);
+    /// Values a node writes at another node's table (a ret writes the call
+    /// result at its call node): the part of the W set outside the node.
+    static void actOutsideWrites(const ICFGNode* node,
+                                 std::vector<std::pair<const ValVar*, const ICFGNode*>>& out);
+    /// Put one value of a retired table back into the live table at `at`.
+    bool actPutValue(const ICFGNode* at, const ValVar* var, const ActTables& retired);
+    /// K exception (Room #1807, #1810): an allocation-size operand with no live
+    /// value reads the retired table of its definition node, the latest
+    /// activation before the check.
+    virtual bool actRetiredInterval(const SVFVar*, SVF::Interval&) { return false; }
+    static void actNoteSizeFallback();
+    Map<const ICFGWTOComp*, std::vector<std::pair<const ValVar*, const ICFGNode*>>> actOutside_;
     void actFinish();
     Map<const ICFGNode*, ActTables> actRetired_;
     Map<const FunObjVar*, std::vector<const ICFGNode*>> actNodes_;

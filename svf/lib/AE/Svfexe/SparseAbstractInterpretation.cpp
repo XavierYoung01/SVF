@@ -244,6 +244,24 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     return hasFeasiblePredecessor;
 }
 
+bool SemiSparseAbstractInterpretation::actRetiredInterval(const SVFVar* operand, SVF::Interval& out)
+{
+    const auto* var = SVFUtil::dyn_cast<ValVar>(operand);
+    if (!actEmptyOn() || !var || !adapter_.contains(*var) || SVFUtil::isa<ConstIntValVar>(var))
+        return false;
+    const ICFGNode* def = getICFGNode(var);
+    if (!def || Base::hasAbsValue(var, def))
+        return false;
+    const auto retired = actRetired_.find(def);
+    if (retired == actRetired_.end() || !retired->second.state)
+        return false;
+    const SVF::Variable key = adapter_.variable(*var);
+    if (!retired->second.state->hasValue(key))
+        return false;
+    out = retired->second.state->interval(key);
+    return true;
+}
+
 void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
     const ICFGNode* node, State& input)
 {
@@ -484,6 +502,17 @@ FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node)
     else
         memoryDefinitionSupport_.erase(node);
     return input;
+}
+
+void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNode* node,
+        const Set<const ICFGNode*>& inside, std::vector<std::pair<NodeID, State>>& out)
+{
+    for (const auto* edge : objRoutes_->getInputs(node))
+    {
+        const ICFGNode* source = edge->getSrcNode()->getICFGNode();
+        if (!inside.count(source) && hasAbsState(source))
+            out.emplace_back(source->getId(), state(source));
+    }
 }
 
 void FullSparseAbstractInterpretation::installComponentInput(const ICFGNode* node,
