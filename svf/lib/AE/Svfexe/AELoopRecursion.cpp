@@ -35,8 +35,13 @@
 #include "Graphs/PAG.h"
 #include "Util/Options.h"
 #include "WPA/Andersen.h"
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <map>
+#include <mutex>
+#include <vector>
 
 using namespace SVF;
 using namespace SVFUtil;
@@ -160,6 +165,70 @@ cloneCycleHeadState(const ICFGCycleWTO* cycle)
     return cloneAbstractState(cycle->head()->getICFGNode());
 }
 
+// AE_LOOP_PROFILE (diagnostic): activations per function and iterations per
+// cycle head, printed at exit.
+namespace
+{
+struct LoopProfile
+{
+    struct Row
+    {
+        std::string fun;
+        std::uint64_t runs = 0, iterations = 0, maxIterations = 0;
+        std::uint64_t widenSteps = 0, addrGrowth = 0, newVars = 0, intervalGrowth = 0;
+    };
+    std::mutex lock;
+    std::map<SVF::NodeID, Row> heads;
+    std::map<std::string, std::uint64_t> activations;
+    ~LoopProfile()
+    {
+        if (heads.empty() && activations.empty())
+            return;
+        std::vector<std::pair<std::string, std::uint64_t>> funs(activations.begin(), activations.end());
+        std::sort(funs.begin(), funs.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        for (std::size_t i = 0; i < funs.size() && i < 25; ++i)
+            std::fprintf(stderr, "AE_LOOP_PROFILE fun %s activations=%llu\n", funs[i].first.c_str(),
+                         (unsigned long long)funs[i].second);
+        std::vector<std::pair<SVF::NodeID, Row>> rows(heads.begin(), heads.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.iterations > b.second.iterations; });
+        std::uint64_t total = 0;
+        for (const auto& row : rows)
+            total += row.second.iterations;
+        std::fprintf(stderr, "AE_LOOP_PROFILE heads=%zu iterations=%llu\n", rows.size(), (unsigned long long)total);
+        for (std::size_t i = 0; i < rows.size() && i < 40; ++i)
+        {
+            const Row& r = rows[i].second;
+            std::fprintf(stderr, "AE_LOOP_PROFILE head %u %s runs=%llu iterations=%llu max=%llu widen=%llu addr_growth=%llu new_vars=%llu interval_growth=%llu\n",
+                         rows[i].first, r.fun.c_str(), (unsigned long long)r.runs, (unsigned long long)r.iterations,
+                         (unsigned long long)r.maxIterations, (unsigned long long)r.widenSteps,
+                         (unsigned long long)r.addrGrowth, (unsigned long long)r.newVars,
+                         (unsigned long long)r.intervalGrowth);
+        }
+    }
+};
+LoopProfile& loopProfile()
+{
+    static LoopProfile profile;
+    return profile;
+}
+bool loopProfileOn()
+{
+    static const bool on = std::getenv("AE_LOOP_PROFILE") != nullptr;
+    return on;
+}
+} // namespace
+
+namespace SVF
+{
+void aeLoopProfileActivation(const FunObjVar* fun)
+{
+    if (!loopProfileOn())
+        return;
+    std::lock_guard<std::mutex> guard(loopProfile().lock);
+    ++loopProfile().activations[fun->getName()];
+}
+} // namespace SVF
+
 bool AbstractInterpretation::widenCycleState(
     const SVF::AbstractDomain& previous,
     const SVF::AbstractDomain& current, const ICFGCycleWTO* cycle)
@@ -181,12 +250,14 @@ bool AbstractInterpretation::widenCycleState(
     // variables first seen in the current iteration, so the fixpoint test
     // sees address growth. Address sets are finite over objects and fields.
     static const bool widenAddresses = std::getenv("AE_WIDEN_ADDR") != nullptr;
+    std::uint64_t addrGrowth = 0, newVars = 0;
     if (widenAddresses)
         for (SVF::Variable variable : currentDense.initializedVariables())
         {
             if (!previousDense.hasValue(variable))
             {
                 next.joinValueFrom(variable, currentDense, variable);
+                ++newVars;
                 continue;
             }
             const SVF::AddressSet incoming = currentDense.addressSet(variable);
@@ -195,8 +266,24 @@ bool AbstractInterpretation::widenCycleState(
             SVF::AddressSet joined = previousDense.addressSet(variable);
             joined.joinWith(incoming);
             if (!(joined == previousDense.addressSet(variable)))
+            {
                 next.setAddressSet(variable, joined);
+                ++addrGrowth;
+            }
         }
+    if (loopProfileOn())
+    {
+        std::uint64_t intervalGrowth = 0;
+        for (SVF::Variable variable : previousDense.initializedVariables())
+            if (!(next.interval(variable) == previousDense.interval(variable)))
+                ++intervalGrowth;
+        std::lock_guard<std::mutex> guard(loopProfile().lock);
+        LoopProfile::Row& row = loopProfile().heads[cycle->head()->getICFGNode()->getId()];
+        ++row.widenSteps;
+        row.addrGrowth += addrGrowth;
+        row.newVars += newVars;
+        row.intervalGrowth += intervalGrowth;
+    }
 
     const bool fixpoint =
         equivalentValues(next, previousDense);
@@ -284,8 +371,26 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
     bool increasing = true;
     const u32_t widenDelay = Options::WidenDelay();
     std::unique_ptr<SVF::AbstractDomain> previous;
+    u32_t iterations = 0;
+    struct ProfileRun
+    {
+        const ICFGNode* head;
+        u32_t& iterations;
+        ~ProfileRun()
+        {
+            if (!loopProfileOn())
+                return;
+            std::lock_guard<std::mutex> guard(loopProfile().lock);
+            LoopProfile::Row& row = loopProfile().heads[head->getId()];
+            row.fun = head->getFun()->getName();
+            ++row.runs;
+            row.iterations += iterations;
+            row.maxIterations = std::max<std::uint64_t>(row.maxIterations, iterations);
+        }
+    } profileRun{cycle_head, iterations};
     for (u32_t iteration = 0;; ++iteration)
     {
+        ++iterations;
         if (mergeStatesFromPredecessors(cycle_head))
             handleICFGNode(cycle_head);
 

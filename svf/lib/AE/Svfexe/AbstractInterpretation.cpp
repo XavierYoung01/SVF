@@ -45,6 +45,7 @@
 
 using namespace SVF;
 using namespace SVFUtil;
+namespace SVF { void aeLoopProfileActivation(const FunObjVar* fun); }
 
 SVF::AddressSet AbstractInterpretation::blackHoleAddressSet() const
 {
@@ -917,6 +918,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         matched = entry;
         record = entry || requests >= 3;
     }
+    aeLoopProfileActivation(fun);
     CensusScope censusScope(fun, preCensusOn() && isRecursiveFun(fun), callContext());
     ActScope actScope(*this, fun, funEntry, caller == nullptr,
                       actEmptyOn() && isRecursiveFun(fun));
