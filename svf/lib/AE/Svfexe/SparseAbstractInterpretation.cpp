@@ -322,6 +322,7 @@ propagatedState(const State& source) const
         return bottomState();
     State result = topState();
     result.lifetimes() = source.lifetimes();
+    result.copyAllocationSizesFrom(source);
     return result;
 }
 

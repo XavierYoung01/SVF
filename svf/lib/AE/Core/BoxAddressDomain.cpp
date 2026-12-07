@@ -79,6 +79,7 @@ BoxAddressDomain::BoxAddressDomain(const BoxAddressDomain& other)
     : numerical_(cloneNumerical(*other.numerical_)),
       memoryLayout_(other.memoryLayout_), addresses_(other.addresses_),
       lifetimes_(other.lifetimes_),
+      allocationSizes_(other.allocationSizes_),
       trackInitialization_(other.trackInitialization_),
       numericalInitialization_(other.numericalInitialization_),
       addressInitialization_(other.addressInitialization_)
@@ -93,6 +94,7 @@ BoxAddressDomain& BoxAddressDomain::operator=(const BoxAddressDomain& other)
     memoryLayout_ = other.memoryLayout_;
     addresses_ = other.addresses_;
     lifetimes_ = other.lifetimes_;
+    allocationSizes_ = other.allocationSizes_;
     trackInitialization_ = other.trackInitialization_;
     numericalInitialization_ = other.numericalInitialization_;
     addressInitialization_ = other.addressInitialization_;
@@ -193,9 +195,95 @@ bool BoxAddressDomain::hasSameValue(Variable variable,
            addressSet(variable) == other.addressSet(variable);
 }
 
+const Interval* BoxAddressDomain::allocationSize(std::uint32_t base) const
+{
+    if (!allocationSizes_)
+        return nullptr;
+    const auto found = allocationSizes_->find(base);
+    return found == allocationSizes_->end() ? nullptr : &found->second;
+}
+
+void BoxAddressDomain::observeAllocationSize(std::uint32_t base, const Interval& size)
+{
+    const auto* previous = allocationSize(base);
+    if (previous && size.isSubsetOf(*previous))
+        return;
+    if (!allocationSizes_)
+        allocationSizes_ = std::make_shared<AllocationSizes>();
+    else if (!allocationSizes_.unique())
+        allocationSizes_ = std::make_shared<AllocationSizes>(*allocationSizes_);
+    auto [entry, inserted] = allocationSizes_->try_emplace(base, size);
+    if (!inserted)
+        entry->second.joinWith(size);
+}
+
+bool BoxAddressDomain::allocationSizesCoveredBy(const BoxAddressDomain& other) const
+{
+    if (!allocationSizes_ || allocationSizes_ == other.allocationSizes_)
+        return true;
+    for (const auto& [base, size] : *allocationSizes_)
+    {
+        const auto* bound = other.allocationSize(base);
+        if (!bound || !size.isSubsetOf(*bound))
+            return false;
+    }
+    return true;
+}
+
+bool BoxAddressDomain::sameAllocationSizes(const BoxAddressDomain& other) const
+{
+    if (allocationSizes_ == other.allocationSizes_)
+        return true;
+    return allocationSizes_ && other.allocationSizes_ &&
+           *allocationSizes_ == *other.allocationSizes_;
+}
+
+void BoxAddressDomain::combineAllocationSizes(const BoxAddressDomain& other, Combination operation)
+{
+    if (allocationSizes_ == other.allocationSizes_)
+        return;
+    const bool meet = operation == Combination::Meet;
+    if (!allocationSizes_ || !other.allocationSizes_)
+    {
+        if (meet || !allocationSizes_)
+            allocationSizes_ = meet ? nullptr : other.allocationSizes_;
+        return;
+    }
+    if (!meet && other.allocationSizesCoveredBy(*this))
+        return;
+    auto merged = std::make_shared<AllocationSizes>(*allocationSizes_);
+    if (meet)
+    {
+        for (auto it = merged->begin(); it != merged->end();)
+        {
+            const auto* incoming = other.allocationSize(it->first);
+            if (incoming)
+                it->second.meetWith(*incoming);
+            if (!incoming || it->second.isBottom())
+                it = merged->erase(it);
+            else
+                ++it;
+        }
+    }
+    else
+    {
+        for (const auto& [base, size] : *other.allocationSizes_)
+        {
+            auto [entry, inserted] = merged->try_emplace(base, size);
+            if (!inserted && operation == Combination::Widen)
+                entry->second.widenWith(size);
+            else if (!inserted)
+                entry->second.joinWith(size);
+        }
+    }
+    allocationSizes_ = merged->empty() ? nullptr : std::move(merged);
+}
+
 bool BoxAddressDomain::hasSameValues(const BoxAddressDomain& other) const
 {
     if (isBottomDomain() != other.isBottomDomain())
+        return false;
+    if (!sameAllocationSizes(other))
         return false;
     const auto check = [&](const BoxAddressDomain& source, bool compare)
     {
@@ -229,7 +317,7 @@ bool BoxAddressDomain::isIdenticalTo(const BoxAddressDomain& other) const
 {
     if (this == &other)
         return true;
-    if (trackInitialization_ != other.trackInitialization_)
+    if (trackInitialization_ != other.trackInitialization_ || !sameAllocationSizes(other))
         return false;
     const auto same = [](const AbstractDomain& left, const AbstractDomain& right)
     {

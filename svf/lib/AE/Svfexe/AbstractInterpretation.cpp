@@ -57,6 +57,10 @@ static const Option<bool> ComponentMemoSkipSharedCalls(
     "ae-component-memo-skip-shared-calls",
     "Recompute components containing a call to a function also called outside the component",
     false);
+static const Option<bool> ComponentMemoGEPOffsets(
+    "ae-component-memo-gep-offsets",
+    "Invalidate component memo hits when detector GEP offsets change",
+    true);
 
 SVF::AddressSet AbstractInterpretation::blackHoleAddressSet() const
 {
@@ -1212,6 +1216,10 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         for (const auto* node : visited)
             if (hasOutsideCalleeCaller(node, visited))
                 return false;
+    if (ComponentMemoGEPOffsets())
+        for (const auto& detector : detectors)
+            if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
+                input->gepOffsetRevision = overflow->gepOffsetRevision();
     const summary::Cache::Key key{head, activeCallContext_};
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
@@ -1221,6 +1229,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             input->hasDefinedValues == previous->second.hasDefinedValues &&
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
+            input->gepOffsetRevision == previous->second.gepOffsetRevision &&
             input->state.isSubsetOf(previous->second.state) == CheckResult::True &&
             previous->second.coversRoutes(*input);
     if (covered)
@@ -1618,6 +1627,7 @@ void AbstractInterpretation::updateStateOnAddr(const AddrStmt* addr)
         interval.meetWith(
             utils->getRangeLimitFromType(addr->getRHSVar()->getType()));
     updateValue(addr->getLHSVar(), interval, addresses, node);
+    recordAllocationSize(addr);
     if (addr->isHostedArgv())
         updateMemoryValue(locationOf(object), Interval::bottom(), hostedArgvStartupContents(), node);
     if (addr->isZeroInitialized())

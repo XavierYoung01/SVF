@@ -123,44 +123,14 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         hasUnknownSizeTarget = true;
                         continue;
                     }
-                    u32_t size = 0;
-                    u32_t lower = 0;
-                    bool knownSize = false;
                     const AddrStmt* allocation = nullptr;
-                    // like `int arr[10]` which has constant size before runtime
-                    if (svfir->getBaseObject(objId)->isConstantByteSize())
-                    {
-                        size = svfir->getBaseObject(objId)->getByteSizeOfObj();
-                        lower = size;
-                        knownSize = true;
-                    }
-                    else
-                    {
-                        // like `int len = ***; int arr[len]`, whose size can only be known in runtime
-                        const ICFGNode* addrNode = svfir->getBaseObject(objId)->getICFGNode();
-                        if (!addrNode)
-                        {
-                            hasUnknownSizeTarget = true;
-                            continue;
-                        }
-                        for (const SVFStmt* stmt2 : addrNode->getSVFStmts())
-                        {
-                            if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
-                            {
-                                const auto bounds = ae.getAllocaInstByteSize(addrStmt);
-                                size = bounds.upperBound;
-                                lower = bounds.lowerBound;
-                                knownSize = true;
-                                allocation = addrStmt;
-                            }
-                        }
-                    }
-
-                    if (!knownSize)
+                    const auto sizes = ae.getAllocationSizeAt(*svfir->getBaseObject(objId), node, allocation);
+                    if (!sizes)
                     {
                         hasUnknownSizeTarget = true;
                         continue;
                     }
+                    const auto [lower, size] = *sizes;
                     if (observer_)
                     {
                         const auto* field = SVFUtil::dyn_cast<GepObjVar>(object);
@@ -507,7 +477,8 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
                 // Once they exist, subsequent GEP sources leave them alone.
                 const Interval combined = SVF::add(found->second, offset);
                 for (const auto* target : gepTargets_)
-                    gepObjOffsetFromBase.try_emplace(target, combined);
+                    if (!hasGepObjOffsetFromBase(target))
+                        addToGepObjOffsetFromBase(target, combined);
                 filled = true;
             }
         }
@@ -569,7 +540,7 @@ void BufOverflowDetector::joinGepOffsets(const ICFGNode* node,
         const auto entry = oldOffsets.find(target);
         if (entry == oldOffsets.end())
         {
-            gepObjOffsetFromBase.try_emplace(target, next);
+            addToGepObjOffsetFromBase(target, next);
             continue;
         }
         if (next.isSubsetOf(entry->second))
@@ -592,7 +563,7 @@ void BufOverflowDetector::joinGepOffsets(const ICFGNode* node,
                             << target->getId() << '\t' << selfFeeding << '\t'
                             << entry->second.toString() << '\t' << next.toString() << '\t'
                             << joined.toString() << '\n';
-        gepObjOffsetFromBase.insert_or_assign(target, std::move(joined));
+        addToGepObjOffsetFromBase(target, joined);
     }
 }
 
@@ -682,35 +653,15 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Inter
                           svfir->getBaseObject(objId)->isBlackHoleObj()))
             continue;
         const AddrStmt* allocation = nullptr;
-        u32_t size = 0;
-        u32_t lower = 0;
-        // if the object is a constant size object, get the size directly
-        if (svfir->getBaseObject(objId)->isConstantByteSize())
+        const auto sizes = ae.getAllocationSizeAt(*svfir->getBaseObject(objId), node, allocation);
+        if (!sizes)
         {
-            size = svfir->getBaseObject(objId)->getByteSizeOfObj();
-            lower = size;
-        }
-        else
-        {
-            // if the object is not a constant size object, get the size from the addrStmt
-            const ICFGNode* addrNode = svfir->getBaseObject(objId)->getICFGNode();
-            if (!addrNode)
-            {
-                if (observer_)
-                    continue;
+            if (!observer_)
                 return false;
-            }
-            for (const SVFStmt* stmt2 : addrNode->getSVFStmts())
-            {
-                if (const AddrStmt* addrStmt = SVFUtil::dyn_cast<AddrStmt>(stmt2))
-                {
-                    allocation = addrStmt;
-                    const auto bounds = ae.getAllocaInstByteSize(addrStmt);
-                    size = bounds.upperBound;
-                    lower = bounds.lowerBound;
-                }
-            }
+            observer_({node, nullptr, value, count, nullptr, nullptr, Interval::top(), len});
+            continue;
         }
+        const auto [lower, size] = *sizes;
 
         if (observer_)
         {

@@ -316,6 +316,14 @@ public:
     bool hasSameValue(Variable variable, const BoxAddressDomain& other) const;
     /// Compare visible values, excluding lifetime and initialization alternatives.
     bool hasSameValues(const BoxAddressDomain& other) const;
+    /// Dynamic allocations are keyed by their base object. An absent entry
+    /// has no observed allocation on this path; a read treats it as unknown.
+    const Interval* allocationSize(std::uint32_t base) const;
+    void observeAllocationSize(std::uint32_t base, const Interval& size);
+    void copyAllocationSizesFrom(const BoxAddressDomain& source)
+    {
+        allocationSizes_ = source.allocationSizes_;
+    }
     /// Every facet is equivalent: numerical payload (including inactive
     /// payload under uninitialized guards), addresses, lifetimes and both
     /// initialization domains.
@@ -541,6 +549,7 @@ private:
             *this = product;
             return;
         }
+        combineAllocationSizes(product, Combination::Join);
         if (trackInitialization_)
         {
             combineInitialized(product, Combination::Join);
@@ -554,6 +563,8 @@ private:
     void meetDomain(const AbstractDomain& other) override
     {
         const BoxAddressDomain& product = requireProduct(other);
+        if (!isBottomDomain() && !product.isBottomDomain())
+            combineAllocationSizes(product, Combination::Meet);
         if (trackInitialization_)
         {
             combineInitialized(product, Combination::Meet);
@@ -581,6 +592,7 @@ private:
             *this = product;
             return;
         }
+        combineAllocationSizes(product, Combination::Widen);
         if (trackInitialization_)
         {
             combineInitialized(product, Combination::Widen);
@@ -623,7 +635,7 @@ private:
         // conservatively project it as Address Top. Likewise, absent lifetime
         // facts impose no release constraint. This is the canonical
         // unconstrained flow state used by dense and sparse AE.
-        return numerical_->isTop() && addresses_.isTop() &&
+        return numerical_->isTop() && addresses_.isTop() && !allocationSizes_ &&
                lifetimes_.isBottom() &&
                (!trackInitialization_ || (numericalInitialization_.isTop() &&
                                           addressInitialization_.isTop()));
@@ -632,10 +644,12 @@ private:
     bool leqDomain(const AbstractDomain& other) const override
     {
         const BoxAddressDomain& product = requireProduct(other);
-        if (isBottomDomain() || product.isTopDomain())
+        if (isBottomDomain())
             return true;
-        if (product.isBottomDomain())
+        if (product.isBottomDomain() || !allocationSizesCoveredBy(product))
             return false;
+        if (product.isTopDomain())
+            return true;
         if (trackInitialization_)
             return initializedSubsetOf(product);
         return numerical_->isSubsetOf(*product.numerical_) == CheckResult::True &&
@@ -676,6 +690,11 @@ private:
     AddressDomain addresses_;
     LifetimeDomain lifetimes_;
     enum class Combination { Join, Meet, Widen };
+    using AllocationSizes = std::map<std::uint32_t, Interval>;
+    std::shared_ptr<AllocationSizes> allocationSizes_;
+    bool allocationSizesCoveredBy(const BoxAddressDomain& other) const;
+    bool sameAllocationSizes(const BoxAddressDomain& other) const;
+    void combineAllocationSizes(const BoxAddressDomain& other, Combination operation);
     void combineInitialized(const BoxAddressDomain& other, Combination operation);
     bool initializedSubsetOf(const BoxAddressDomain& other) const;
     bool trackInitialization_ = false;

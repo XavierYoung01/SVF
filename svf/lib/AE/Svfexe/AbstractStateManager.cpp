@@ -366,6 +366,75 @@ AbstractInterpretation::getAllocaInstByteSize(const AddrStmt* address)
     return {static_cast<u32_t>(std::min(lower, upper)), static_cast<u32_t>(upper)};
 }
 
+static const Option<bool> AllocationSizeState(
+    "ae-allocation-size-state",
+    "Carry allocation extents in the current Box state for memory access checks",
+    true);
+
+void AbstractInterpretation::recordAllocationSize(const AddrStmt* address)
+{
+    if (!AllocationSizeState())
+        return;
+    const auto* base = SVFUtil::dyn_cast<BaseObjVar>(address->getRHSVar());
+    if (!base || base->isConstantByteSize() || base->isBlackHoleObj() || base->isFunction())
+        return;
+    const auto* node = address->getICFGNode();
+    const Interval unknown(Bound::finite(Rational(0)), Bound::plusInfinity());
+    Interval result = unknown;
+    if (address->isHostedArgv())
+    {
+        const auto bounds = getAllocaInstByteSize(address);
+        const auto max = std::numeric_limits<u32_t>::max();
+        result = Interval(Bound::finite(Rational(bounds.lowerBound)),
+                          bounds.upperBound == max ? Bound::plusInfinity() :
+                          Bound::finite(Rational(bounds.upperBound)));
+    }
+    else if (!address->getArrSize().empty())
+    {
+        result = Interval::singleton(Rational(1));
+        for (const auto* factor : address->getArrSize())
+        {
+            const auto* type = SVFUtil::dyn_cast<SVFIntegerType>(factor->getType());
+            const auto value = getInterval(factor, node);
+            const Interval bytes = !type || value.isBottom() ? unknown :
+                wrapIntegerInterval(value, type->getBitWidth(), false);
+            result = multiply(result, bytes);
+        }
+    }
+    ensureState(node).observeAllocationSize(base->getId(), result);
+}
+
+std::optional<AbstractInterpretation::AllocationSizeBounds>
+AbstractInterpretation::getAllocationSizeAt(
+    const BaseObjVar& base, const ICFGNode* access, const AddrStmt*& allocation)
+{
+    allocation = nullptr;
+    if (base.isConstantByteSize())
+    {
+        const auto size = base.getByteSizeOfObj();
+        return AllocationSizeBounds{size, size};
+    }
+    if (const auto* origin = base.getICFGNode())
+        for (const auto* stmt : origin->getSVFStmts())
+            if (const auto* addr = SVFUtil::dyn_cast<AddrStmt>(stmt);
+                    addr && (!AllocationSizeState() || addr->getRHSVar() == &base))
+                allocation = addr;
+    if (!AllocationSizeState())
+        return allocation ? std::optional{getAllocaInstByteSize(allocation)} : std::nullopt;
+    const auto* size = state(access).allocationSize(base.getId());
+    if (!size)
+        return std::nullopt;
+    const auto clamp = [](const Bound& endpoint)
+    {
+        constexpr auto max = std::numeric_limits<u32_t>::max();
+        if (endpoint.isPlusInfinity() ||
+                (endpoint.isFinite() && endpoint.value() >= Rational(max)))
+            return max;
+        return static_cast<u32_t>(std::max<s64_t>(0, finiteEndpoint(endpoint, 0)));
+    };
+    return AllocationSizeBounds{clamp(size->lower()), clamp(size->upper())};
+}
+
 SVF::Interval AbstractInterpretation::unknownInterval(const SVFVar* var) const
 {
     // The upstream Box interpreter uses mathematical intervals for unknown

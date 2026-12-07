@@ -696,14 +696,11 @@ std::optional<s64_t> AbsExtAPI::checkedStrlenCap(const ValVar* value, const ICFG
         else if (target != object)
             return std::nullopt;
 
-        u32_t extent = 0;
-        if (object->isConstantByteSize())
-            extent = object->getByteSizeOfObj();
-        else if (const auto* allocationNode = object->getICFGNode())
-            for (const auto* stmt : allocationNode->getSVFStmts())
-                if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(stmt);
-                        address && address->getRHSVar() == object && !address->isHostedArgv())
-                    extent = ae->getAllocaInstByteSize(address).lowerBound;
+        const AddrStmt* allocation = nullptr;
+        const auto size = ae->getAllocationSizeAt(*object, node, allocation);
+        if (!size || (allocation && allocation->isHostedArgv()))
+            return std::nullopt;
+        const auto extent = size->lowerBound;
 
         const s64_t available = static_cast<s64_t>(extent) - offset - 1;
         if (available < 0 || scannedLength.upper().value() > Rational(available))

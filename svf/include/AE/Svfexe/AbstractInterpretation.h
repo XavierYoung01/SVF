@@ -268,6 +268,8 @@ public:
     };
 
     AllocationSizeBounds getAllocaInstByteSize(const AddrStmt* addr);
+    std::optional<AllocationSizeBounds> getAllocationSizeAt(
+        const BaseObjVar& base, const ICFGNode* access, const AddrStmt*& allocation);
     /// Value of an unmodelled input (external result, root argument,
     /// unresolved call): its machine type range for integers, else Top.
     SVF::Interval unknownInterval(const SVFVar* var) const;
@@ -415,6 +417,7 @@ protected:
         NodeBS memorySupport;
         bool hasDefinedValues;
         ComponentRoutes routes{};
+        std::uint64_t gepOffsetRevision = 0;
         bool coversRoutes(const ComponentInput& current) const;
     };
     /// Exact equality for summary-cache inputs: every facet of the state,
@@ -441,6 +444,7 @@ protected:
             return left.hasDefinedValues == right.hasDefinedValues &&
                    left.definedValues == right.definedValues &&
                    left.memorySupport == right.memorySupport &&
+                   left.gepOffsetRevision == right.gepOffsetRevision &&
                    left.state.isIdenticalTo(right.state) && left.routes == right.routes;
         }
         static std::size_t retentionCost(const ComponentInput& value)
@@ -474,6 +478,7 @@ protected:
     virtual void handleSVFStatement(const SVFStmt* stmt);
 
     void updateStateOnAddr(const AddrStmt* addr);
+    void recordAllocationSize(const AddrStmt* addr);
 
     void updateStateOnBinary(const BinaryOPStmt* binary);
 
