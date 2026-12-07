@@ -575,6 +575,15 @@ protected:
                 ComponentInputEqual> inputs{"memo-inputs", 40};
         summary::JournaledMap<Map<const ICFGNode*, ComponentContext>> lastContexts{"memo-contexts", 10};
     } componentMemo_;
+    struct ComponentMemoCheck
+    {
+        std::size_t hits = 0;
+        std::size_t outcomes = 0;
+        std::size_t states = 0;
+        std::size_t inventory = 0;
+        std::map<std::string, std::size_t> changedCells;
+    };
+    std::map<const ICFGNode*, ComponentMemoCheck> componentMemoChecks_;
     ComponentContext activeCallContext_;
     summary::JournaledMap<Map<const ICFGNode*, NodeBS>> definedValues_{"defined", 20};
 

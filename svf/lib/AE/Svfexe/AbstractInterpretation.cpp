@@ -45,6 +45,11 @@
 using namespace SVF;
 using namespace SVFUtil;
 
+static const Option<bool> ComponentMemoCheckOption(
+    "ae-component-memo-check",
+    "Reexecute component memo hits and count changed states and query outcomes",
+    false);
+
 SVF::AddressSet AbstractInterpretation::blackHoleAddressSet() const
 {
     const auto* object = SVFUtil::dyn_cast<ObjVar>(
@@ -276,10 +281,36 @@ void AbstractInterpretation::analyse()
     // journaled tables, so they run without the cache.
     static unsigned pass = 0;
     const std::string label = std::to_string(++pass);
-    componentMemo_.activations.beginPass(Options::AESparsity() == AESparsity::Sparse &&
+    componentMemoChecks_.clear();
+    componentMemo_.activations.beginPass(!ComponentMemoCheckOption() &&
+                                    Options::AESparsity() == AESparsity::Sparse &&
                                     !RelationalOptions::Integrated() &&
                                     RelationalOptions::Demand().empty());
     analyzeFromAllProgEntries();
+    if (ComponentMemoCheckOption())
+    {
+        std::size_t hits = 0, states = 0, outcomes = 0, inventory = 0;
+        for (const auto& [head, check] : componentMemoChecks_)
+        {
+            hits += check.hits;
+            states += check.states;
+            outcomes += check.outcomes;
+            inventory += check.inventory;
+            if (!check.states && !check.outcomes && !check.inventory)
+                continue;
+            SVFUtil::outs() << "AE_COMPONENT_MEMO_HEAD pass=" << label
+                            << " head=" << head->getId() << " function=" << head->getFun()->getName()
+                            << " hits=" << check.hits << " states=" << check.states
+                            << " outcomes=" << check.outcomes << " inventory=" << check.inventory;
+            for (const auto& [table, count] : check.changedCells)
+                SVFUtil::outs() << ' ' << table << '=' << count;
+            SVFUtil::outs() << '\n';
+        }
+        SVFUtil::outs() << "AE_COMPONENT_MEMO_CHECK pass=" << label
+                        << " heads=" << componentMemoChecks_.size() << " hits=" << hits
+                        << " states=" << states << " outcomes=" << outcomes
+                        << " inventory=" << inventory << '\n';
+    }
     componentMemo_.activations.endPass(label.c_str());
 }
 
@@ -988,13 +1019,36 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         const ICFGWTOComp* comp = worklist.pop();
 
         bool inputInstalled = false;
-        if (!isInputCoveredByPreIteration(comp, inputInstalled))
+        const bool covered = isInputCoveredByPreIteration(comp, inputInstalled);
+        const bool checking = covered && ComponentMemoCheckOption();
+        if (!covered || checking)
         {
+            const auto generation = checking ? summaryGeneration() : 0;
+            auto& journal = summary::Journal::get();
+            if (checking)
+                journal.push(true);
             handleWTOComponent(comp, caller, inputInstalled);
             const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
             const ICFGNode* head = singleton ? singleton->getICFGNode()
                                    : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
             componentMemo_.lastContexts.insert_or_assign(head, activeCallContext_);
+            if (checking)
+            {
+                auto& counts = componentMemoChecks_[head];
+                ++counts.hits;
+                bool stateChanged = false;
+                for (const auto& [table, count] : journal.changedCells())
+                {
+                    const std::string name = table;
+                    counts.changedCells[name] += count;
+                    stateChanged |= name == "trace" || name == "memory-support" ||
+                                    name == "defined" || name == "pack-values";
+                }
+                counts.states += stateChanged;
+                counts.outcomes += journal.outcomeChanged();
+                counts.inventory += generation != summaryGeneration();
+                journal.pop(false);
+            }
         }
         else
             componentCovered(comp);
@@ -1103,13 +1157,14 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     const summary::Cache::Key key{head, activeCallContext_};
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
-    if (previous != componentMemo_.inputs.end() &&
+    const bool covered = previous != componentMemo_.inputs.end() &&
             lastContexts.find(head) != lastContexts.end() &&
             lastContexts.at(head) == activeCallContext_ &&
             input->hasDefinedValues == previous->second.hasDefinedValues &&
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
-            input->state.isSubsetOf(previous->second.state) == CheckResult::True)
+            input->state.isSubsetOf(previous->second.state) == CheckResult::True;
+    if (covered)
         return true;
     if (mergedState)
     {

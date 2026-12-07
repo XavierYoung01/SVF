@@ -47,14 +47,28 @@ std::unique_ptr<Entry> Journal::pop(bool capture)
     {
         Frame& outer = frames_[top - 1];
         outer.poisoned |= frame.poisoned;
+        outer.newOutcome |= frame.newOutcome;
         for (auto& effect : frame.effects)
             outer.effects.push_back(std::move(effect));
         for (const auto& [fun, count] : frame.activations)
             outer.activations[fun] += count;
     }
+    checks_ -= frame.checking;
     frames_.pop_back();
     recording_ = !frames_.empty();
     return entry;
+}
+
+std::vector<std::pair<const char*, std::size_t>> Journal::changedCells() const
+{
+    std::vector<std::pair<const char*, std::size_t>> changes;
+    for (const auto* table : frames_.back().touched)
+    {
+        const auto count = table->changedCells(level());
+        if (count)
+            changes.emplace_back(table->name(), count);
+    }
+    return changes;
 }
 
 std::size_t Cache::KeyHash::operator()(const Key& key) const

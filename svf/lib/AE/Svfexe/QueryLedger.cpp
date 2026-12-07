@@ -82,6 +82,8 @@ void QueryLedger::visit(const ICFGNode* node, const SVFStmt* stmt, const char* k
         QueryLedger::instance().visit(node, stmt, kind);
     }, 'v', node, stmt, kind);
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
+    if (summary::Journal::recording() && !queries_.count(key))
+        summary::Journal::noteOutcomeChange();
     firstPass_.emplace(key, pass_);
     auto& pass = passOf_[key];
     if (pass != pass_ && resettable_.count(key))
@@ -109,6 +111,12 @@ void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* k
     if (first != firstPass_.end() && first->second < pass_ &&
             !resettable_.count(key))
         return;
+    if (summary::Journal::recording())
+    {
+        const auto previous = queries_.find(key);
+        if (previous == queries_.end() || !previous->second)
+            summary::Journal::noteOutcomeChange();
+    }
     firstPass_.emplace(key, pass_);
     passOf_[key] = pass_;
     queries_[key] = true;
