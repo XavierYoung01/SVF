@@ -87,8 +87,10 @@ int main(int argc, char** argv)
         ae.setPackingSource(packingSource);
     }
     ae.runOnModule();
-    // Under overlays the engine records these queries during the analysis.
-    if (RelationalOptions::ReachErrorQueries() && !ae.ovlRecordsReachError())
+    // Under overlays the engine records the alarms during the analysis (they
+    // accumulate over activations); this loop still visits every error call,
+    // so an unreached one gets its Safe row, and reads no state.
+    if (RelationalOptions::ReachErrorQueries())
     {
         // SV-COMP style assertions: a call to an error function is an "assert"
         // query, Safe when the analysis gives the call no reachable state.
@@ -100,7 +102,7 @@ int main(int argc, char** argv)
                     if (name != "reach_error" && name != "__VERIFIER_error" && name != "__assert_fail")
                         continue;
                     QueryLedger::instance().visit(call, nullptr, "assert");
-                    if (ae.hasAbsState(call) && !ae.getAbstractState(call).isBottom())
+                    if (!ae.ovlRecordsReachError() && ae.hasAbsState(call) && !ae.getAbstractState(call).isBottom())
                         QueryLedger::instance().alarm(call, nullptr, "assert");
                 }
     }
