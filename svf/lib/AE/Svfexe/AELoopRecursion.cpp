@@ -220,8 +220,8 @@ void AbstractInterpretation::widenGrowingAddresses(const State& previous, State&
         for (NodeID id : bases)
         {
             const auto* base = svfir->getBaseObject(id);
-            const auto fields = std::min(base->getMaxFieldOffsetLimit(), Options::MaxFieldLimit());
-            for (u32_t field = 0; field < fields; ++field)
+            const auto lastField = std::min(base->getMaxFieldOffsetLimit() - 1, Options::MaxFieldLimit());
+            for (u64_t field = 0; field <= lastField; ++field)
                 addresses.insert(locationOf(svfir->getObjVar(svfir->getGepObjVar(base, field))));
         }
         if (addresses.size() != before)
@@ -243,13 +243,6 @@ bool AbstractInterpretation::narrowCycleState(
     const State& previousDense = static_cast<const State&>(previous);
     const State& currentDense = static_cast<const State&>(current);
     const bool allFacets = RelationalOptions::WidenLoopValues();
-    if (allFacets && currentDense.isSubsetOf(previousDense) != CheckResult::True)
-    {
-        // A newly materialized field or lifetime can appear during replay.
-        // Widen it before deciding that the cycle has stabilized.
-        AbstractInterpretation::widenCycleState(previous, current, cycle);
-        return false;
-    }
     State next = previousDense;
     const auto variables = allFacets ? previousDense.numerical().supportVariables()
                                      : previousDense.initializedVariables();
@@ -325,6 +318,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
     }
 
     bool increasing = true;
+    bool widenOnReplay = false;
     const u32_t widenDelay = Options::WidenDelay();
     LoopAddressGrowth growth;
     struct RestoreGrowth
@@ -351,10 +345,17 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         }
         else
         {
-            if (narrowCycleState(*previous, *current, cycle))
+            // Switch the entire product back to widening if replay grows any
+            // Box facet. Virtual dispatch also widens the relational packs.
+            if (RelationalOptions::WidenLoopValues() && !widenOnReplay)
+                widenOnReplay = current->isSubsetOf(*previous) != CheckResult::True;
+            const bool stable = widenOnReplay ? widenCycleState(*previous, *current, cycle)
+                                             : narrowCycleState(*previous, *current, cycle);
+            if (stable)
             {
                 if (std::getenv("AE_LOOP_PROFILE"))
                     SVFUtil::outs() << "AE_LOOP_PROFILE head=" << cycle_head->getId()
+                                    << " function=" << cycle_head->getFun()->getName()
                                     << " iterations=" << iteration + 1
                                     << " widened=" << growth.widened << '\n';
                 break;
