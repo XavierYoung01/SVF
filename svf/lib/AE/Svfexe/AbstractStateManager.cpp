@@ -1293,7 +1293,9 @@ void AbstractInterpretation::s1Report() const
     for (const auto& item : *svfir)
     {
         const auto* field = SVFUtil::dyn_cast<GepObjVar>(item.second);
-        if (!field)
+        // A field the layout never held was never read or written; counting
+        // only layout fields still covers every field a read could see.
+        if (!field || !adapter_.memoryLayout().contains(adapter_.location(*field)))
             continue;
         const auto found = s1Marks_.find(field->getBaseNode());
         const bool afterBase = found != s1Marks_.end() && !found->second.fields.test(item.first);
