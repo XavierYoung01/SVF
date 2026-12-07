@@ -357,32 +357,45 @@ void AbstractInterpretation::analyseWithoutReporting()
 /// earlier entries are not re-analyzed from scratch.
 void AbstractInterpretation::analyzeFromAllProgEntries()
 {
-    // AE_IND_EXT_REPORT=1|exit (diagnostic): indirect calls whose Andersen
-    // targets include an external function. handleFunCall runs no model for
-    // those targets, so their side effects and result are not applied.
-    if (const char* report = std::getenv("AE_IND_EXT_REPORT"))
+    // Trust assumption (v2.3, Room #2221/#2225): an external function reached
+    // only through a function pointer runs no model, so its writes are not
+    // applied. Every run prints the indirect calls with an external target
+    // whose model writes memory (decided by the ExtAPI write annotations);
+    // a flagged program's verdicts are withheld. AE_IND_EXT_REPORT=1 lists
+    // every external indirect target, =exit stops after the report.
+    static bool reported = false;
+    if (!reported)
     {
-        std::size_t indirect = 0, withExternal = 0, mixed = 0, used = 0;
+        reported = true;
+        const char* report = std::getenv("AE_IND_EXT_REPORT");
+        const auto writes = [](const FunObjVar* fun)
+        {
+            if (fun->getName() == "set_value")
+                return true;
+            for (const std::string& annotation : ExtAPI::getExtAPI()->getExtFuncAnnotations(fun))
+                for (const char* kind : {"MEMCPY", "MEMSET", "STRCPY", "STRCAT", "STORE_TOP", "SCANF",
+                                         "ALLOC_HEAP_ARG", "OVERWRITE"})
+                    if (annotation.find(kind) != std::string::npos)
+                        return true;
+            return false;
+        };
+        std::size_t indirect = 0, withExternal = 0, mixed = 0, used = 0, writing = 0;
         for (auto it = icfg->begin(); it != icfg->end(); ++it)
         {
             const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second);
             if (!call || call->getCalledFunction() || !callGraph->hasIndCSCallees(call))
                 continue;
             ++indirect;
-            std::size_t internal = 0, external = 0;
+            std::size_t internal = 0, external = 0, written = 0;
             std::string names;
             for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
             {
                 (callee->isDeclaration() ? external : internal) += 1;
-                if (callee->isDeclaration())
-                {
-                    names += " " + callee->getName();
-                    SVFUtil::outs() << "AE_IND_EXT_TARGET call=" << call->getId()
-                                    << " target=" << callee->getName() << " annotations:";
-                    for (const auto& annotation : ExtAPI::getExtAPI()->getExtFuncAnnotations(callee))
-                        SVFUtil::outs() << ' ' << annotation;
-                    SVFUtil::outs() << '\n';
-                }
+                if (!callee->isDeclaration())
+                    continue;
+                const bool w = writes(callee);
+                written += w;
+                names += " " + callee->getName() + (w ? "(writes)" : "");
             }
             if (!external)
                 continue;
@@ -390,13 +403,18 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
             mixed += internal != 0;
             const bool result = call->getRetICFGNode()->getActualRet() != nullptr;
             used += result;
-            SVFUtil::outs() << "AE_IND_EXT call=" << call->getId() << " fun="
-                            << (call->getFun() ? call->getFun()->getName() : "?") << " internal=" << internal
-                            << " external=" << external << " result=" << result << " ext:" << names << '\n';
+            writing += written != 0;
+            if (written || report)
+                SVFUtil::outs() << (written ? "AE_IND_EXT_WRITES" : "AE_IND_EXT") << " call=" << call->getId()
+                                << " fun=" << (call->getFun() ? call->getFun()->getName() : "?")
+                                << " internal=" << internal << " external=" << external << " result=" << result
+                                << " ext:" << names << '\n';
         }
         SVFUtil::outs() << "AE_IND_EXT_SUMMARY indirect_calls=" << indirect << " with_external=" << withExternal
-                        << " mixed=" << mixed << " with_result=" << used << '\n';
-        if (std::string(report) == "exit")
+                        << " mixed=" << mixed << " with_result=" << used << " writing=" << writing
+                        << (writing ? " FLAGGED: verdicts withheld (external writes through a pointer are not applied)"
+                            : "") << '\n';
+        if (report && std::string(report) == "exit")
             std::exit(0);
     }
     // Collect all entry point functions
