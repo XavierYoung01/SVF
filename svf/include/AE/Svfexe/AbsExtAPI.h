@@ -97,7 +97,7 @@ public:
      * @param call Pointer to the call ICFG node.
      */
     void handleExtAPI(const CallICFGNode* call);
-    void includeNullableReturn(const FunObjVar* fun, AddressSet& addresses) const;
+    void refinePointerReturn(const FunObjVar* fun, AddressSet& addresses) const;
     static ExtAPIType classifyMemoryTransfer(const FunObjVar* fun);
 
     // --- Shared primitives used by string/memory handlers ---

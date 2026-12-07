@@ -1356,7 +1356,8 @@ void LLVMModuleSet::buildFunToFunMap()
     }
     // A sole annotation containing OVERWRITE keeps these cloned bodies
     // classified as ordinary functions by both is_ext implementations.
-    if (RelationalOptions::NullableExternalReturns())
+    if (RelationalOptions::NullableExternalReturns() ||
+            RelationalOptions::SearchInteriorReturns())
         for (const Function* clone : clonedFuncs)
             if (!clone->isDeclaration())
                 newFun2AnnoMap[clone->getName().str()] = {"OVERWRITE_EXTAPI_BODY"};

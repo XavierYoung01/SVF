@@ -31,6 +31,9 @@ const Option<bool> RelationalOptions::LibcValueModels(
 const Option<bool> RelationalOptions::NullableExternalReturns(
     "ae-nullable-external-returns",
     "Include NULL in nullable library returns and refine NULL comparisons", true);
+const Option<bool> RelationalOptions::SearchInteriorReturns(
+    "ae-search-interior-returns",
+    "Allow unknown interior addresses in library search and tokenizer returns", true);
 const Option<bool> RelationalOptions::HostedArgv(
     "ae-hosted-argv", "Model the hosted main argument vector and its extent", false);
 const Option<bool> RelationalOptions::GetoptBounds(

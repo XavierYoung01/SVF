@@ -91,6 +91,15 @@ bool mayReturnNull(std::string_view name)
     return nullable.count(name) != 0;
 }
 
+bool mayReturnSearchInterior(std::string_view name)
+{
+    static const std::unordered_set<std::string_view> searches = {
+        "index", "memchr", "rindex", "strcasestr", "strchr", "strpbrk",
+        "strrchr", "strsep", "strstr", "strtok", "strtok_r",
+    };
+    return searches.count(name) != 0;
+}
+
 SVF::Interval integerInterval(s64_t value)
 {
     return SVF::Interval::singleton(SVF::Rational(value));
@@ -561,18 +570,23 @@ void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
             handleStrcat(call);
     }
     const SVFVar* ret = call->getRetICFGNode()->getActualRet();
-    if (RelationalOptions::NullableExternalReturns() && ret && ret->isPointer() &&
-            mayReturnNull(externalName(fun)))
+    if (ret && ret->isPointer() &&
+            ((RelationalOptions::NullableExternalReturns() && mayReturnNull(externalName(fun))) ||
+             (RelationalOptions::SearchInteriorReturns() && mayReturnSearchInterior(externalName(fun)))))
     {
         AddressSet addresses = ae->getAddressSet(ret, call);
-        includeNullableReturn(fun, addresses);
+        refinePointerReturn(fun, addresses);
         ae->updateAddressSet(ret, addresses, call);
     }
 }
 
-void AbsExtAPI::includeNullableReturn(const FunObjVar* fun, AddressSet& addresses) const
+void AbsExtAPI::refinePointerReturn(const FunObjVar* fun, AddressSet& addresses) const
 {
     const auto name = externalName(fun);
+    // Preserve the argument alias, but do not interpret it as an exact
+    // return offset. A search can return any matching interior address.
+    if (RelationalOptions::SearchInteriorReturns() && mayReturnSearchInterior(name))
+        addresses.joinWith(ae->blackHoleAddressSet());
     if (!RelationalOptions::NullableExternalReturns() || !mayReturnNull(name))
         return;
     const AddressSet nullAddress = AddressSet::singleton(Location::null());

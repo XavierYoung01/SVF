@@ -1486,7 +1486,7 @@ void AbstractInterpretation::updateStateOnRet(const RetPE* retPE)
     const FunObjVar* callee = retPE->getFunExitICFGNode()->getFun();
     if (retPE->getLHSVar()->isPointer() &&
             ExtAPI::getExtAPI()->hasExtFuncAnnotation(callee, "OVERWRITE_EXTAPI_BODY"))
-        utils->includeNullableReturn(callee, addresses);
+        utils->refinePointerReturn(callee, addresses);
     updateValue(retPE->getLHSVar(),
                 getInterval(retPE->getRHSVar(), node),
                 addresses, node);
