@@ -265,6 +265,7 @@ public:
     void weakenExternalPointees(const ValVar* pointer, const ICFGNode* node);
     std::size_t externalWritesToAllCells_ = 0;
     std::size_t externalWritesUnknownTarget_ = 0;
+    std::size_t byteCopyUnknownTarget_ = 0;
     /// Weakly set to Top every object reachable from pointer (Andersen closure).
     void weakenReachableMemory(const ValVar* pointer, const ICFGNode* node);
     /// Weakly set to Top every cell of the global object with this name.

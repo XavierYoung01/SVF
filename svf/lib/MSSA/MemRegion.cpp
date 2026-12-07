@@ -646,6 +646,27 @@ const NodeBS& MRGenerator::externalWriteTargets(const CallICFGNode* cs)
         return cached->second;
     NodeBS& targets = externalWriteTargets_[cs];
     PAG* pag = pta->getPAG();
+    const auto addAllObjects = [&]()
+    {
+        for (auto it = pag->begin(); it != pag->end(); ++it)
+            if (SVFUtil::isa<ObjVar>(it->second) && !pag->isNullOrBlkObj(it->first))
+                targets.set(it->first);
+    };
+    // memcpy, memset, strcpy and strcat write every cell when the
+    // destination is unknown (AE weakenByteCopyDestination; Room #2294).
+    if (const FunObjVar* callee = cs->getCalledFunction())
+    {
+        bool byteCopy = false;
+        for (const std::string& annotation : ExtAPI::getExtAPI()->getExtFuncAnnotations(callee))
+            for (const char* model : {"MEMCPY", "MEMSET", "STRCPY", "STRCAT"})
+                byteCopy |= annotation.find(model) != std::string::npos;
+        if (byteCopy && cs->arg_size() > 0)
+        {
+            const auto& points = pta->getPts(cs->getArgument(0)->getId());
+            if (points.empty() || pta->containBlackHoleNode(points))
+                addAllObjects();
+        }
+    }
     const auto addObject = [&](NodeID id)
     {
         if (pag->isNullOrBlkObj(id) || !pag->getGNode(id) || !SVFUtil::isa<ObjVar>(pag->getGNode(id)))
@@ -664,9 +685,7 @@ const NodeBS& MRGenerator::externalWriteTargets(const CallICFGNode* cs)
         if (pta->containBlackHoleNode(pta->getPts(arg)))
         {
             // The AE writes every cell for an unknown target (Room #2280 R1).
-            for (auto it = pag->begin(); it != pag->end(); ++it)
-                if (SVFUtil::isa<ObjVar>(it->second))
-                    addObject(it->first);
+            addAllObjects();
             continue;
         }
         for (NodeID id : pta->getPts(arg))

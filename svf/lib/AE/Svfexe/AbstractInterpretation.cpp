@@ -558,7 +558,8 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         handleFunction(funEntry, nullptr);
     }
     SVFUtil::outs() << "AE_EXT_WRITE_FALLBACK unknown_target=" << externalWritesUnknownTarget_
-                    << " all_cells=" << externalWritesToAllCells_ << '\n';
+                    << " all_cells=" << externalWritesToAllCells_
+                    << " bytecopy=" << byteCopyUnknownTarget_ << '\n';
 }
 
 /// Given a cmp operand, walk its SSA def edge to find the LoadStmt that
