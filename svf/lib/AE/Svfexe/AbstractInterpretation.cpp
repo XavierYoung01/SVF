@@ -38,6 +38,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <set>
 #include <utility>
@@ -367,6 +368,91 @@ void AbstractInterpretation::analyseWithoutReporting()
 /// Analyze the entry functions selected by collectProgEntryFuns().
 /// Abstract state is shared across entry points so that functions analyzed from
 /// earlier entries are not re-analyzed from scratch.
+void AbstractInterpretation::printExternalWriteCensus()
+{
+    // Census of direct calls to externals without a write model (Room
+    // #2253/#2260): which pointer arguments are written and under which rule,
+    // which are exempt and why, and which point to memory holding pointers.
+    auto* pta = preAnalysis->getPointerAnalysis();
+    const auto holdsPointers = [&](const SVFVar* arg)
+    {
+        for (NodeID id : pta->getPts(arg->getId()))
+        {
+            if (svfir->isNullOrBlkObj(id) || !svfir->getObjVar(id))
+                continue;
+            const BaseObjVar* base = svfir->getBaseObject(id);
+            const SVFType* type = base->getType();
+            if (!type)
+                continue;
+            if (type->isPointerTy())
+                return true;
+            for (const SVFType* element : type->getTypeInfo()->getFlattenElementTypes())
+                if (element && element->isPointerTy())
+                    return true;
+        }
+        return false;
+    };
+    static const char* ruleNames[] = {"whole", "bounded", "nested", "exempt-annotation",
+                                      "exempt-readonly", "exempt-list"
+                                     };
+    struct CalleeCensus
+    {
+        std::string kind;
+        std::size_t calls = 0;
+        std::map<u32_t, std::string> rules;
+        std::set<u32_t> multiLevel;
+    };
+    std::map<std::string, CalleeCensus> callees;
+    std::size_t calls = 0, ruleCount[6] = {}, multiLevel = 0, globalModel = 0, globalUnmodelled = 0;
+    for (auto it = icfg->begin(); it != icfg->end(); ++it)
+    {
+        const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second);
+        const FunObjVar* callee = call ? call->getCalledFunction() : nullptr;
+        const auto kind = ExtAPI::getExtAPI()->externalWriteKind(callee);
+        if (kind == ExtAPI::NoExternalWrite)
+            continue;
+        const auto writes = ExtAPI::getExtAPI()->externalArgWrites(call);
+        const bool globals = !ExtAPI::getExtAPI()->externalGlobalWrites(callee).empty();
+        const bool unmodelledGlobals = ExtAPI::getExtAPI()->writesUnmodelledGlobals(callee);
+        if (writes.empty() && !globals && !unmodelledGlobals)
+            continue;
+        ++calls;
+        globalModel += globals;
+        globalUnmodelled += unmodelledGlobals;
+        CalleeCensus& entry = callees[ExtAPI::externalBaseName(callee->getName())];
+        entry.kind = kind == ExtAPI::ExternalBody ? "body" : "decl";
+        ++entry.calls;
+        for (const ExternalArgWrite& write : writes)
+        {
+            ++ruleCount[write.rule];
+            entry.rules[write.arg] = ruleNames[write.rule];
+            if (write.rule <= ExternalArgWrite::Nested && holdsPointers(call->getArgument(write.arg)))
+            {
+                ++multiLevel;
+                entry.multiLevel.insert(write.arg);
+            }
+        }
+    }
+    for (const auto& [name, entry] : callees)
+    {
+        SVFUtil::outs() << "AE_EXT_WRITE callee=" << name << " kind=" << entry.kind << " calls=" << entry.calls << " args:";
+        for (const auto& [arg, rule] : entry.rules)
+            SVFUtil::outs() << ' ' << arg << '=' << rule << (entry.multiLevel.count(arg) ? "(holds-pointers)" : "");
+        SVFUtil::outs() << '\n';
+    }
+    SVFUtil::outs() << "AE_EXT_WRITE_SUMMARY flag=" << (Options::ExtUnmodelledWrites() ? "on" : "off")
+                    << " calls=" << calls << " callees=" << callees.size()
+                    << " whole=" << ruleCount[ExternalArgWrite::Whole]
+                    << " bounded=" << ruleCount[ExternalArgWrite::Bounded]
+                    << " nested=" << ruleCount[ExternalArgWrite::Nested]
+                    << " exempt_annotation=" << ruleCount[ExternalArgWrite::ExemptAnnotation]
+                    << " exempt_readonly=" << ruleCount[ExternalArgWrite::ExemptReadOnly]
+                    << " exempt_list=" << ruleCount[ExternalArgWrite::ExemptList]
+                    << " written_holding_pointers=" << multiLevel
+                    << " global_model_calls=" << globalModel
+                    << " unmodelled_global_calls=" << globalUnmodelled << '\n';
+}
+
 void AbstractInterpretation::analyzeFromAllProgEntries()
 {
     // Trust assumption (v2.3, Room #2221/#2225): an external function reached
@@ -426,6 +512,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
                         << " mixed=" << mixed << " with_result=" << used << " writing=" << writing
                         << (writing ? " FLAGGED: verdicts withheld (external writes through a pointer are not applied)"
                             : "") << '\n';
+        printExternalWriteCensus();
         if (report && std::string(report) == "exit")
             std::exit(0);
     }
@@ -1391,6 +1478,11 @@ void AbstractInterpretation::handleCallSite(const ICFGNode* node)
         }
         else
         {
+            // An extapi.c body without a write model (fgets): apply its
+            // writes at the call, then run the body.
+            if (ExtAPI::getExtAPI()->externalWriteKind(callNode->getCalledFunction()) ==
+                    ExtAPI::ExternalBody)
+                utils->applyExternalWrites(callNode);
             // Handle both direct and indirect calls uniformly
             handleFunCall(callNode);
         }

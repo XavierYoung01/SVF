@@ -32,6 +32,9 @@
 #include "Util/Options.h"
 #include "Util/config.h"
 #include "SVFValues/SVFVariables.h"
+#include "Graphs/ICFGNode.h"
+#include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 #include <ostream>
 
@@ -296,4 +299,297 @@ bool ExtAPI::is_ext(const FunObjVar *F)
         return false;
     else
         return !getExtFuncAnnotations(F).empty();
+}
+
+// ===----------------------------------------------------------------------===//
+//  Writes of external calls without a write model (Room #2249/#2253/#2260)
+// ===----------------------------------------------------------------------===//
+
+
+namespace
+{
+using Rule = ExternalArgWrite::Rule;
+
+struct WriteSpec
+{
+    u32_t arg;
+    Rule rule;
+    s32_t size = -1;
+    s32_t count = -1;
+};
+
+constexpr ExternalArgWrite::Rule W = ExternalArgWrite::Whole;
+constexpr ExternalArgWrite::Rule B = ExternalArgWrite::Bounded;
+constexpr ExternalArgWrite::Rule N = ExternalArgWrite::Nested;
+
+/// Functions whose written arguments are listed; every other pointer
+/// argument is read only. Reviewed against the C library contracts.
+const std::unordered_map<std::string, std::vector<WriteSpec>>& namedWrites()
+{
+    static const std::unordered_map<std::string, std::vector<WriteSpec>> table = {
+        // Input into a caller buffer, bounded by a size argument.
+        {"recv", {{1, B, 2}}},
+        {"recvfrom", {{1, B, 2}, {4, W}, {5, W}}},
+        {"read", {{1, B, 2}}},
+        {"pread", {{1, B, 2}}},
+        {"fread", {{0, B, 1, 2}, {3, W}}},
+        {"fgets", {{0, B, 1}, {2, W}}},
+        {"gzgets", {{1, B, 2}}},
+        {"gzread", {{1, B, 2}}},
+        {"readlink", {{1, B, 2}}},
+        {"getcwd", {{0, B, 1}}},
+        {"strerror_r", {{1, B, 2}}},
+        {"snprintf", {{0, B, 1}}},
+        {"vsnprintf", {{0, B, 1}}},
+        {"strftime", {{0, B, 1}}},
+        {"inet_ntop", {{2, B, 3}}},
+        {"getmntent_r", {{1, W}, {2, B, 3}}},
+        {"getpwnam_r", {{1, W}, {2, B, 3}, {4, W}}},
+        {"getpwuid_r", {{1, W}, {2, B, 3}, {4, W}}},
+        {"getgrnam_r", {{1, W}, {2, B, 3}, {4, W}}},
+        {"getgrgid_r", {{1, W}, {2, B, 3}, {4, W}}},
+        {"regerror", {{2, B, 3}}},
+        {"mbstowcs", {{0, W}}},
+        {"wcstombs", {{0, B, 2}}},
+        // Unbounded or whole-object writes.
+        {"gets", {{0, W}}},
+        {"sprintf", {{0, W}}},
+        {"vsprintf", {{0, W}}},
+        {"getline", {{0, W}, {1, W}, {2, W}}},
+        {"getdelim", {{0, W}, {1, W}, {3, W}}},
+        {"getaddrinfo", {{3, W}}},
+        {"stat", {{1, W}}},
+        {"lstat", {{1, W}}},
+        {"fstat", {{1, W}}},
+        {"fstatat", {{2, W}}},
+        {"statfs", {{1, W}}},
+        {"fstatfs", {{1, W}}},
+        {"statvfs", {{1, W}}},
+        {"time", {{0, W}}},
+        {"gettimeofday", {{0, W}, {1, W}}},
+        {"clock_gettime", {{1, W}}},
+        {"times", {{0, W}}},
+        {"uname", {{0, W}}},
+        {"getrlimit", {{1, W}}},
+        {"getrusage", {{1, W}}},
+        {"strtol", {{1, W}}},
+        {"strtoul", {{1, W}}},
+        {"strtoll", {{1, W}}},
+        {"strtoull", {{1, W}}},
+        {"strtoimax", {{1, W}}},
+        {"strtoumax", {{1, W}}},
+        {"strtod", {{1, W}}},
+        {"strtof", {{1, W}}},
+        {"strtold", {{1, W}}},
+        {"inet_pton", {{2, W}}},
+        {"inet_aton", {{1, W}}},
+        {"pipe", {{0, W}}},
+        {"pipe2", {{0, W}}},
+        {"socketpair", {{3, W}}},
+        {"accept", {{1, W}, {2, W}}},
+        {"accept4", {{1, W}, {2, W}}},
+        {"getsockname", {{1, W}, {2, W}}},
+        {"getpeername", {{1, W}, {2, W}}},
+        {"getsockopt", {{3, W}, {4, W}}},
+        {"select", {{1, W}, {2, W}, {3, W}, {4, W}}},
+        {"pselect", {{1, W}, {2, W}, {3, W}, {4, W}}},
+        {"poll", {{0, W}}},
+        {"wait", {{0, W}}},
+        {"waitpid", {{1, W}}},
+        {"sigaction", {{2, W}}},
+        {"sigprocmask", {{2, W}}},
+        {"sigemptyset", {{0, W}}},
+        {"sigfillset", {{0, W}}},
+        {"sigaddset", {{0, W}}},
+        {"sigdelset", {{0, W}}},
+        {"mktime", {{0, W}}},
+        {"qsort", {{0, W}}},
+        {"regcomp", {{0, W}}},
+        {"regexec", {{3, W}}},
+        {"tmpnam_r", {{0, W}}},
+        {"asctime_r", {{1, W}}},
+        {"ctime_r", {{1, W}}},
+        {"gmtime_r", {{1, W}}},
+        {"localtime_r", {{1, W}}},
+        {"realpath", {{1, W}}},
+        {"gcvt", {{2, W}}},
+        {"readdir_r", {{1, W}, {2, W}}},
+        {"strtok", {{0, W}}},
+        {"strtok_r", {{0, W}, {2, W}}},
+        {"strptime", {{2, W}}},
+        {"ctermid", {{0, W}}},
+        {"getgroups", {{1, W}}},
+        {"getifaddrs", {{0, W}}},
+        {"pthread_create", {{0, W}}},
+        // Scatter input: the buffers sit behind the argument.
+        {"readv", {{1, N}}},
+        {"preadv", {{1, N}}},
+        {"recvmsg", {{1, N}}},
+        {"recvmmsg", {{1, N}}},
+        {"strsep", {{0, N}}},
+    };
+    return table;
+}
+
+/// Externals that only read memory through their pointer arguments, or whose
+/// writes another model already applies (free, the AE checkpoints).
+const std::unordered_set<std::string>& readOnlyFunctions()
+{
+    static const std::unordered_set<std::string> names = {
+        "strlen", "strnlen", "wcslen", "strcmp", "strncmp", "strcasecmp", "strncasecmp",
+        "strcoll", "wcscmp", "wcsncmp", "memcmp", "bcmp", "strspn", "strcspn", "strdup",
+        "strndup", "atoi", "atol", "atoll", "atof", "bsearch", "strerror",
+        "printf", "fprintf", "dprintf", "vprintf", "vfprintf", "vdprintf", "puts", "fputs",
+        "fputc", "putc", "putchar", "fwrite", "fflush", "perror", "syslog", "vsyslog",
+        "write", "send", "sendto", "sendmsg", "writev", "pwrite",
+        "open", "openat", "creat", "access", "faccessat", "unlink", "unlinkat", "remove",
+        "rename", "mkdir", "rmdir", "chdir", "chmod", "chown", "lchown", "truncate",
+        "fopen", "fdopen", "popen", "opendir", "setenv", "unsetenv", "system",
+        "execv", "execvp", "execve", "execl", "execlp", "execle",
+        "exit", "_exit", "abort", "__assert_fail", "__assert_rtn", "err", "errx", "warn",
+        "warnx", "verr", "verrx", "vwarn", "vwarnx",
+        "connect", "bind", "inet_addr", "isatty", "close", "fclose", "pclose", "closedir",
+        "fseek", "fseeko", "ftell", "ftello", "rewind", "feof", "ferror", "clearerr", "fileno",
+        "realloc", "free", "cfree", "freeaddrinfo", "globfree", "xfree", "safe_free",
+        "svf_assert", "svf_assert_eq", "svf_print", "set_value", "UNSAFE_BUFACCESS",
+        "SAFE_BUFACCESS", "UNSAFE_LOAD", "SAFE_LOAD",
+    };
+    return names;
+}
+
+/// Library globals: modelled for getopt, counted for the rest.
+const std::unordered_map<std::string, std::vector<std::string>>& globalWriters()
+{
+    static const std::unordered_map<std::string, std::vector<std::string>> table = {
+        {"getopt", {"optind", "optarg", "optopt"}},
+        {"getopt_long", {"optind", "optarg", "optopt"}},
+        {"getopt_long_only", {"optind", "optarg", "optopt"}},
+    };
+    return table;
+}
+
+const std::unordered_set<std::string>& unmodelledGlobalWriters()
+{
+    static const std::unordered_set<std::string> names = {
+        "setenv", "putenv", "unsetenv", "clearenv", "tzset", "localtime", "gmtime", "ctime",
+        "mktime", "strftime", "gethostbyname", "gethostbyaddr", "gethostbyname2", "srand",
+        "srandom", "setlocale",
+    };
+    return names;
+}
+
+bool hasPrefix(const std::string& s, const char* prefix)
+{
+    return s.rfind(prefix, 0) == 0;
+}
+
+bool hasSuffix(const std::string& s, const std::string& suffix)
+{
+    return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+} // namespace
+
+std::string ExtAPI::externalBaseName(const std::string& raw)
+{
+    std::string name = raw;
+    if (!name.empty() && name.front() == '\1')
+    {
+        name.erase(0, 1);
+        if (!name.empty() && name.front() == '_')
+            name.erase(0, 1);
+    }
+    for (const char* prefix : {"__isoc99_", "__isoc23_"})
+        if (hasPrefix(name, prefix))
+            name.erase(0, std::string(prefix).size());
+    if (hasPrefix(name, "__") && hasSuffix(name, "_chk") && name.size() > 6)
+        name = name.substr(2, name.size() - 6);
+    if (hasSuffix(name, "_unlocked"))
+        name.erase(name.size() - 9);
+    if (hasSuffix(name, "64") && name.size() > 2)
+    {
+        const std::string shorter = name.substr(0, name.size() - 2);
+        if (namedWrites().count(shorter) || readOnlyFunctions().count(shorter))
+            name = shorter;
+    }
+    return name;
+}
+
+ExtAPI::ExternalWriteKind ExtAPI::externalWriteKind(const FunObjVar* callee)
+{
+    if (!callee)
+        return NoExternalWrite;
+    if (hasExtFuncAnnotation(callee, "OVERWRITE_EXTAPI_BODY"))
+        return ExternalBody;
+    if (callee->isIntrinsic() || hasPrefix(callee->getName(), "llvm.") || !is_ext(callee))
+        return NoExternalWrite;
+    return ExternalDeclaration;
+}
+
+std::vector<ExternalArgWrite> ExtAPI::externalArgWrites(const CallICFGNode* call)
+{
+    std::vector<ExternalArgWrite> result;
+    const FunObjVar* callee = call ? call->getCalledFunction() : nullptr;
+    const ExternalWriteKind kind = externalWriteKind(callee);
+    if (kind == NoExternalWrite)
+        return result;
+    const std::string name = externalBaseName(callee->getName());
+    const auto named = namedWrites().find(name);
+    // An extapi.c body models the call except for the writes listed here.
+    if (kind == ExternalBody && named == namedWrites().end())
+        return result;
+
+    bool annotated = false;
+    if (kind == ExternalDeclaration)
+        for (const std::string& annotation : getExtFuncAnnotations(callee))
+            for (const char* model : {"MEMCPY", "MEMSET", "STRCPY", "STRCAT", "STORE_TOP", "SCANF",
+                                      "ALLOC_HEAP_ARG", "STRLEN"})
+                annotated |= annotation.find(model) != std::string::npos;
+    const bool listed = readOnlyFunctions().count(name) != 0;
+    const auto attributes = readOnlyArgs.find(call);
+    const u64_t readOnly = attributes == readOnlyArgs.end() ? 0 : attributes->second;
+
+    for (u32_t index = 0; index < call->arg_size(); ++index)
+    {
+        const SVFVar* arg = call->getArgument(index);
+        if (!arg || !arg->isPointer())
+            continue;
+        ExternalArgWrite write;
+        write.arg = index;
+        if (annotated)
+            write.rule = ExternalArgWrite::ExemptAnnotation;
+        else if (named != namedWrites().end())
+        {
+            write.rule = ExternalArgWrite::ExemptList;
+            for (const WriteSpec& spec : named->second)
+                if (spec.arg == index)
+                {
+                    write.rule = spec.rule;
+                    write.size = spec.size;
+                    write.count = spec.count;
+                }
+        }
+        else if (listed)
+            write.rule = ExternalArgWrite::ExemptList;
+        else if (index < 64 && (readOnly >> index & 1))
+            write.rule = ExternalArgWrite::ExemptReadOnly;
+        else
+            write.rule = ExternalArgWrite::Whole;
+        result.push_back(write);
+    }
+    return result;
+}
+
+const std::vector<std::string>& ExtAPI::externalGlobalWrites(const FunObjVar* callee)
+{
+    static const std::vector<std::string> none;
+    if (externalWriteKind(callee) == NoExternalWrite)
+        return none;
+    const auto found = globalWriters().find(externalBaseName(callee->getName()));
+    return found == globalWriters().end() ? none : found->second;
+}
+
+bool ExtAPI::writesUnmodelledGlobals(const FunObjVar* callee)
+{
+    return externalWriteKind(callee) != NoExternalWrite &&
+           unmodelledGlobalWriters().count(externalBaseName(callee->getName())) != 0;
 }

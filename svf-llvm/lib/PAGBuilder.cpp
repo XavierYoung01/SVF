@@ -1362,6 +1362,15 @@ void PAGBuilder::visitCallSite(CallBase* cs)
     if(!cs->getType()->isVoidTy())
         pag->addCallSiteRets(retBlockNode,pag->getValVar(getValueNode(cs)));
 
+    // Parameters an external call cannot write through (Room #2260).
+    u64_t readOnlyArgs = 0;
+    for (u32_t i = 0; i < cs->arg_size() && i < 64; i++)
+        if (cs->paramHasAttr(i, llvm::Attribute::ReadOnly) ||
+                cs->paramHasAttr(i, llvm::Attribute::ReadNone) || cs->isByValArgument(i))
+            readOnlyArgs |= u64_t(1) << i;
+    if (readOnlyArgs)
+        ExtAPI::getExtAPI()->setReadOnlyArgs(callBlockNode, readOnlyArgs);
+
     if (const auto* call = SVFUtil::dyn_cast<CallInst>(cs))
         addAggregateCallFields(call);
 
