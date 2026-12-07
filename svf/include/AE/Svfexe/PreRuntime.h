@@ -38,6 +38,10 @@ struct Dag
     std::vector<std::vector<std::uint32_t>> succ;
     std::vector<std::uint32_t> indeg;
     std::uint64_t edges = 0;
+    // AE_PRE_SPAN only: the DAG if each activation had its own callee states.
+    // succLocal: conflicts outside the callees (also the whole DAG of c-full);
+    // succStart: waits for another call site's merge only (c-v22, start edges).
+    std::vector<std::vector<std::uint32_t>> succLocal, succStart;
 };
 
 /// Start the worker pool and enter the phase; the calling thread is one of

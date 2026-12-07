@@ -186,6 +186,121 @@ void AbstractInterpretation::preparePreSchedule()
         }
     }
 
+    static const bool span = std::getenv("AE_PRE_SPAN") != nullptr;
+    // AE_PRE_SPAN: what a callee activation touches outside the functions it
+    // may activate (if those had per-activation states): extReads are the
+    // other call sites and their actual parameters, which v2.2's entry join
+    // reads; extWrites should be empty.
+    Map<const FunObjVar*, Sets> external;
+    Map<const ICFGNode*, Sets> localSets;
+    if (span)
+    {
+        Map<const FunObjVar*, Set<const FunObjVar*>> reach;
+        for (const auto& [fun, nodes] : funNodes)
+        {
+            Set<const FunObjVar*>& seen = reach[fun];
+            std::vector<const FunObjVar*> work{fun};
+            seen.insert(fun);
+            while (!work.empty())
+            {
+                const FunObjVar* f = work.back();
+                work.pop_back();
+                const auto fn = funNodes.find(f);
+                if (fn == funNodes.end())
+                    continue;
+                for (const ICFGNode* node : fn->second)
+                    if (const auto t = callees.find(node); t != callees.end())
+                        for (const FunObjVar* callee : t->second)
+                            if (seen.insert(callee).second)
+                                work.push_back(callee);
+            }
+        }
+        for (const auto& [fun, seen] : reach)
+        {
+            NodeBS inside;
+            for (const FunObjVar* f : seen)
+                if (const auto fn = funNodes.find(f); fn != funNodes.end())
+                    for (const ICFGNode* node : fn->second)
+                        inside.set(node->getId());
+            Sets& ext = external[fun];
+            ext.reads = closure[fun].reads;
+            ext.reads.intersectWithComplement(inside);
+            ext.writes = closure[fun].writes;
+            ext.writes.intersectWithComplement(inside);
+        }
+        for (const auto& [node, sets] : nodeSets)
+        {
+            Sets& local = localSets[node];
+            local = sets;
+            if (SVFUtil::isa<RetICFGNode>(node))
+                for (const ICFGEdge* edge : node->getInEdges())
+                    if (SVFUtil::isa<RetCFGEdge>(edge))
+                        local.reads.reset(edge->getSrcNode()->getId());
+        }
+    }
+    // Local sets of a component (callees private) and its call-site reads.
+    const auto altSets = [&](const ICFGWTOComp* comp, Sets& local, NodeBS& sites)
+    {
+        std::vector<const ICFGNode*> nodes;
+        collectNodes(comp, nodes);
+        for (const ICFGNode* node : nodes)
+        {
+            local.reads |= localSets[node].reads;
+            local.writes |= localSets[node].writes;
+            const auto targets = callees.find(node);
+            if (targets == callees.end())
+                continue;
+            for (const FunObjVar* callee : targets->second)
+            {
+                const auto ext = external.find(callee);
+                if (ext == external.end())
+                    continue;
+                sites |= ext->second.reads;
+                local.writes |= ext->second.writes;
+            }
+        }
+    };
+    // Conflict edges (i<j) of a list given each component's sets.
+    const auto conflictPreds = [](const std::vector<Sets>& all)
+    {
+        const std::uint32_t n = static_cast<std::uint32_t>(all.size());
+        std::vector<std::vector<std::uint32_t>> preds(n);
+        Map<NodeID, std::uint32_t> lastWriter;
+        Map<NodeID, std::vector<std::uint32_t>> readers;
+        std::vector<std::uint32_t> mark(n, UINT32_MAX);
+        for (std::uint32_t j = 0; j < n; ++j)
+        {
+            const auto depend = [&](std::uint32_t i)
+            {
+                if (i != j && mark[i] != j)
+                {
+                    mark[i] = j;
+                    preds[j].push_back(i);
+                }
+            };
+            for (NodeID key : all[j].reads)
+                if (const auto w = lastWriter.find(key); w != lastWriter.end())
+                    depend(w->second);
+            for (NodeID key : all[j].writes)
+            {
+                if (const auto w = lastWriter.find(key); w != lastWriter.end())
+                    depend(w->second);
+                if (const auto r = readers.find(key); r != readers.end())
+                    for (std::uint32_t i : r->second)
+                        depend(i);
+            }
+            for (NodeID key : all[j].writes)
+            {
+                lastWriter[key] = j;
+                readers[key].clear();
+            }
+            for (NodeID key : all[j].reads)
+                if (!all[j].writes.test(key))
+                    readers[key].push_back(j);
+        }
+        return preds;
+    };
+
     const auto componentSets = [&](const ICFGWTOComp* comp)
     {
         std::vector<const ICFGNode*> nodes;
@@ -283,6 +398,29 @@ void AbstractInterpretation::preparePreSchedule()
             for (NodeID key : sets.reads)
                 if (!sets.writes.test(key))
                     readers[key].push_back(j);
+        }
+        if (span)
+        {
+            std::vector<Sets> local(n), combined(n);
+            for (std::uint32_t j = 0; j < n; ++j)
+            {
+                NodeBS sites;
+                altSets(comps[j], local[j], sites);
+                combined[j] = local[j];
+                combined[j].reads |= sites;
+            }
+            const auto localPreds = conflictPreds(local);
+            const auto combinedPreds = conflictPreds(combined);
+            list.dag.succLocal.assign(n, {});
+            list.dag.succStart.assign(n, {});
+            for (std::uint32_t j = 0; j < n; ++j)
+            {
+                for (std::uint32_t i : localPreds[j])
+                    list.dag.succLocal[i].push_back(j);
+                for (std::uint32_t i : combinedPreds[j])
+                    if (std::find(localPreds[j].begin(), localPreds[j].end(), i) == localPreds[j].end())
+                        list.dag.succStart[i].push_back(j);
+            }
         }
         // Longest chain of the DAG, in components.
         std::vector<std::uint32_t> level(n, 1);
