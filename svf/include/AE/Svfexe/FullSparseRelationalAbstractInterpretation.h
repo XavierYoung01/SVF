@@ -112,6 +112,7 @@ private:
     std::map<const SVF::AbstractDomain*, Values> snapshots_;
     std::mutex snapshotsMutex_;
     Values snapshotOf(const SVF::AbstractDomain* state, const ICFGNode* head);
+    void releaseCycleHeadState(const SVF::AbstractDomain* state) override;
     void dropSnapshots(const SVF::AbstractDomain* previous, const SVF::AbstractDomain* current);
     std::map<Variable, const ObjVar*> contentObjects_;
     /// Interface inputs: call-site (or callee-exit) versions feeding a

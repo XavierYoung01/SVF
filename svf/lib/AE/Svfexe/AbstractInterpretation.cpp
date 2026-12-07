@@ -309,6 +309,7 @@ void AbstractInterpretation::analyse()
     componentMemo_.activations.endPass(label.c_str());
     if (par::threads() > 0)
         par::printStats();
+    reportControl(label.c_str());
     ParCount& count = parCount();
     if (count.on)
     {
@@ -399,9 +400,13 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         if (par::threads() > 0)
         {
             prepareParallelPhase();
+            // Keys noted outside the phase are synced before it starts;
+            // inside it each event syncs its own.
+            syncControl();
             par::runPhase(activeCallContext_, [this, funEntry]
             {
                 handleFunction(funEntry, nullptr);
+                syncControl();
             });
         }
         else
@@ -1003,6 +1008,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     std::shared_ptr<const summary::Entry> matched;
     std::uint64_t generation = 0;
     std::optional<summary::Cache::Key> key;
+    // A summary lookup compares control facts too: bring them up to date.
+    syncControl();
     if (cache.enabled() && caller && (!par::active() || summaryCacheUnderThreads()))
     {
         // Under threads, cache operations follow every child submitted so far,
@@ -1024,7 +1031,10 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     if (summary::Journal::recording())
         summary::Journal::get().noteActivation(fun);
     if (record)
+    {
+        syncControl();
         summary::Journal::get().push();
+    }
 
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
@@ -1033,19 +1043,12 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     FIFOWorkList<const ICFGWTOComp*> worklist(it->second->getWTOComponents());
 
     while (!worklist.empty())
-    {
-        const ICFGWTOComp* comp = worklist.pop();
-        if (par::active())
-            par::submit([this, comp, caller]
-        {
-            handleTopComponent(comp, caller);
-        }, componentHints(comp));
-        else
-            handleTopComponent(comp, caller);
-    }
+        scheduleComponent(worklist.pop(), caller, true);
+    syncControl();
     par::drain();
     if (record)
     {
+        syncControl();
         // An activation that grew the PAG or the memory layout read a smaller
         // field set than a replay would see; it is not kept.
         const bool sameGeneration = summaryGeneration() == generation;
@@ -1355,10 +1358,100 @@ bool AbstractInterpretation::mergeStatesFromPredecessors(
     return true;
 }
 
+const ICFGNode*& AbstractInterpretation::controlledNode()
+{
+    static thread_local const ICFGNode* node = nullptr;
+    return node;
+}
+
+void AbstractInterpretation::scheduleComponent(const ICFGWTOComp* comp, const CallICFGNode* caller, bool top)
+{
+    const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+    const ICFGNode* controlled = singleton && controlFactsOnly() ? singleton->getICFGNode() : nullptr;
+    // Every body syncs at its end, before its segment closes.
+    const auto visit = [this, comp, caller, top, controlled]
+    {
+        ControlledScope scope(controlled);
+        if (top)
+            handleTopComponent(comp, caller);
+        else
+            handleWTOComponent(comp, caller);
+        syncControl();
+    };
+    const auto control = [this, controlled]
+    {
+        ControlledScope scope(nullptr);
+        controlStep(controlled);
+        syncControl();
+    };
+    if (!par::active())
+    {
+        if (controlled)
+            control();
+        visit();
+        return;
+    }
+    syncControl(); // submit closes the running event's segment
+    if (controlled)
+        par::submit(control, controlHints(controlled));
+    par::submit(visit, componentHints(comp));
+}
+
+const par::Hints& AbstractInterpretation::controlHints(const ICFGNode* node)
+{
+    std::lock_guard<std::mutex> lock(hintMutex_);
+    auto found = controlHintCache_.find(node);
+    if (found != controlHintCache_.end())
+        return found->second;
+    par::Hints hints;
+    const auto addDefinition = [&](const SVFVar* var)
+    {
+        if (const auto* value = var ? SVFUtil::dyn_cast<ValVar>(var) : nullptr)
+            if (const ICFGNode* def = value->getICFGNode())
+                hints.reads.push_back(def->getId());
+    };
+    for (const ICFGEdge* edge : node->getInEdges())
+    {
+        const ICFGNode* source = edge->getSrcNode();
+        hints.reads.push_back(controlKey(source->getId()));
+        if (SVFUtil::isa<RetCFGEdge>(edge))
+            hints.reads.push_back(controlKey(SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode()->getId()));
+        const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
+        if (!branch || !branch->getCondition())
+            continue;
+        // Feasibility and refinement read the branch node's state and the
+        // condition's definitions.
+        hints.reads.push_back(source->getId());
+        const SVFVar* condition = branch->getCondition();
+        addDefinition(condition);
+        if (!condition->getInEdges().empty())
+            if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(*condition->getInEdges().begin()))
+                for (u32_t index = 0; index < cmp->getOpVarNum(); ++index)
+                    addDefinition(cmp->getOpVar(index));
+    }
+    hints.writes.push_back(controlKey(node->getId()));
+    std::sort(hints.reads.begin(), hints.reads.end());
+    hints.reads.erase(std::unique(hints.reads.begin(), hints.reads.end()), hints.reads.end());
+    return controlHintCache_.emplace(node, std::move(hints)).first->second;
+}
+
 void AbstractInterpretation::addNodeReadHints(const ICFGNode* node, std::vector<std::uint32_t>& reads)
 {
+    // With the control table a merge reads a predecessor's control facts,
+    // and its state only through a conditional edge.
+    const bool control = controlFactsOnly();
     for (const ICFGEdge* edge : node->getInEdges())
-        reads.push_back(edge->getSrcNode()->getId());
+    {
+        const std::uint32_t source = edge->getSrcNode()->getId();
+        if (!control)
+        {
+            reads.push_back(source);
+            continue;
+        }
+        reads.push_back(controlKey(source));
+        if (const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge); branch && branch->getCondition())
+            reads.push_back(source);
+    }
     for (const SVFStmt* stmt : node->getSVFStmts())
     {
         const auto add = [&](const SVFVar* var)
@@ -1457,6 +1550,19 @@ const par::Hints& AbstractInterpretation::componentHints(const ICFGWTOComp* comp
                 hints.writes.insert(hints.writes.end(), closure.begin(), closure.end());
             }
         }
+    }
+    if (controlFactsOnly())
+    {
+        // A singleton's own control facts come from its control step, which
+        // it follows; every other node it writes gets its facts from it.
+        const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+        const std::uint32_t self = singleton ? singleton->getICFGNode()->getId() : ~0u;
+        if (singleton)
+            hints.reads.push_back(controlKey(self));
+        const std::size_t written = hints.writes.size();
+        for (std::size_t i = 0; i < written; ++i)
+            if (hints.writes[i] != self)
+                hints.writes.push_back(controlKey(hints.writes[i]));
     }
     for (auto* list : {&hints.reads, &hints.writes})
     {

@@ -895,6 +895,7 @@ void FullSparseRelationalAbstractInterpretation::resetEagerBoxState()
     // Eager starts from bottom, with a clean solver and query ledger, once its
     // packs have been selected. Integrated keeps the usual pass-1 state.
     abstractTrace_.clear();
+    clearControl();
     definedValues_.clear();
     memorySupport().clear();
     allAnalyzedNodes.clear();
@@ -1118,6 +1119,11 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
     }
     SVFUtil::outs() << "AE_RELATIONAL_TRANSFERS relational=" << relational_.load() << " interval=" << interval_.load()
                     << " assumptions=" << assumptions_.load() << '\n';
+    {
+        // Every cycle-head clone releases its snapshot (Room #1372): expected 0.
+        std::lock_guard<std::mutex> lock(snapshotsMutex_);
+        SVFUtil::outs() << "AE_RELATIONAL_SNAPSHOTS left=" << snapshots_.size() << '\n';
+    }
     SVFUtil::outs() << "AE_RELATIONAL_STORAGE versions_with_value=" << values_.size()
                     << " coordinates=" << coordinates << '\n';
 }
@@ -2085,6 +2091,12 @@ FullSparseRelationalAbstractInterpretation::Values FullSparseRelationalAbstractI
             return it->second;
     }
     return snapshotHead(head);
+}
+
+void FullSparseRelationalAbstractInterpretation::releaseCycleHeadState(const SVF::AbstractDomain* state)
+{
+    std::lock_guard<std::mutex> lock(snapshotsMutex_);
+    snapshots_.erase(state);
 }
 
 void FullSparseRelationalAbstractInterpretation::dropSnapshots(const SVF::AbstractDomain* previous,

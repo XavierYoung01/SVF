@@ -778,6 +778,12 @@ bool LifetimeDomain::mayBeFreed(Location location) const
     return mayBeFreed(location.id());
 }
 
+bool LifetimeDomain::isIdenticalTo(const LifetimeDomain& other) const
+{
+    return defaultMayBeFreed_ == other.defaultMayBeFreed_ &&
+           (exceptions_ == other.exceptions_ || *exceptions_ == *other.exceptions_);
+}
+
 bool LifetimeDomain::mayBeFreed(std::uint32_t locationID) const
 {
     return defaultMayBeFreed_ !=

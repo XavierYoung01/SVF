@@ -138,6 +138,9 @@ public:
     void allocate(Location location);
     void release(Location location);
     bool mayBeFreed(Location location) const;
+    /// Same representation: the default flag and the exception set (the
+    /// pointer first, the contents only when the pointers differ).
+    bool isIdenticalTo(const LifetimeDomain& other) const;
 
 private:
     using LocationIDs = std::unordered_set<std::uint32_t>;

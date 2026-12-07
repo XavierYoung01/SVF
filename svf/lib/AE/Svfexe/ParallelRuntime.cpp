@@ -620,6 +620,11 @@ TableState& state(Event& event, const TableHandle& table)
     return tableState(event, table.parId);
 }
 
+TableState* existingState(Event& event, const TableHandle& table)
+{
+    return table.parId < event.tables.size() ? event.tables[table.parId].get() : nullptr;
+}
+
 void noteBypass()
 {
     ++rt().counters.bypass;

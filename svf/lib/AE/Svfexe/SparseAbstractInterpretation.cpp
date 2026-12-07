@@ -26,6 +26,7 @@
 #include "Graphs/SparseObjGraph.h"
 #include "MSSA/SVFGBuilder.h"
 #include "Graphs/PAG.h"
+#include "Util/CommandLine.h"
 #include "Util/Options.h"
 
 #include <algorithm>
@@ -38,6 +39,12 @@
 
 namespace SVF
 {
+
+static const Option<bool> ControlTableOption(
+    "ae-control-table",
+    "Full-sparse merges read each predecessor's control facts (existence, bottom, lifetimes) "
+    "from a journaled table that control steps fill before visits (DESIGN.md section 7, P2)",
+    false);
 
 SemiSparseAbstractInterpretation::SemiSparseAbstractInterpretation()
 {
@@ -138,6 +145,8 @@ void SemiSparseAbstractInterpretation::copyAbstractState(const ICFGNode* source,
 
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
+    if (controlOn_)
+        return mergeFromControl(node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
     for (const ICFGEdge* edge : node->getInEdges())
@@ -162,6 +171,175 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     if (hasFeasiblePredecessor)
         updateFlowState(node, std::move(merged));
     return hasFeasiblePredecessor;
+}
+
+SemiSparseAbstractInterpretation::ControlFacts
+SemiSparseAbstractInterpretation::factsOf(const State& state)
+{
+    ControlFacts facts;
+    facts.bottom = state.isBottom();
+    if (!facts.bottom)
+        facts.lifetimes = state.lifetimes();
+    return facts;
+}
+
+SemiSparseAbstractInterpretation::State
+SemiSparseAbstractInterpretation::factsState(const ControlFacts& facts) const
+{
+    if (facts.bottom)
+        return bottomState();
+    State result = topState();
+    result.lifetimes() = facts.lifetimes;
+    return result;
+}
+
+std::optional<SemiSparseAbstractInterpretation::ControlFacts>
+SemiSparseAbstractInterpretation::controlOf(const ICFGNode* node) const
+{
+    const auto it = control_.find(node);
+    if (it == control_.end())
+        return std::nullopt;
+    return it->second;
+}
+
+void SemiSparseAbstractInterpretation::syncControl()
+{
+    if (!controlOn_)
+        return;
+    // Unconditional writes: a value-equal rewrite does not invalidate a
+    // reader, since the control table compares values.
+    for (const ICFGNode* node : abstractTrace_.takeDirty())
+    {
+        const auto it = std::as_const(abstractTrace_).find(node);
+        if (it == abstractTrace_.end())
+            control_.erase(node);
+        else
+            control_.insert_or_assign(node, factsOf(it->second));
+    }
+}
+
+SemiSparseAbstractInterpretation::EdgeFlow
+SemiSparseAbstractInterpretation::computeEdgeFlow(const IntraCFGEdge* edge, const ICFGNode* predecessor)
+{
+    EdgeFlow flow;
+    if (!isBranchEdgeFeasibleAt(edge, predecessor))
+        return flow;
+    // The refinement's result is ignored, as in v2.2's merge: an edge refined
+    // to empty still reaches the node.
+    State incoming = state(predecessor);
+    collectBranchRefinement(edge, incoming);
+    flow.feasible = true;
+    flow.facts = factsOf(incoming);
+    return flow;
+}
+
+bool SemiSparseAbstractInterpretation::mergeFromControl(const ICFGNode* node)
+{
+    syncControl();
+    // A visit that follows its node's control step reads the conditional
+    // edges' flow from it; any other merge (cycle heads) computes it.
+    const bool controlled = controlledNode() == node;
+    State merged = bottomState();
+    bool hasFeasiblePredecessor = false;
+    for (const ICFGEdge* edge : node->getInEdges())
+    {
+        const ICFGNode* predecessor = edge->getSrcNode();
+        const auto facts = controlOf(predecessor);
+        if (!facts) continue;
+        const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
+        if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
+        if (SVFUtil::isa<RetCFGEdge>(edge) && Options::HandleRecur() != TOP &&
+                !controlOf(SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode())) continue;
+        if (branch && branch->getCondition())
+        {
+            EdgeFlow flow;
+            const auto found = controlled ? std::as_const(edgeFlow_).find(edge) : edgeFlow_.end();
+            if (found != edgeFlow_.end())
+                flow = found->second;
+            else
+            {
+                if (controlled)
+                    ++edgeFlowMissing_;
+                flow = computeEdgeFlow(branch, predecessor);
+            }
+            if (!flow.feasible) continue;
+            merged.joinWith(factsState(flow.facts));
+        }
+        else
+            merged.joinWith(factsState(*facts));
+        hasFeasiblePredecessor = true;
+    }
+    if (hasFeasiblePredecessor)
+        updateFlowState(node, std::move(merged));
+    return hasFeasiblePredecessor;
+}
+
+void SemiSparseAbstractInterpretation::controlStep(const ICFGNode* node)
+{
+    ++controlSteps_;
+    syncControl();
+    // The merge's predecessor loop on control facts, predicting the node's
+    // facts as if its transfer changed none of them. A visit that changes
+    // them rewrites the entry at its sync, and a reader of the prediction
+    // then fails its check.
+    bool reached = false;
+    std::optional<SVF::LifetimeDomain> lifetimes;
+    const auto contribute = [&](const ControlFacts& facts)
+    {
+        reached = true;
+        if (facts.bottom)
+            return;
+        if (!lifetimes)
+            lifetimes = facts.lifetimes;
+        else
+            lifetimes->joinWith(facts.lifetimes);
+    };
+    for (const ICFGEdge* edge : node->getInEdges())
+    {
+        const ICFGNode* predecessor = edge->getSrcNode();
+        const auto facts = controlOf(predecessor);
+        const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
+        if (branch && branch->getCondition())
+        {
+            // Written for every conditional in-edge, so a visit never reads
+            // a class left by an earlier step.
+            const EdgeFlow flow = facts ? computeEdgeFlow(branch, predecessor) : EdgeFlow{};
+            edgeFlow_.insert_or_assign(edge, flow);
+            if (flow.feasible)
+                contribute(flow.facts);
+            continue;
+        }
+        if (!facts) continue;
+        if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
+        if (SVFUtil::isa<RetCFGEdge>(edge) && Options::HandleRecur() != TOP &&
+                !controlOf(SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode())) continue;
+        contribute(*facts);
+    }
+    // Without a feasible predecessor the merge fails and the node keeps its
+    // state, so its entry stays.
+    if (!reached)
+        return;
+    ControlFacts predicted;
+    predicted.bottom = !lifetimes;
+    if (lifetimes)
+        predicted.lifetimes = std::move(*lifetimes);
+    control_.insert_or_assign(node, std::move(predicted));
+}
+
+void SemiSparseAbstractInterpretation::reportControl(const char* label)
+{
+    if (!controlOn_)
+        return;
+    SVFUtil::outs() << "AE_CONTROL pass=" << label << " steps=" << controlSteps_.load()
+                    << " edge_flow_missing=" << edgeFlowMissing_.load()
+                    << " late_dirty=" << summary::lateDirty().load() << '\n';
+}
+
+void SemiSparseAbstractInterpretation::clearControl()
+{
+    control_.clear();
+    edgeFlow_.clear();
+    abstractTrace_.clearDirty();
 }
 
 void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
@@ -244,6 +422,9 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
                      *svfir);
+    // Only full-sparse merges reduce a predecessor to its control facts.
+    controlOn_ = ControlTableOption();
+    abstractTrace_.trackDirty(controlOn_);
 }
 
 FullSparseAbstractInterpretation::~FullSparseAbstractInterpretation() = default;

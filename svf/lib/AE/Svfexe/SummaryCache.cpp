@@ -23,6 +23,12 @@ static const Option<bool> SummaryCacheOption(
     "when every analysis cell it reads is unchanged (exact; replays its queries)",
     false);
 
+std::atomic<std::uint64_t>& lateDirty()
+{
+    static std::atomic<std::uint64_t> count{0};
+    return count;
+}
+
 Journal::~Journal()
 {
     if (!ops_.empty())

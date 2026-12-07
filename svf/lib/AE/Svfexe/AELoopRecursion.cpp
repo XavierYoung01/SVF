@@ -263,37 +263,54 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
 
     bool increasing = true;
     const u32_t widenDelay = Options::WidenDelay();
-    std::unique_ptr<SVF::AbstractDomain> previous;
+    // A clone is released when it is replaced or when this frame unwinds
+    // (an abort at par::checkpoint), so data keyed by it never outlives it.
+    struct Clone
+    {
+        AbstractInterpretation& owner;
+        std::unique_ptr<SVF::AbstractDomain> state;
+        Clone(AbstractInterpretation& o, std::unique_ptr<SVF::AbstractDomain> s) : owner(o), state(std::move(s)) {}
+        Clone(const Clone&) = delete;
+        Clone& operator=(const Clone&) = delete;
+        ~Clone()
+        {
+            reset(nullptr);
+        }
+        void reset(std::unique_ptr<SVF::AbstractDomain> next)
+        {
+            if (state)
+                owner.releaseCycleHeadState(state.get());
+            state = std::move(next);
+        }
+    };
+    Clone previous(*this, nullptr);
     for (u32_t iteration = 0;; ++iteration)
     {
         if (iteration > 0)
+        {
+            syncControl(); // checkpoint closes the segment
             par::checkpoint();
+        }
         if (mergeStatesFromPredecessors(cycle_head))
             handleICFGNode(cycle_head);
 
-        auto current = cloneCycleHeadState(cycle);
-        if (!previous || iteration < widenDelay)
-            previous = std::move(current);
+        Clone current(*this, cloneCycleHeadState(cycle));
+        if (!previous.state || iteration < widenDelay)
+            previous.reset(std::move(current.state));
         else if (increasing)
         {
-            if (widenCycleState(*previous, *current, cycle))
+            if (widenCycleState(*previous.state, *current.state, cycle))
                 increasing = false;
-            previous = cloneCycleHeadState(cycle);
+            previous.reset(cloneCycleHeadState(cycle));
         }
         else
         {
-            if (narrowCycleState(*previous, *current, cycle))
+            if (narrowCycleState(*previous.state, *current.state, cycle))
                 break;
-            previous = cloneCycleHeadState(cycle);
+            previous.reset(cloneCycleHeadState(cycle));
         }
 
         for (const ICFGWTOComp* comp : cycle->getWTOComponents())
-            if (par::active())
-                par::submit([this, comp, caller]
-            {
-                handleWTOComponent(comp, caller);
-            }, componentHints(comp));
-            else
-                handleWTOComponent(comp, caller);
+            scheduleComponent(comp, caller, false);
     }
 }

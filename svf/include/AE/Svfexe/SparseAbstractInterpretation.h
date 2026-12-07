@@ -23,6 +23,7 @@
 #ifndef SVF_AE_SPARSE_ABSTRACT_INTERPRETATION_H
 #define SVF_AE_SPARSE_ABSTRACT_INTERPRETATION_H
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -70,6 +71,73 @@ protected:
     void updateFlowState(const ICFGNode*, State state);
     void collectComponentScalarInputs(const ICFGNode*, State&) override;
     void scatterCycleValues(const State&, const ICFGNode*);
+
+    // ---- Control table (DESIGN.md §7 P2, -ae-control-table) -----------
+    // In full-sparse mode a merge keeps only a predecessor's control facts:
+    // whether it has a state, whether that state is bottom, and its
+    // lifetimes (FullSparseAbstractInterpretation::propagatedState). These
+    // facts live in their own journaled table, derived from the trace.
+    struct ControlFacts
+    {
+        bool bottom = false;
+        SVF::LifetimeDomain lifetimes = SVF::LifetimeDomain::bottom(); ///< unused when bottom
+    };
+    struct ControlEqual
+    {
+        bool operator()(const ControlFacts& left, const ControlFacts& right) const
+        {
+            return left.bottom == right.bottom &&
+                   (left.bottom || left.lifetimes.isIdenticalTo(right.lifetimes));
+        }
+        static std::size_t retentionCost(const ControlFacts&)
+        {
+            return sizeof(ControlFacts) + 64;
+        }
+    };
+    /// What a conditional in-edge contributes to its target's merge: nothing
+    /// when infeasible, else the control facts of the refined incoming state.
+    struct EdgeFlow
+    {
+        bool feasible = false;
+        ControlFacts facts;
+    };
+    struct EdgeFlowEqual
+    {
+        bool operator()(const EdgeFlow& left, const EdgeFlow& right) const
+        {
+            return left.feasible == right.feasible &&
+                   (!left.feasible || ControlEqual{}(left.facts, right.facts));
+        }
+        static std::size_t retentionCost(const EdgeFlow&)
+        {
+            return sizeof(EdgeFlow) + 64;
+        }
+    };
+    bool controlFactsOnly() const override
+    {
+        return controlOn_;
+    }
+    void syncControl() override;
+    void controlStep(const ICFGNode* node) override;
+    void reportControl(const char* label) override;
+    static ControlFacts factsOf(const State& state);
+    /// The state a merge joins for these facts (as propagatedState does).
+    State factsState(const ControlFacts& facts) const;
+    /// The node's control facts; none when it has no state.
+    std::optional<ControlFacts> controlOf(const ICFGNode* node) const;
+    /// v2.2's feasibility test and refinement of a conditional edge, on the
+    /// predecessor's whole state.
+    EdgeFlow computeEdgeFlow(const IntraCFGEdge* edge, const ICFGNode* predecessor);
+    /// The base predecessor loop over control facts.
+    bool mergeFromControl(const ICFGNode* node);
+    /// Whole-trace resets drop the derived tables too.
+    void clearControl();
+
+    bool controlOn_ = false;
+    summary::JournaledMap<Map<const ICFGNode*, ControlFacts>, ControlEqual> control_{"control", 58};
+    summary::JournaledMap<Map<const ICFGEdge*, EdgeFlow>, EdgeFlowEqual> edgeFlow_{"edge-flow", 57};
+    std::atomic<std::uint64_t> controlSteps_{0};
+    std::atomic<std::uint64_t> edgeFlowMissing_{0};
 };
 
 class FullSparseAbstractInterpretation : public SemiSparseAbstractInterpretation

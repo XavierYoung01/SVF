@@ -298,6 +298,9 @@ protected:
     /// state directly.
     virtual std::unique_ptr<SVF::AbstractDomain> cloneCycleHeadState(
         const ICFGCycleWTO* cycle);
+    /// A clone from cloneCycleHeadState is going away (replaced, consumed, or
+    /// unwound by an abort); subclasses drop data they keyed by it.
+    virtual void releaseCycleHeadState(const SVF::AbstractDomain*) {}
     /// Widen prev with cur; write the widened state to trace[cycle_head].
     /// Returns true when next == prev (fixpoint).  Semi-sparse subclass
     /// additionally scatters ValVars to their def-sites.
@@ -399,6 +402,49 @@ protected:
     /// much work is redone, never a result.
     const par::Hints& componentHints(const ICFGWTOComp* comp);
     virtual void addNodeReadHints(const ICFGNode* node, std::vector<std::uint32_t>& reads);
+
+    // ---- Control table (DESIGN.md §7 P2, -ae-control-table) -----------
+    /// True when merges read only a predecessor's control facts (existence,
+    /// bottom, lifetimes) from the control table.
+    virtual bool controlFactsOnly() const
+    {
+        return false;
+    }
+    /// Rewrite the control facts of every trace key written or touched since
+    /// the last sync. Called before every segment boundary, summary frame
+    /// boundary and control-table read, in both modes.
+    virtual void syncControl() {}
+    /// A singleton's control step: write the node's predicted control facts
+    /// and the flow class of each conditional in-edge.
+    virtual void controlStep(const ICFGNode*) {}
+    /// Print the control table's counters for pass label (when it is on).
+    virtual void reportControl(const char*) {}
+    /// Hint key of a node's control facts (state keys are node ids).
+    static constexpr std::uint32_t controlKey(std::uint32_t id)
+    {
+        return id | 0x80000000u;
+    }
+    const par::Hints& controlHints(const ICFGNode* node);
+    /// Run comp (through handleTopComponent when top), preceded by its
+    /// control step when it is a singleton and the control table is on.
+    void scheduleComponent(const ICFGWTOComp* comp, const CallICFGNode* caller, bool top);
+    /// The singleton whose control step ran just before the running visit;
+    /// its merge reads the conditional edges' flow classes from that step.
+    static const ICFGNode*& controlledNode();
+    struct ControlledScope
+    {
+        const ICFGNode* saved;
+        explicit ControlledScope(const ICFGNode* node) : saved(controlledNode())
+        {
+            controlledNode() = node;
+        }
+        ~ControlledScope()
+        {
+            controlledNode() = saved;
+        }
+        ControlledScope(const ControlledScope&) = delete;
+        ControlledScope& operator=(const ControlledScope&) = delete;
+    };
     const std::vector<std::uint32_t>& calleeClosure(const FunObjVar* fun);
     /// Prepare shared structures for a parallel phase (lazy caches filled).
     void prepareParallelPhase();
@@ -599,6 +645,7 @@ protected:
     }
     std::mutex hintMutex_;
     std::unordered_map<const ICFGWTOComp*, par::Hints> hintCache_;
+    std::unordered_map<const ICFGNode*, par::Hints> controlHintCache_;
     std::unordered_map<const FunObjVar*, std::vector<std::uint32_t>> calleeClosure_;
     std::unordered_map<const FunObjVar*, std::vector<std::uint32_t>> functionNodes_;
     summary::JournaledMap<Map<const ICFGNode*, NodeBS>> definedValues_{"defined", 20};

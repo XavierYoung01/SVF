@@ -48,6 +48,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -324,6 +325,10 @@ private:
     std::unordered_map<ActivationKey, std::size_t, ActivationKeyHash> pendingRequests_;
 };
 
+/// Segments that closed with dirty keys not yet taken (JournalCore::takeDirty):
+/// a derived table missed a sync point. Expected 0.
+std::atomic<std::uint64_t>& lateDirty();
+
 /// The summary part of one journaled table.
 class PartBase
 {
@@ -513,6 +518,58 @@ protected:
         return std::make_shared<const std::optional<Value>>(self().current(key));
     }
 
+    /// Keys written or touched outside events since the last takeDirty(),
+    /// in first-write order (only when trackDirty() is on).
+    bool trackDirty_ = false;
+    mutable std::vector<Key> dirty_;
+    mutable std::unordered_set<Key, Hash> dirtySet_;
+    void noteDirty(const Key& key) const
+    {
+        if (trackDirty_ && dirtySet_.insert(key).second)
+            dirty_.push_back(key);
+    }
+
+public:
+    /// Track the keys this table's writes and touches reach, so that a table
+    /// derived from it can be brought up to date (the control table, DESIGN.md
+    /// §7 P2). Both paths note the same accesses: the sequential one in
+    /// noteWrite/noteTouch, the parallel one in parWrite/parTouch.
+    void trackDirty(bool on)
+    {
+        trackDirty_ = on;
+    }
+    /// The keys noted since the last call, in first-write order: the running
+    /// event's inside a parallel phase, else the table's. Never opens a
+    /// segment. Keys still pending when a segment closed are counted
+    /// (summary::lateDirty(), expected 0).
+    std::vector<Key> takeDirty() const
+    {
+        std::vector<Key> out;
+        if (!trackDirty_)
+            return out;
+        if (par::active())
+            if (par::Event* event = par::current())
+            {
+                auto* state = static_cast<ParState*>(par::existingState(*event, *this));
+                if (state && !state->dirty.empty())
+                {
+                    out.swap(state->dirty);
+                    state->dirtySet.clear();
+                }
+                return out;
+            }
+        out.swap(dirty_);
+        dirtySet_.clear();
+        return out;
+    }
+    /// A whole-table reset outside events drops what was noted.
+    void clearDirty()
+    {
+        dirty_.clear();
+        dirtySet_.clear();
+    }
+
+protected:
     /// A read of a cell: an input unless the frame wrote it first.
     void noteRead(const Key& key) const
     {
@@ -528,6 +585,7 @@ protected:
     /// before this write as its input.
     void noteWrite(const Key& key) const
     {
+        noteDirty(key);
         if (!Journal::recording())
             return;
         Journal& journal = Journal::get();
@@ -568,6 +626,7 @@ protected:
 
     void noteTouch(const Key& key) const
     {
+        noteDirty(key);
         if (!Journal::recording())
             return;
         noteRead(key);
@@ -992,6 +1051,8 @@ protected:
     {
         parNoteWrite(key);
         state.known[key].written = true;
+        if (trackDirty_)
+            state.noteDirty(key);
     }
     void parTouch(ParState& state, const Key& key) const
     {
@@ -999,6 +1060,8 @@ protected:
         parNoteRead(state, key);
         parNoteWrite(key);
         state.known[key].touched = true;
+        if (trackDirty_)
+            state.noteDirty(key);
     }
 
     void parPublish(ParState& state, const par::Event& event, const par::PosPtr& pos) const
@@ -1156,6 +1219,8 @@ public:
         explicit ParState(const JournalCore& table) : table_(table) {}
         void closeSegment(const par::Event& event, const par::PosPtr& pos) override
         {
+            if (!dirty.empty())
+                ++lateDirty();
             table_.parPublish(*this, event, pos);
         }
         bool validate(const char*& why) const override
@@ -1205,6 +1270,14 @@ public:
         std::unordered_map<Key, std::size_t, Hash> logIndex;
         std::vector<ParPublished> published; ///< one entry per key: its latest version
         std::unordered_map<Key, std::size_t, Hash> publishedIndex;
+        /// Keys written or touched since the last takeDirty() (trackDirty()).
+        std::vector<Key> dirty;
+        std::unordered_set<Key, Hash> dirtySet;
+        void noteDirty(const Key& key)
+        {
+            if (dirtySet.insert(key).second)
+                dirty.push_back(key);
+        }
 
     private:
         const JournalCore& table_;

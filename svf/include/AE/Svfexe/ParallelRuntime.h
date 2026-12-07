@@ -165,6 +165,9 @@ unsigned threads();
 Event* current();
 /// The current event's state for table, opening a segment if needed.
 TableState& state(Event& event, const TableHandle& table);
+/// The event's state for table if it has one; never opens a segment (opening
+/// one first drains every submitted child).
+TableState* existingState(Event& event, const TableHandle& table);
 /// The open segment's position (opening one if needed).
 const PosPtr& segmentPosition(Event& event);
 /// Count a keyed access made in a phase outside any event (expected 0).
