@@ -1434,14 +1434,15 @@ void AbstractInterpretation::s1Report() const
     // Relational arms may run several passes; marks accumulate over the run,
     // so the last line holds the run's count.
     static unsigned passes = 0;
-    SVFUtil::outs() << "AE_S1_LATE_FIELDS pass=" << ++passes << " late_fields=" << late.size() << " late_bases=" << lateBases.size()
+    const bool markers = RelationalOptions::WalkMarkers();
+    SVFUtil::outs() << "AE_S1_LATE_FIELDS pass=" << ++passes << " markers=" << (markers ? 1 : 0)
+                    << " late_fields=" << late.size() << " late_bases=" << lateBases.size()
                     << " walked_bases=" << s1Marks_.size() << " walks=" << s1Walks_
                     << " all_cells_walk=" << (s1AllMark_ ? 1 : 0);
     for (const auto& [kind, count] : byKind)
         SVFUtil::outs() << " " << kind << "=" << count;
-    if (!late.empty())
-        SVFUtil::outs() << " FLAGGED: verdicts withheld (fields created on a base after a walk over it miss "
-                        "the walk's effect, S1)";
+    if (!markers && !late.empty())
+        SVFUtil::outs() << " FLAGGED: verdicts withheld (S1 exposure with walk markers disabled)";
     SVFUtil::outs() << '\n';
     // The first instances: AE_S1_LATE_FIELDS_SHOW=<n> (default 10).
     const char* showText = std::getenv("AE_S1_LATE_FIELDS_SHOW");
