@@ -348,7 +348,19 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         else if (increasing)
         {
             if (widenCycleState(*previous, *current, cycle))
+            {
                 increasing = false;
+                previous = cloneCycleHeadState(cycle);
+                // The previous body pass ran with the same widened head.
+                // Use its back-edge merge for the first narrowing step.
+                if (Options::LoopSkipRepeat() && narrowCycleState(*previous, *current, cycle))
+                {
+                    // Exits read the merged head on a stable narrowing.
+                    if (mergeStatesFromPredecessors(cycle_head))
+                        handleICFGNode(cycle_head);
+                    break;
+                }
+            }
             previous = cloneCycleHeadState(cycle);
         }
         else
