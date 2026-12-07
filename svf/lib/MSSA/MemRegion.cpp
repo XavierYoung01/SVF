@@ -28,6 +28,8 @@
  */
 
 #include "Util/Options.h"
+#include "Util/ExtAPI.h"
+#include <algorithm>
 #include "MemoryModel/PointerAnalysisImpl.h"
 #include "MSSA/MemRegion.h"
 #include "MSSA/MSSAMuChi.h"
@@ -624,8 +626,92 @@ bool MRGenerator::handleCallsiteModRef(NodeBS& mod, NodeBS& ref, const CallICFGN
     bool refchanged = addRefSideEffectOfCallSite(cs, ref);
     // add mod set
     bool modchanged = addModSideEffectOfCallSite(cs, mod);
+    if (Options::ExtUnmodelledWrites())
+    {
+        const NodeBS& written = externalWriteTargets(cs);
+        if (!written.empty())
+        {
+            refchanged |= addRefSideEffectOfCallSite(cs, written);
+            modchanged |= addUnfilteredModSideEffectOfCallSite(cs, written);
+        }
+    }
 
     return refchanged || modchanged;
+}
+
+const NodeBS& MRGenerator::externalWriteTargets(const CallICFGNode* cs)
+{
+    const auto cached = externalWriteTargets_.find(cs);
+    if (cached != externalWriteTargets_.end())
+        return cached->second;
+    NodeBS& targets = externalWriteTargets_[cs];
+    PAG* pag = pta->getPAG();
+    const auto addAllObjects = [&]()
+    {
+        for (auto it = pag->begin(); it != pag->end(); ++it)
+            if (SVFUtil::isa<ObjVar>(it->second) && !pag->isNullOrBlkObj(it->first))
+                targets.set(it->first);
+    };
+    // memcpy, memset, strcpy and strcat write every cell when the
+    // destination is unknown (AE weakenByteCopyDestination; Room #2294).
+    if (const FunObjVar* callee = cs->getCalledFunction())
+    {
+        bool byteCopy = false;
+        for (const std::string& annotation : ExtAPI::getExtAPI()->getExtFuncAnnotations(callee))
+            for (const char* model : {"MEMCPY", "MEMSET", "STRCPY", "STRCAT"})
+                byteCopy |= annotation.find(model) != std::string::npos;
+        if (byteCopy && cs->arg_size() > 0)
+        {
+            const auto& points = pta->getPts(cs->getArgument(0)->getId());
+            if (points.empty() || pta->containBlackHoleNode(points))
+                addAllObjects();
+        }
+    }
+    const auto addObject = [&](NodeID id)
+    {
+        if (pag->isNullOrBlkObj(id) || !pag->getGNode(id) || !SVFUtil::isa<ObjVar>(pag->getGNode(id)))
+            return;
+        const BaseObjVar* base = pag->getBaseObject(id);
+        targets.set(base->getId());
+        targets |= pag->getAllFieldsObjVars(base);
+        targets.set(id);
+    };
+    for (const ExternalArgWrite& write : ExtAPI::getExtAPI()->externalArgWrites(cs))
+    {
+        if (write.rule != ExternalArgWrite::Whole && write.rule != ExternalArgWrite::Bounded &&
+                write.rule != ExternalArgWrite::Nested && write.rule != ExternalArgWrite::AliasOut)
+            continue;
+        const NodeID arg = cs->getArgument(write.arg)->getId();
+        // getline and strsep also write the string their slot points to.
+        const bool nested = write.rule == ExternalArgWrite::Nested ||
+                            write.writesSlotPointees();
+        if (pta->containBlackHoleNode(pta->getPts(arg)))
+        {
+            // The AE writes every cell for an unknown target (Room #2280 R1).
+            addAllObjects();
+            continue;
+        }
+        for (NodeID id : pta->getPts(arg))
+        {
+            addObject(id);
+            if (nested && !pag->isNullOrBlkObj(id))
+            {
+                const NodeBS chain = CollectPtsChain(id);
+                if (chain.test(pag->getBlackHoleNode()))
+                    addAllObjects();
+                for (NodeID reached : chain)
+                    addObject(reached);
+            }
+        }
+    }
+    const auto& globals = ExtAPI::getExtAPI()->externalGlobalWrites(cs->getCalledFunction());
+    if (!globals.empty())
+        for (auto it = pag->begin(); it != pag->end(); ++it)
+            if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(it->second))
+                if (base->isGlobalObj() &&
+                        std::find(globals.begin(), globals.end(), base->getName()) != globals.end())
+                    addObject(base->getId());
+    return targets;
 }
 
 /*!

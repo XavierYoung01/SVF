@@ -32,6 +32,9 @@ public:
 
     /// Maximum number of field derivations for an object.
     static const Option<u32_t> MaxFieldLimit;
+    /// Unannotated external calls weakly write the memory their pointer
+    /// arguments reach (Room #2249/#2253).
+    static const Option<bool> ExtUnmodelledWrites;
 
     /// Whether to stage Andersen's with Steensgaard and cluster based on that data.
     static const Option<bool> ClusterAnder;

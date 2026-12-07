@@ -35,6 +35,7 @@
 #include "AE/Svfexe/RelationalOptions.h"
 #include "Util/CheckedInt64.h"
 #include "Util/Options.h"
+#include "Util/ExtAPI.h"
 
 #include <cassert>
 #include <algorithm>
@@ -1430,7 +1431,18 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
 {
     const AddressSet targets = getAddressSet(pointer, node);
     NodeBS destinations;
-    if (targets.hasUnknownObject())
+    bool unknown = targets.hasUnknownObject();
+    // With -ext-unmodelled-writes, a BlackHole Box target is an unknown
+    // destination too (Room #2285/#2294); before, the copy skipped it.
+    if (!unknown && Options::ExtUnmodelledWrites() && targets.isFinite())
+        for (Location location : targets)
+            if (const auto* object = location.isNull() ? nullptr : objectAt(location))
+                if (svfir->isBlkObj(object->getId()))
+                {
+                    unknown = true;
+                    ++byteCopyUnknownTarget_;
+                }
+    if (unknown)
     {
         // Points-to analysis can still name candidate bases when Box lost an
         // address facet. If it also has an unknown target, weaken all cells.
@@ -1468,6 +1480,310 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
     for (NodeID id : cells)
         if (const auto* object = svfir->getObjVar(id))
             weakenMemoryCell(*object, AddressSet::bottom(), node);
+}
+
+void AbstractInterpretation::weakenMemoryRange(const ValVar* pointer, const Interval& bytes,
+        const ICFGNode* node)
+{
+    const AddressSet targets = getAddressSet(pointer, node);
+    std::int64_t length = 0;
+    bool unknown = targets.hasUnknownObject() || !targets.isFinite();
+    if (!unknown)
+        for (Location location : targets)
+            if (const auto* object = location.isNull() ? nullptr : objectAt(location))
+                unknown |= svfir->isBlkObj(object->getId());
+    if (unknown || bytes.isBottom() ||
+            !bytes.lower().isFinite() || bytes.lower().value() < Rational(0) ||
+            !bytes.upper().isFinite() || !bytes.upper().value().tryToInt64(length))
+    {
+        weakenExternalPointees(pointer, node);
+        return;
+    }
+    if (length <= 0)
+        return;
+    NodeBS weakened;
+    const auto weaken = [&](NodeID id)
+    {
+        if (weakened.test_and_set(id))
+            if (const auto* object = svfir->getObjVar(id))
+                weakenMemoryCell(*object, AddressSet::bottom(), node);
+    };
+    for (Location location : targets)
+    {
+        const ObjVar* target = location.isNull() ? nullptr : objectAt(location);
+        if (!target || svfir->isNullOrBlkObj(target->getId()))
+            continue;
+        const BaseObjVar* base = svfir->getBaseObject(target->getId());
+        NodeBS fields = svfir->getAllFieldsObjVars(base);
+        fields.set(base->getId());
+        fields.set(target->getId());
+        const auto* typeInfo = base->getType()->getTypeInfo();
+        const auto& spans = typeInfo->getByteSpans();
+        const auto fieldCount = Options::ModelArrays() ? typeInfo->getNumOfFlattenElements()
+                                : typeInfo->getNumOfFlattenFields();
+        const bool boundedLayout = !base->isHeap() && !base->isFieldInsensitive() &&
+                                   fieldCount <= base->getMaxFieldOffsetLimit();
+        const auto* targetField = SVFUtil::dyn_cast<GepObjVar>(target);
+        const size_t start = targetField ? static_cast<size_t>(targetField->getConstantFieldIdx()) : 0;
+        if (!boundedLayout || start >= spans.size())
+        {
+            for (NodeID id : fields)
+                weaken(id);
+            continue;
+        }
+        const std::uint64_t begin = spans[start].begin;
+        const std::uint64_t end = begin + static_cast<std::uint64_t>(length);
+        for (NodeID id : fields)
+        {
+            const auto* object = svfir->getObjVar(id);
+            const auto* field = object ? SVFUtil::dyn_cast<GepObjVar>(object) : nullptr;
+            // The aggregate base summarizes the whole object.
+            const bool separateField = field || (!base->getType()->isStructTy() &&
+                                                 !base->getType()->isArrayTy());
+            const size_t index = field ? static_cast<size_t>(field->getConstantFieldIdx()) : 0;
+            if (!separateField || index >= spans.size() ||
+                    (spans[index].end > begin && spans[index].begin < end))
+                weaken(id);
+        }
+    }
+}
+
+void AbstractInterpretation::weakenExternalPointees(const ValVar* pointer, const ICFGNode* node)
+{
+    // Like weakenByteCopyDestination, except for an unknown Box target whose
+    // Andersen set is empty: the external then writes no program object, the
+    // same assumption the points-to analysis and the memory SSA mod set make.
+    // BlackHole in the Andersen set writes every cell; MRGenerator adds every
+    // object to the call's mod set in that case (Room #2280 R1).
+    const AddressSet targets = getAddressSet(pointer, node);
+    NodeBS destinations;
+    // A BlackHole Box target is an unknown object too, not "no object".
+    bool unknown = targets.hasUnknownObject() || !targets.isFinite();
+    if (!unknown)
+        for (Location location : targets)
+            if (const auto* object = location.isNull() ? nullptr : objectAt(location))
+                unknown |= svfir->isBlkObj(object->getId());
+    if (unknown)
+    {
+        ++externalWritesUnknownTarget_;
+        auto* pta = preAnalysis->getPointerAnalysis();
+        const auto& points = pta->getPts(pointer->getId());
+        if (pta->containBlackHoleNode(points))
+        {
+            ++externalWritesToAllCells_;
+            for (const auto& [location, content] : ensureState(node).memoryLayout().cells())
+                if (const auto* object = objectAt(location))
+                    if (!svfir->isNullOrBlkObj(object->getId()))
+                        destinations.set(object->getId());
+        }
+        else
+            for (NodeID id : points)
+                if (!svfir->isNullOrBlkObj(id))
+                    destinations.set(id);
+    }
+    else
+        for (Location location : targets)
+            if (const auto* object = location.isNull() ? nullptr : objectAt(location))
+                if (!svfir->isNullOrBlkObj(object->getId()))
+                    destinations.set(object->getId());
+    NodeBS cells;
+    for (NodeID id : destinations)
+    {
+        const BaseObjVar* base = svfir->getBaseObject(id);
+        cells |= svfir->getAllFieldsObjVars(base);
+        cells.set(base->getId());
+        cells.set(id);
+    }
+    for (NodeID id : cells)
+        if (const auto* object = svfir->getObjVar(id))
+            weakenMemoryCell(*object, AddressSet::bottom(), node);
+}
+
+void AbstractInterpretation::weakenReachableMemory(const ValVar* pointer, const ICFGNode* node)
+{
+    auto* pta = preAnalysis->getPointerAnalysis();
+    const auto& points = pta->getPts(pointer->getId());
+    if (points.empty() || pta->containBlackHoleNode(points))
+    {
+        weakenExternalPointees(pointer, node);
+        return;
+    }
+    NodeBS bases;
+    std::vector<NodeID> worklist;
+    const auto reach = [&](NodeID id)
+    {
+        if (svfir->isNullOrBlkObj(id) || !svfir->getObjVar(id))
+            return;
+        const BaseObjVar* base = svfir->getBaseObject(id);
+        if (bases.test_and_set(base->getId()))
+            worklist.push_back(base->getId());
+    };
+    for (NodeID id : points)
+        reach(id);
+    while (!worklist.empty())
+    {
+        const BaseObjVar* base = svfir->getBaseObject(worklist.back());
+        worklist.pop_back();
+        NodeBS fields = svfir->getAllFieldsObjVars(base);
+        fields.set(base->getId());
+        for (NodeID field : fields)
+            for (NodeID id : pta->getPts(field))
+                reach(id);
+    }
+    for (NodeID baseId : bases)
+    {
+        const BaseObjVar* base = svfir->getBaseObject(baseId);
+        NodeBS fields = svfir->getAllFieldsObjVars(base);
+        fields.set(base->getId());
+        for (NodeID id : fields)
+            if (const auto* object = svfir->getObjVar(id))
+                weakenMemoryCell(*object, AddressSet::bottom(), node);
+    }
+}
+
+void AbstractInterpretation::weakenGlobalObject(const std::string& name, const ICFGNode* node)
+{
+    static Map<std::string, NodeID> globals;
+    static bool indexed = false;
+    if (!indexed)
+    {
+        indexed = true;
+        for (auto it = svfir->begin(); it != svfir->end(); ++it)
+            if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(it->second))
+                if (base->isGlobalObj())
+                    globals.emplace(base->getName(), base->getId());
+    }
+    const auto found = globals.find(name);
+    if (found == globals.end())
+        return;
+    const BaseObjVar* base = svfir->getBaseObject(found->second);
+    NodeBS fields = svfir->getAllFieldsObjVars(base);
+    fields.set(base->getId());
+    for (NodeID id : fields)
+        if (const auto* object = svfir->getObjVar(id))
+            weakenMemoryCell(*object, AddressSet::bottom(), node);
+}
+
+void AbstractInterpretation::weakenSlotPointees(const ValVar* pointer, const ICFGNode* node)
+{
+    auto* pta = preAnalysis->getPointerAnalysis();
+    const auto& slots = pta->getPts(pointer->getId());
+    if (pta->containBlackHoleNode(slots))
+    {
+        weakenExternalPointees(pointer, node);
+        return;
+    }
+    NodeBS destinations;
+    bool all = false;
+    for (NodeID id : slots)
+    {
+        if (svfir->isNullOrBlkObj(id) || !svfir->getObjVar(id))
+            continue;
+        const BaseObjVar* base = svfir->getBaseObject(id);
+        NodeBS fields = svfir->getAllFieldsObjVars(base);
+        fields.set(base->getId());
+        for (NodeID field : fields)
+        {
+            const auto& points = pta->getPts(field);
+            all |= pta->containBlackHoleNode(points);
+            for (NodeID target : points)
+                if (!svfir->isNullOrBlkObj(target))
+                    destinations.set(target);
+        }
+    }
+    if (all)
+    {
+        ++externalWritesToAllCells_;
+        for (const auto& [location, content] : ensureState(node).memoryLayout().cells())
+            if (const auto* object = objectAt(location))
+                if (!svfir->isNullOrBlkObj(object->getId()))
+                    destinations.set(object->getId());
+    }
+    NodeBS cells;
+    for (NodeID id : destinations)
+    {
+        const BaseObjVar* base = svfir->getBaseObject(id);
+        cells |= svfir->getAllFieldsObjVars(base);
+        cells.set(base->getId());
+        cells.set(id);
+    }
+    for (NodeID id : cells)
+        if (const auto* object = svfir->getObjVar(id))
+            weakenMemoryCell(*object, AddressSet::bottom(), node);
+}
+
+SVF::AddressSet AbstractInterpretation::interiorAddresses(const SVF::AddressSet& pointees)
+{
+    if (pointees.hasUnknownObject() || !pointees.isFinite())
+        return AddressSet::top();
+    AddressSet result = AddressSet::bottom();
+    for (Location location : pointees)
+    {
+        if (location.isNull())
+        {
+            result.insert(location);
+            continue;
+        }
+        const ObjVar* object = objectAt(location);
+        if (!object || svfir->isBlkObj(object->getId()))
+            return AddressSet::top();
+        const BaseObjVar* base = svfir->getBaseObject(object->getId());
+        NodeBS fields = svfir->getAllFieldsObjVars(base);
+        fields.set(base->getId());
+        fields.set(object->getId());
+        for (NodeID id : fields)
+            if (const auto* field = svfir->getObjVar(id))
+                result.insert(adapter_.location(*field));
+    }
+    return result;
+}
+
+void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t arg, s32_t source,
+        s32_t flags, const ICFGNode* node)
+{
+    const ValVar* slot = call->getArgument(arg);
+    AddressSet value = AddressSet::bottom();
+    if (source >= 0)
+        value.joinWith(interiorAddresses(getAddressSet(call->getArgument(source), node)));
+    if (flags & ExternalArgWrite::Self)
+    {
+        // The new slot value lies inside the string the slot held before.
+        const AddressSet slots = getAddressSet(slot, node);
+        AddressSet current = AddressSet::bottom();
+        if (slots.hasUnknownObject() || !slots.isFinite())
+            current = AddressSet::top();
+        else
+        {
+            State& state = ensureState(node);
+            for (Location location : slots)
+            {
+                const ObjVar* object = location.isNull() ? nullptr : objectAt(location);
+                if (!object)
+                    continue;
+                if (svfir->isBlkObj(object->getId()) ||
+                        !state.memoryLayout().contains(adapter_.location(*object)))
+                {
+                    current = AddressSet::top();
+                    break;
+                }
+                current.joinWith(state.addressSet(memoryVariable(*object, state)));
+            }
+        }
+        value.joinWith(interiorAddresses(current));
+    }
+    if (flags & ExternalArgWrite::MayBeNew)
+        value.joinWith(blackHoleAddressSet());
+    if (flags & ExternalArgWrite::MayBeNull)
+        value.insert(Location::null());
+    ++externalAliasStores_;
+    if (std::getenv("AE_EXT_WRITE_DEBUG"))
+    {
+        const AddressSet slots = getAddressSet(slot, node);
+        SVFUtil::errs() << "AE_EXT_ALIAS node=" << node->getId() << " slots_finite=" << slots.isFinite()
+                        << " slots=" << (slots.isFinite() ? slots.size() : 0) << " value_finite=" << value.isFinite()
+                        << " value=" << (value.isFinite() ? value.size() : 0) << " null=" << value.hasIntersection(AddressSet::singleton(Location::null())) << '\n';
+    }
+    storeValue(slot, getInterval(slot, node), value, node, slot->getType());
 }
 
 void AbstractInterpretation::storeValue(const ValVar* pointer,

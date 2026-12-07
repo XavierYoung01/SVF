@@ -258,6 +258,29 @@ public:
 
     /// Weakens every modeled field of each possible destination object.
     void weakenByteCopyDestination(const ValVar* pointer, const ICFGNode* node);
+    void printExternalWriteCensus();
+    /// Weakly set to Top the cells of bytes [p, p + bytes) for each target of
+    /// pointer; the whole object when the layout or the length is unknown.
+    void weakenMemoryRange(const ValVar* pointer, const Interval& bytes, const ICFGNode* node);
+    /// Weakly set to Top every object pointer may point to (external writes).
+    void weakenExternalPointees(const ValVar* pointer, const ICFGNode* node);
+    std::size_t externalWritesToAllCells_ = 0;
+    std::size_t externalWritesUnknownTarget_ = 0;
+    std::size_t byteCopyUnknownTarget_ = 0;
+    /// Weakly set to Top every object reachable from pointer (Andersen closure).
+    void weakenReachableMemory(const ValVar* pointer, const ICFGNode* node);
+    /// Weakly set to Top the objects the slots of pointer may point to
+    /// (Andersen, one level below the slots): getline and strsep write them.
+    void weakenSlotPointees(const ValVar* pointer, const ICFGNode* node);
+    /// Every field of every object in pointees; Top for an unknown object.
+    SVF::AddressSet interiorAddresses(const SVF::AddressSet& pointees);
+    /// Set the slots of an AliasOut argument to the interior of its source
+    /// (strtol's endptr, strsep's *stringp), at the return node.
+    void storeExternalAlias(const CallICFGNode* call, u32_t arg, s32_t source, s32_t flags,
+                            const ICFGNode* node);
+    std::size_t externalAliasStores_ = 0;
+    /// Weakly set to Top every cell of the global object with this name.
+    void weakenGlobalObject(const std::string& name, const ICFGNode* node);
     /// Zero every fully covered scalar cell. A missing extent means calloc.
     void zeroMemoryObject(const BaseObjVar& base, const ICFGNode* node,
                           const Interval* extent = nullptr);
