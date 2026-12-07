@@ -43,7 +43,9 @@ std::uint64_t producerAt(const Frame* frame, std::size_t node);
 /// a table; keep(table, i) clears every slot but i (a frame trimmed to its exit).
 void* table(Frame* frame, std::uint32_t table, void* (*make)(std::size_t), void (*drop)(void*),
             void (*keep)(void*, std::size_t));
-std::uint32_t registerTable();
+/// Register a table kind before the analysis; every frame creates its tables
+/// when it starts (step 4: no lazy creation while tasks share a frame).
+std::uint32_t registerTable(void* (*make)(std::size_t), void (*drop)(void*), void (*keep)(void*, std::size_t));
 } // namespace ovl
 
 template <typename Node, typename V>
@@ -154,7 +156,7 @@ public:
     void enableOverlay()
     {
         if (overlay_ < 0)
-            overlay_ = static_cast<std::int32_t>(ovl::registerTable());
+            overlay_ = static_cast<std::int32_t>(ovl::registerTable(&makeSlots, &dropSlots, &keepSlot));
     }
 
     iterator find(key_type key)
@@ -388,10 +390,12 @@ public:
         if (slots_.size() < count)
             slots_.resize(count, nullptr);
     }
+    // Slots are read and written atomically: activations of one function on
+    // different threads (parallel C step 4) insert the same node.
     std::size_t count(key_type key) const
     {
         const std::size_t index = key->getId();
-        return index < slots_.size() && slots_[index] ? 1 : 0;
+        return index < slots_.size() && __atomic_load_n(&slots_[index], __ATOMIC_RELAXED) ? 1 : 0;
     }
     const_iterator find(key_type key) const
     {
@@ -409,18 +413,18 @@ public:
             }
             slots_.resize(index + 1, nullptr);
         }
-        if (slots_[index])
+        key_type expected = nullptr;
+        if (!__atomic_compare_exchange_n(&slots_[index], &expected, key, false, __ATOMIC_RELAXED,
+                                         __ATOMIC_RELAXED))
             return {const_iterator(&slots_, index), false};
-        slots_[index] = key;
         size_.fetch_add(1, std::memory_order_relaxed);
         return {const_iterator(&slots_, index), true};
     }
     std::size_t erase(key_type key)
     {
         const std::size_t index = key->getId();
-        if (index >= slots_.size() || !slots_[index])
+        if (index >= slots_.size() || !__atomic_exchange_n(&slots_[index], nullptr, __ATOMIC_RELAXED))
             return 0;
-        slots_[index] = nullptr;
         size_.fetch_sub(1, std::memory_order_relaxed);
         return 1;
     }

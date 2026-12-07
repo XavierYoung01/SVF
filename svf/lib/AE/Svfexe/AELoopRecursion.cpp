@@ -303,6 +303,8 @@ bool AbstractInterpretation::widenCycleState(
     return fixpoint;
 }
 
+thread_local AbstractInterpretation::LoopAddressGrowth* AbstractInterpretation::loopAddressGrowth_ = nullptr;
+
 void AbstractInterpretation::widenGrowingAddresses(const State& previous, State& joined)
 {
     const u32_t threshold = RelationalOptions::LoopAddressGrowth();
@@ -496,8 +498,10 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         {
             const PreList& list = preList(cycle);
             const ComponentContext base = callContext();
+            const ActTask actTask = actTaskCapture();
             pre::run(list.dag, [&](std::uint32_t index)
             {
+                ActTaskScope task(actTask);
                 ContextScope scope(base);
                 KeyScope keys(list.keyReads[index], list.keyAdds[index]);
                 handleWTOComponent(list.comps[index], caller);

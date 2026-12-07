@@ -632,7 +632,8 @@ protected:
     /// Option C: the nodes of the component whose memo key is being collected.
     /// A return site whose call is among them reads the callee output that the
     /// component's own run produces, so its key leaves that output out.
-    Set<const ICFGNode*> cKeyInside_;
+    /// Per thread: tasks collect different components' keys at once (step 4).
+    static thread_local Set<const ICFGNode*> cKeyInside_;
     void cKeyBegin(const ICFGWTOComp* comp);
     bool cKeySkipsCalleeOutput(const ICFGNode* node) const;
     struct ContextScope
@@ -643,6 +644,27 @@ protected:
         ~ContextScope();
         ContextScope(const ContextScope&) = delete;
         ContextScope& operator=(const ContextScope&) = delete;
+    };
+    /// Parallel C step 4: the activation a task belongs to (overlay chain,
+    /// activation stack), captured before its DAG runs. ActTaskScope installs
+    /// it on the running thread when that thread is in another activation (a
+    /// worker, or a thread helping another DAG while it waits).
+    struct ActTask
+    {
+        void* top = nullptr;
+        std::vector<std::uint64_t> stack;
+        std::uint32_t via = 0;
+        void* forced = nullptr;
+    };
+    static ActTask actTaskCapture();
+    struct ActTaskScope
+    {
+        ActTask saved;
+        bool installed = false;
+        explicit ActTaskScope(const ActTask& task);
+        ~ActTaskScope();
+        ActTaskScope(const ActTaskScope&) = delete;
+        ActTaskScope& operator=(const ActTaskScope&) = delete;
     };
 
     // Pre-scheduled runtime (parallel-dep-20261207, Room #1577): one task DAG
@@ -891,7 +913,9 @@ protected:
         std::map<SVF::Variable, u32_t> steps;
         size_t widened = 0;
     };
-    LoopAddressGrowth* loopAddressGrowth_ = nullptr;
+    // Per thread (parallel C step 4): each loop's handler sets it and widens on
+    // its own thread, while other threads handle other loops.
+    static thread_local LoopAddressGrowth* loopAddressGrowth_;
     void widenGrowingAddresses(const State& previous, State& joined);
     bool shouldApplyNarrowing(const FunObjVar* fun);
 };

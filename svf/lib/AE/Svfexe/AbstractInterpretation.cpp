@@ -47,6 +47,14 @@
 using namespace SVF;
 using namespace SVFUtil;
 namespace SVF { void aeLoopProfileActivation(const FunObjVar* fun); }
+namespace
+{
+std::mutex& componentMemoMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+} // namespace
 
 static const Option<bool> ComponentMemoCheckOption(
     "ae-component-memo-check",
@@ -445,6 +453,11 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         while (!copy.empty())
             roots.push_back(copy.pop());
         ovlPrepare(roots);
+        if (ovlOn() && pre::threads() > 1 && ComponentMemoCheckOption())
+        {
+            SVFUtil::errs() << "AE_OVL: the memo check runs at one thread (its journal and counts are shared)\n";
+            std::exit(2);
+        }
     }
     while (!entryFunctions.empty())
     {
@@ -1137,7 +1150,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     std::optional<summary::Cache::Key> key;
     // At one thread tasks nest like calls, so the cache's journal frames stay
     // balanced (measurement only, AE_PRE_SPAN); more threads are unsupported.
-    if (cache.enabled() && caller && pre::inPhase() && pre::threads() > 1)
+    if (cache.enabled() && caller && pre::inPhase() && pre::threads() > 1 && !entryCallerOnly())
     {
         SVFUtil::errs() << "AE_PRE_THREADS: the summary cache needs AE_PRE_THREADS=1 under the pre-scheduled runtime\n";
         std::abort();
@@ -1252,8 +1265,10 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         // read or write set meets its own.
         const PreList& list = preList(fun);
         const ComponentContext base = callContext();
+        const ActTask actTask = actTaskCapture();
         pre::run(list.dag, [&](std::uint32_t index)
         {
+            ActTaskScope task(actTask);
             ContextScope scope(base);
             KeyScope keys(list.keyReads[index], list.keyAdds[index]);
             runComponent(list.comps[index]);
@@ -1430,9 +1445,17 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     // Overlay heads keep their memo inputs in the activation frames (step 2):
     // the previous activation from this call site supplies the input.
     const bool overlayHead = ovlHead(head);
-    const auto previous = std::as_const(componentMemo_.inputs).find(key);
-    const ComponentInput* prior = overlayHead ? ovlMemoPrev(head)
-                                  : previous != componentMemo_.inputs.end() ? &previous->second : nullptr;
+    // Root and recursive heads share the map; tasks of one DAG insert other
+    // heads' keys at once (a key's own entry is touched by one task at a time).
+    const ComponentInput* prior = nullptr;
+    if (overlayHead)
+        prior = ovlMemoPrev(head);
+    else
+    {
+        std::lock_guard<std::mutex> guard(componentMemoMutex());
+        const auto previous = std::as_const(componentMemo_.inputs).find(key);
+        prior = previous != componentMemo_.inputs.end() ? &previous->second : nullptr;
+    }
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
     // AE_NO_MEMO (experiment): never reuse a component run, so every check runs.
     static const bool noMemo = std::getenv("AE_NO_MEMO") != nullptr;
@@ -1474,7 +1497,10 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             if (overlayHead)
                 ovlMemoStore(head, std::move(*input));
             else
+            {
+                std::lock_guard<std::mutex> guard(componentMemoMutex());
                 componentMemo_.inputs.insert_or_assign(key, std::move(*input));
+            }
         }
         return true;
     }
@@ -1487,7 +1513,10 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     if (overlayHead)
         ovlMemoStore(head, std::move(*input));
     else
+    {
+        std::lock_guard<std::mutex> guard(componentMemoMutex());
         componentMemo_.inputs.insert_or_assign(key, std::move(*input));
+    }
     return false;
 }
 

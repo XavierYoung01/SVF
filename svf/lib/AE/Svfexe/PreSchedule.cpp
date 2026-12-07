@@ -718,26 +718,58 @@ void AbstractInterpretation::preCensusReport() const
 
 namespace act
 {
+// Step 4: counters are atomic, the activation stack is per thread (a task
+// installs its activation's, ActTaskScope), and the per-node vectors are
+// sized before the phase; overlay nodes keep theirs in their frame.
+using Counter = std::atomic<std::uint64_t>;
 bool on = false, checked = false;
-std::uint64_t nextId = 0;
-std::vector<std::uint64_t> stack;
-std::vector<std::uint64_t> handledBy;              // by ICFG node id
-std::unordered_map<NodeID, std::uint64_t> lastRun; // component head -> activation
-std::uint64_t activations = 0, skippedRecursive = 0, retired = 0, memoPut = 0,
-              memoMismatch = 0, memoLive = 0, finishPut = 0;
+Counter nextId{0};
+thread_local std::vector<std::uint64_t> stack;
+std::vector<std::uint64_t> handledBy; // by ICFG node id
+std::vector<std::uint64_t> lastRun;   // by component head id: activation of its last run (0: none)
+Counter activations{0}, skippedRecursive{0}, retired{0}, memoPut{0},
+        memoMismatch{0}, memoLive{0}, finishPut{0};
 // Covered components' writes outside their own nodes (Room #1799, false Safe B).
-std::uint64_t outsidePut = 0, outsideLive = 0, outsideNoState = 0, outsideNoRetired = 0,
-              outsideMismatch = 0, outsideRetSite = 0;
-std::uint64_t hitRefused = 0;   // P1: hits turned into misses
-std::uint64_t refusedAfterEmptyRun = 0, emptyRuns = 0;
-std::uint64_t hitCandidates = 0, forcedRefusals = 0; // AE_ACT_EMPTY_REFUSE_EVERY
-std::uint64_t liveRefused = 0, hits = 0;
-std::unordered_map<NodeID, bool> lastRunEmpty; // the last run never reached the head
+Counter outsidePut{0}, outsideLive{0}, outsideNoState{0}, outsideNoRetired{0},
+        outsideMismatch{0}, outsideRetSite{0};
+Counter hitRefused{0};   // P1: hits turned into misses
+Counter refusedAfterEmptyRun{0}, emptyRuns{0};
+Counter hitCandidates{0}, forcedRefusals{0}; // AE_ACT_EMPTY_REFUSE_EVERY
+Counter liveRefused{0}, hits{0};
+std::vector<std::uint8_t> lastRunEmpty; // by head id: the last run never reached the head
 // AE_ACT_HIT_CASES (diagnostic): a hit whose memo run had the same parent
 // activation as the current one (a loop in the caller) or another parent.
+std::mutex parentMutex;
 std::vector<std::uint64_t> parentOf;
-std::uint64_t hitSameParent = 0, hitOtherParent = 0, hitRoot = 0;
+Counter hitSameParent{0}, hitOtherParent{0}, hitRoot{0};
+std::uint64_t lastRunOf(NodeID head)
+{
+    return head < lastRun.size() ? lastRun[head] : 0;
+}
+template <typename T>
+T& slot(std::vector<T>& by, NodeID id)
+{
+    if (by.size() <= id)
+    {
+        if (pre::inPhase())
+        {
+            std::fprintf(stderr, "AE_ACT_EMPTY: node %u beyond the reserved slots\n", id);
+            std::abort();
+        }
+        by.resize(id + 1, 0);
+    }
+    return by[id];
+}
 } // namespace act
+
+namespace
+{
+std::mutex& actOutsideMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+} // namespace
 
 namespace SVF
 {
@@ -750,6 +782,7 @@ std::vector<std::uint32_t> localOf;
 std::vector<std::uint32_t> funSize;
 std::vector<std::uint32_t> exitLocal; // per overlay function: its exit node's local index
 static std::uint32_t tableCount = 0;
+static std::vector<void* (*)(std::size_t)> makes;
 static std::vector<void (*)(void*)> drops;
 static std::vector<void (*)(void*, std::size_t)> keeps;
 std::atomic<std::uint64_t> made{0}, live{0}, peak{0}, fallbacks{0}, viaReads{0}, prevTaken{0},
@@ -760,7 +793,7 @@ std::unordered_map<NodeID, summary::Cache::Context> shadowLast;
 std::uint64_t hitsCContext = 0;
 // A hit's put-back source must be the run that stored its memo input
 // (review P1, #1760): checked in actCoveredOverlay under AE_OVL_STRICT.
-std::uint64_t inputRunMismatch = 0;
+std::atomic<std::uint64_t> inputRunMismatch{0};
 std::atomic<std::uint64_t> memoStored{0};
 std::atomic<std::uint64_t> splitOverlay{0}; // split hits served by a record moved from the previous activation
 
@@ -776,6 +809,11 @@ struct Frame
     std::unique_ptr<Frame> prev; // the previous activation from the same call site in the same caller activation
     std::map<std::pair<NodeID, std::int32_t>, std::unique_ptr<Frame>> records; // (call node, callee) -> finished activation
     std::unordered_map<NodeID, std::shared_ptr<void>> memo; // component head -> AbstractInterpretation::OvlMemo
+    // Step 4: tasks of one activation run at once. headRun, records and memo
+    // (here and in the previous activation's frame) change under this lock;
+    // tables and producer are created by init and then index by node only.
+    std::mutex mutex;
+    void init(std::int32_t f);
     Frame()
     {
         const auto now = live.fetch_add(1) + 1;
@@ -812,25 +850,27 @@ thread_local Frame* top = nullptr;
 thread_local NodeID via = 0;        // 1 + the call node whose return site is being handled
 thread_local Frame* forced = nullptr; // reads of forced->fun go to this frame (put-back)
 static std::map<std::pair<NodeID, std::int32_t>, std::unique_ptr<Frame>> sharedRecords;
+static std::mutex sharedRecordsMutex;
 
-std::uint32_t registerTable()
+std::uint32_t registerTable(void* (*make)(std::size_t), void (*drop)(void*), void (*keep)(void*, std::size_t))
 {
-    drops.push_back(nullptr);
-    keeps.push_back(nullptr);
+    makes.push_back(make);
+    drops.push_back(drop);
+    keeps.push_back(keep);
     return tableCount++;
 }
 
-void* table(Frame* frame, std::uint32_t t, void* (*make)(std::size_t), void (*drop)(void*),
-            void (*keep)(void*, std::size_t))
+void Frame::init(std::int32_t f)
 {
-    if (frame->tables.size() <= t)
-        frame->tables.resize(tableCount, nullptr);
-    if (!frame->tables[t])
-    {
-        frame->tables[t] = make(funSize[frame->fun]);
-        drops[t] = drop;
-        keeps[t] = keep;
-    }
+    fun = f;
+    tables.resize(tableCount, nullptr);
+    for (std::uint32_t t = 0; t < tableCount; ++t)
+        tables[t] = makes[t](funSize[f]);
+    producer.assign(funSize[f], 0);
+}
+
+void* table(Frame* frame, std::uint32_t t, void* (*)(std::size_t), void (*)(void*), void (*)(void*, std::size_t))
+{
     return frame->tables[t];
 }
 
@@ -848,10 +888,13 @@ static Frame* ownerOf(NodeID call, bool& shared)
     return nullptr;
 }
 
-static std::map<std::pair<NodeID, std::int32_t>, std::unique_ptr<Frame>>* recordsOf(NodeID call)
+using Records = std::map<std::pair<NodeID, std::int32_t>, std::unique_ptr<Frame>>;
+/// The records of a call node's owner and the lock that guards them.
+static Records* recordsOf(NodeID call, std::mutex*& lock)
 {
     bool shared = false;
     Frame* owner = ownerOf(call, shared);
+    lock = shared ? &sharedRecordsMutex : owner ? &owner->mutex : nullptr;
     return shared ? &sharedRecords : owner ? &owner->records : nullptr;
 }
 
@@ -869,8 +912,10 @@ Frame* resolve(std::size_t node)
             return frame;
     if (via)
     {
-        if (auto* records = recordsOf(via - 1))
+        std::mutex* lock = nullptr;
+        if (auto* records = recordsOf(via - 1, lock))
         {
+            std::lock_guard<std::mutex> guard(*lock);
             const auto found = records->find({via - 1, f});
             if (found != records->end())
             {
@@ -914,8 +959,6 @@ std::uint64_t producerAt(const Frame* frame, std::size_t node)
 
 std::uint64_t& producerOf(Frame* frame, std::size_t node)
 {
-    if (frame->producer.empty())
-        frame->producer.assign(funSize[frame->fun], 0);
     return frame->producer[localOf[node]];
 }
 } // namespace ovl
@@ -962,15 +1005,46 @@ void AbstractInterpretation::ovlReport()
                  (unsigned long long)ovl::live.load(), (unsigned long long)ovl::prevTaken.load(),
                  (unsigned long long)ovl::recordsStored.load(), (unsigned long long)ovl::recordsMoved.load(),
                  (unsigned long long)ovl::hitsFromPrev.load(), (unsigned long long)ovl::hitsCContext,
-                 (unsigned long long)ovl::inputRunMismatch,
+                 (unsigned long long)ovl::inputRunMismatch.load(),
                  (unsigned long long)ovl::viaReads.load(),
                  (unsigned long long)ovl::viaAbsent.load(),
                  (unsigned long long)ovl::fallbacks.load(), sharedTables, componentMemo_.inputs.size(),
-                 (unsigned long long)ovl::memoStored.load(), (unsigned long long)ovl::splitOverlay);
+                 (unsigned long long)ovl::memoStored.load(), (unsigned long long)ovl::splitOverlay.load());
     // Post-analysis reads (digest, reports) see the shared slots only.
     ovl::sharedRecords.clear();
     ovl::on = false;
     ovlRan_ = true;
+}
+
+AbstractInterpretation::ActTask AbstractInterpretation::actTaskCapture()
+{
+    return ActTask{ovl::top, act::stack, ovl::via, ovl::forced};
+}
+
+AbstractInterpretation::ActTaskScope::ActTaskScope(const ActTask& task)
+{
+    // Activation ids are unique, so the same top frame and the same innermost
+    // activation at the same depth mean the same stack.
+    if (ovl::top == task.top && ovl::via == task.via && ovl::forced == task.forced &&
+            act::stack.size() == task.stack.size() &&
+            (task.stack.empty() || act::stack.back() == task.stack.back()))
+        return;
+    installed = true;
+    saved = ActTask{ovl::top, std::move(act::stack), ovl::via, ovl::forced};
+    ovl::top = static_cast<ovl::Frame*>(task.top);
+    act::stack = task.stack;
+    ovl::via = task.via;
+    ovl::forced = static_cast<ovl::Frame*>(task.forced);
+}
+
+AbstractInterpretation::ActTaskScope::~ActTaskScope()
+{
+    if (!installed)
+        return;
+    ovl::top = static_cast<ovl::Frame*>(saved.top);
+    act::stack = std::move(saved.stack);
+    ovl::via = saved.via;
+    ovl::forced = static_cast<ovl::Frame*>(saved.forced);
 }
 
 void AbstractInterpretation::ovlShadowRan(const ICFGNode* head)
@@ -984,6 +1058,8 @@ const AbstractInterpretation::ComponentInput* AbstractInterpretation::ovlMemoPre
     ovl::Frame* frame = ovl::resolve(head->getId());
     if (!frame || !frame->prev)
         return nullptr;
+    // Only this head's task touches the entry; the lock covers the map.
+    std::lock_guard<std::mutex> guard(frame->prev->mutex);
     const auto found = frame->prev->memo.find(head->getId());
     return found == frame->prev->memo.end() ? nullptr : &static_cast<OvlMemo*>(found->second.get())->input;
 }
@@ -997,6 +1073,7 @@ void AbstractInterpretation::ovlMemoStore(const ICFGNode* head, ComponentInput&&
         std::abort();
     }
     auto memo = std::make_shared<OvlMemo>(OvlMemo{std::move(input), act::stack.empty() ? 0 : act::stack.back()});
+    std::lock_guard<std::mutex> guard(frame->mutex);
     frame->memo[head->getId()] = std::move(memo);
     ++ovl::memoStored;
 }
@@ -1010,7 +1087,10 @@ bool AbstractInterpretation::ovlCallee(const FunObjVar* fun) const
 bool AbstractInterpretation::ovlHitPossible(const ICFGNode* head) const
 {
     ovl::Frame* frame = ovl::resolve(head->getId());
-    return frame && frame->prev && frame->prev->headRun.count(head->getId());
+    if (!frame || !frame->prev)
+        return false;
+    std::lock_guard<std::mutex> guard(frame->prev->mutex);
+    return frame->prev->headRun.count(head->getId()) != 0;
 }
 
 /// Whether the previous activation's frame holds a table at node.
@@ -1079,17 +1159,18 @@ bool AbstractInterpretation::actEmptyOn()
     {
         act::checked = true;
         act::on = std::getenv("AE_ACT_EMPTY") != nullptr;
-        // Parallel C step 3: under overlays (AE_OVL with AE_ENTRY_CALLER) the
-        // pre-scheduled runtime runs at one thread, in its task-DAG order.
-        // More threads wait for step 4 (thread-safe activation state).
+        // Parallel C: under overlays (AE_OVL with AE_ENTRY_CALLER) the
+        // pre-scheduled runtime runs C (step 3: one thread in DAG order;
+        // step 4: thread-safe activation state).
         const char* entryCaller = std::getenv("AE_ENTRY_CALLER");
         const bool overlays = std::getenv("AE_OVL") && entryCaller && std::atoi(entryCaller) > 0;
         const char* threadText = std::getenv("AE_PRE_THREADS");
         const unsigned long threadCount = threadText ? std::strtoul(threadText, nullptr, 10) : 0;
-        if (act::on && threadText && !(overlays && threadCount <= 1))
+        (void)threadCount;
+        if (act::on && threadText && !overlays)
         {
             SVFUtil::errs() << "AE_ACT_EMPTY: sequential runs only (unset AE_PRE_THREADS; "
-                               "AE_PRE_THREADS=1 is allowed under AE_OVL with AE_ENTRY_CALLER)\n";
+                               "the pre-scheduled runtime needs AE_OVL with AE_ENTRY_CALLER)\n";
             std::abort();
         }
     }
@@ -1127,9 +1208,12 @@ AbstractInterpretation::ActScope::ActScope(AbstractInterpretation& engine, const
     if (!active)
         return;
     const std::uint64_t id = ++act::nextId;
-    if (act::parentOf.size() <= id)
-        act::parentOf.resize(id + 1, 0);
-    act::parentOf[id] = act::stack.empty() ? 0 : act::stack.back();
+    {
+        std::lock_guard<std::mutex> guard(act::parentMutex);
+        if (act::parentOf.size() <= id)
+            act::parentOf.resize(id + 1, 0);
+        act::parentOf[id] = act::stack.empty() ? 0 : act::stack.back();
+    }
     act::stack.push_back(id);
     ++act::activations;
     if (recursive)
@@ -1148,12 +1232,14 @@ AbstractInterpretation::ActScope::ActScope(AbstractInterpretation& engine, const
             return;
         caller = context.back();
         auto* frame = new ovl::Frame();
-        frame->fun = f;
+        frame->init(f);
         frame->parent = ovl::top;
         frame->id = id;
         frame->context = context;
-        if (auto* records = ovl::recordsOf(caller->getId()))
+        std::mutex* lock = nullptr;
+        if (auto* records = ovl::recordsOf(caller->getId(), lock))
         {
+            std::lock_guard<std::mutex> guard(*lock);
             const auto found = records->find({caller->getId(), f});
             if (found != records->end())
             {
@@ -1207,12 +1293,14 @@ AbstractInterpretation::ActScope::~ActScope()
     done->prev.reset();
     for (auto& [key, record] : done->records)
         record->trimToExit();
-    auto* records = ovl::recordsOf(caller->getId());
+    std::mutex* lock = nullptr;
+    auto* records = ovl::recordsOf(caller->getId(), lock);
     if (!records)
     {
         std::fprintf(stderr, "AE_OVL: no frame owns call %u\n", caller->getId());
         std::abort();
     }
+    std::lock_guard<std::mutex> guard(*lock);
     (*records)[{caller->getId(), done->fun}] = std::move(done);
     ++ovl::recordsStored;
 }
@@ -1223,23 +1311,31 @@ void AbstractInterpretation::actHandled(const ICFGNode* node)
         return;
     if (ovl::on)
         if (ovl::Frame* frame = ovl::resolve(node->getId()))
+        {
             ovl::producerOf(frame, node->getId()) = act::stack.back();
-    if (act::handledBy.size() <= node->getId())
-        act::handledBy.resize(node->getId() + 1, 0);
-    act::handledBy[node->getId()] = act::stack.back();
+            return;
+        }
+    act::slot(act::handledBy, node->getId()) = act::stack.back();
 }
 
 void AbstractInterpretation::actRan(const ICFGNode* head)
 {
     if (ovl::on && !act::stack.empty())
         if (ovl::Frame* frame = ovl::resolve(head->getId()))
-            frame->headRun[head->getId()] = act::stack.back();
+        {
+            {
+                std::lock_guard<std::mutex> guard(frame->mutex);
+                frame->headRun[head->getId()] = act::stack.back();
+            }
+            act::emptyRuns += ovl::producerAt(frame, head->getId()) != act::stack.back();
+            return;
+        }
     if (act::on && !act::stack.empty())
     {
-        act::lastRun[head->getId()] = act::stack.back();
+        act::slot(act::lastRun, head->getId()) = act::stack.back();
         const bool empty = head->getId() >= act::handledBy.size() ||
                            act::handledBy[head->getId()] != act::stack.back();
-        act::lastRunEmpty[head->getId()] = empty;
+        act::slot(act::lastRunEmpty, head->getId()) = empty;
         act::emptyRuns += empty;
     }
 }
@@ -1255,7 +1351,13 @@ AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapsho
     if (ovl::Frame* frame = ovl::on ? ovl::resolve(nodes.front()->getId()) : nullptr)
     {
         ovl::Frame* prev = frame->prev.get();
-        const auto headRun = prev ? prev->headRun.find(nodes.front()->getId()) : decltype(prev->headRun.end()){};
+        std::uint64_t prevRun = 0;
+        if (prev)
+        {
+            std::lock_guard<std::mutex> guard(prev->mutex);
+            const auto found = prev->headRun.find(nodes.front()->getId());
+            prevRun = found == prev->headRun.end() ? 0 : found->second;
+        }
         for (const auto* node : nodes)
         {
             const auto live = abstractTrace_.find(node);
@@ -1264,7 +1366,7 @@ AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapsho
                 snapshot.emplace(node, ActCheckState{live->second, "live"});
                 continue;
             }
-            if (!prev || headRun == prev->headRun.end())
+            if (!prev || !prevRun)
             {
                 snapshot.emplace(node, ActCheckState{std::nullopt, "no-retired"});
                 continue;
@@ -1273,15 +1375,14 @@ AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapsho
             const auto old = abstractTrace_.find(node);
             if (old == abstractTrace_.end())
                 snapshot.emplace(node, ActCheckState{std::nullopt, "no-retired"});
-            else if (ovl::producerAt(prev, node->getId()) != headRun->second)
+            else if (ovl::producerAt(prev, node->getId()) != prevRun)
                 snapshot.emplace(node, ActCheckState{std::nullopt, "wrong-producer"});
             else
                 snapshot.emplace(node, ActCheckState{old->second, "put-back"});
         }
         return snapshot;
     }
-    const auto run = act::lastRun.find(nodes.front()->getId());
-    const auto memoRun = run == act::lastRun.end() ? 0 : run->second;
+    const auto memoRun = act::lastRunOf(nodes.front()->getId());
     for (const auto* node : nodes)
     {
         const auto live = abstractTrace_.find(node);
@@ -1405,9 +1506,12 @@ bool AbstractInterpretation::actHitUsable(const ICFGWTOComp* comp, const ICFGNod
     ovl::Frame* prev = frame ? frame->prev.get() : nullptr;
     if (frame && !prev)
         return false;
-    const auto run = act::lastRun.find(head->getId());
-    const std::uint64_t memoRun = prev ? prev->headRun.at(head->getId())
-                                  : run == act::lastRun.end() ? 0 : run->second;
+    std::uint64_t memoRun = act::lastRunOf(head->getId());
+    if (prev)
+    {
+        std::lock_guard<std::mutex> guard(prev->mutex);
+        memoRun = prev->headRun.at(head->getId());
+    }
     std::vector<const ICFGNode*> nodes;
     collectNodes(comp, nodes);
     const auto prevHas = [&](const ICFGNode* node)
@@ -1466,7 +1570,7 @@ bool AbstractInterpretation::actHitUsable(const ICFGWTOComp* comp, const ICFGNod
         if (found != actRetired_.end() && found->second.producer != memoRun)
         {
             ++act::hitRefused;
-            const bool afterEmpty = act::lastRunEmpty[head->getId()];
+            const bool afterEmpty = head->getId() < act::lastRunEmpty.size() && act::lastRunEmpty[head->getId()];
             act::refusedAfterEmptyRun += afterEmpty;
             if (act::hitRefused <= 10 && std::getenv("AE_ACT_EMPTY_VERBOSE"))
                 std::fprintf(stderr, "AE_ACT_EMPTY_REFUSED head=%u node=%u producer=%llu memo_run=%llu act=%llu last_run_empty=%d fun=%s\n",
@@ -1510,6 +1614,8 @@ bool AbstractInterpretation::entryJoins(const ICFGNode* entry, const ICFGNode* c
         return true;
     return callSite == context.back();
 }
+
+thread_local Set<const ICFGNode*> AbstractInterpretation::cKeyInside_;
 
 void AbstractInterpretation::cKeyBegin(const ICFGWTOComp* comp)
 {
@@ -1685,10 +1791,10 @@ void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
         actCoveredOverlay(comp, head, frame);
         return;
     }
-    const auto run = act::lastRun.find(head->getId());
-    const std::uint64_t memoRun = run == act::lastRun.end() ? 0 : run->second;
+    const std::uint64_t memoRun = act::lastRunOf(head->getId());
     ++act::hits;
     {
+        std::lock_guard<std::mutex> guard(act::parentMutex);
         const std::uint64_t now = act::stack.back();
         const std::uint64_t memoParent = memoRun < act::parentOf.size() ? act::parentOf[memoRun] : 0;
         const std::uint64_t nowParent = now < act::parentOf.size() ? act::parentOf[now] : 0;
@@ -1730,6 +1836,8 @@ void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
     // such as a ret's call result at its call node. Each comes back from the
     // retired table of that node, written by the run the memo entry describes,
     // unless this activation has already written it.
+    // A cache shared by the tasks (step 4); entries are never erased.
+    std::unique_lock<std::mutex> outsideLock(actOutsideMutex());
     auto outside = actOutside_.find(comp);
     if (outside == actOutside_.end())
     {
@@ -1748,6 +1856,7 @@ void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
         }
         outside = actOutside_.emplace(comp, std::move(writes)).first;
     }
+    outsideLock.unlock();
     for (const auto& [var, at] : outside->second)
     {
         if (hasAbsValue(var, at))
@@ -1777,7 +1886,17 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
 {
     auto* frame = static_cast<ovl::Frame*>(current);
     ovl::Frame* prev = frame->prev.get();
-    if (!prev || !prev->headRun.count(head->getId()))
+    if (!prev)
+    {
+        std::fprintf(stderr, "AE_OVL: hit without a previous run (head=%u)\n", head->getId());
+        std::abort();
+    }
+    // Both frames' maps change below; other tasks of this activation may
+    // touch other heads' entries meanwhile.
+    std::unique_lock<std::mutex> prevLock(prev->mutex, std::defer_lock);
+    std::unique_lock<std::mutex> frameLock(frame->mutex, std::defer_lock);
+    std::lock(prevLock, frameLock);
+    if (!prev->headRun.count(head->getId()))
     {
         std::fprintf(stderr, "AE_OVL: hit without a previous run (head=%u)\n", head->getId());
         std::abort();
@@ -1807,6 +1926,8 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
         frame->memo[head->getId()] = std::move(memo->second);
         prev->memo.erase(memo);
     }
+    frameLock.unlock();
+    prevLock.unlock();
     if (ovl::strict && pre::threads() <= 1)
     {
         auto& last = ovl::shadowLast[head->getId()];
@@ -1846,6 +1967,8 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
     }
     // Values the component writes at nodes outside it come from the previous
     // activation's tables at those nodes, unless this activation wrote them.
+    // A cache shared by the tasks (step 4); entries are never erased.
+    std::unique_lock<std::mutex> outsideLock(actOutsideMutex());
     auto outside = actOutside_.find(comp);
     if (outside == actOutside_.end())
     {
@@ -1861,6 +1984,7 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
         }
         outside = actOutside_.emplace(comp, std::move(writes)).first;
     }
+    outsideLock.unlock();
     for (const auto& [var, at] : outside->second)
     {
         if (hasAbsValue(var, at))
@@ -1895,6 +2019,7 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
     }
     // The component's calls did not run: their records (callee exits) come
     // from the previous activation, for return sites outside the component.
+    std::scoped_lock recordLocks(prev->mutex, frame->mutex);
     for (const ICFGNode* node : nodes)
         if (SVFUtil::isa<CallICFGNode>(node))
             for (auto it = prev->records.lower_bound({node->getId(), INT32_MIN});
@@ -2222,6 +2347,12 @@ const AbstractInterpretation::PreList& AbstractInterpretation::preList(const voi
 
 void AbstractInterpretation::preReserve(std::size_t slots)
 {
+    if (act::handledBy.size() < slots)
+        act::handledBy.resize(slots, 0);
+    if (act::lastRun.size() < slots)
+        act::lastRun.resize(slots, 0);
+    if (act::lastRunEmpty.size() < slots)
+        act::lastRunEmpty.resize(slots, 0);
     abstractTrace_.reserveNodes(slots);
     definedValues_.reserveNodes(slots);
     componentMemo_.lastContexts.reserveNodes(slots);
