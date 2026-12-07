@@ -40,6 +40,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <set>
 #include <utility>
@@ -56,6 +57,10 @@ std::mutex& componentMemoMutex()
 }
 } // namespace
 
+static const Option<bool> ComponentMemoEnabled(
+    "ae-component-memo",
+    "Reuse completed WTO components when their memo inputs match",
+    true);
 static const Option<bool> ComponentMemoCheckOption(
     "ae-component-memo-check",
     "Reexecute component memo hits and count changed states and query outcomes",
@@ -67,7 +72,15 @@ static const Option<bool> ComponentMemoRoutesOption(
 static const Option<bool> ComponentMemoSkipSharedCalls(
     "ae-component-memo-skip-shared-calls",
     "Recompute components containing a call to a function also called outside the component",
-    false);
+    true);
+static const Option<bool> ComponentMemoSkipInternalCalls(
+    "ae-component-memo-skip-internal-calls",
+    "Recompute components that can write a separate internal call return slot",
+    true);
+static const Option<bool> ComponentMemoExactLoadInputs(
+    "ae-component-memo-exact-load-inputs",
+    "Require exact memo inputs for loads and external model calls",
+    true);
 static const Option<bool> ComponentMemoInvalidateReturns(
     "ae-component-memo-invalidate-returns",
     "Invalidate a component's memo result when a call replaces its return state",
@@ -366,6 +379,167 @@ void AbstractInterpretation::analyseWithoutReporting()
 /// Analyze the entry functions selected by collectProgEntryFuns().
 /// Abstract state is shared across entry points so that functions analyzed from
 /// earlier entries are not re-analyzed from scratch.
+void AbstractInterpretation::printExternalWriteCensus()
+{
+    // Census of direct calls to externals without a write model (Room
+    // #2253/#2260): which pointer arguments are written and under which rule,
+    // which are exempt and why, and which point to memory holding pointers.
+    auto* pta = preAnalysis->getPointerAnalysis();
+    const auto holdsPointers = [&](const SVFVar* arg)
+    {
+        for (NodeID id : pta->getPts(arg->getId()))
+        {
+            if (svfir->isNullOrBlkObj(id) || !svfir->getObjVar(id))
+                continue;
+            const BaseObjVar* base = svfir->getBaseObject(id);
+            const SVFType* type = base->getType();
+            if (!type)
+                continue;
+            if (type->isPointerTy())
+                return true;
+            for (const SVFType* element : type->getTypeInfo()->getFlattenElementTypes())
+                if (element && element->isPointerTy())
+                    return true;
+        }
+        return false;
+    };
+    static const char* ruleNames[] = {"whole", "bounded", "nested", "alias-out", "exempt-annotation",
+                                      "exempt-readonly", "exempt-list"
+                                     };
+    struct CalleeCensus
+    {
+        std::string kind;
+        std::size_t calls = 0;
+        std::map<u32_t, std::string> rules;
+        std::set<u32_t> multiLevel;
+        std::set<u32_t> unknown;
+    };
+    std::map<std::string, CalleeCensus> callees;
+    std::size_t calls = 0, ruleCount[7] = {}, multiLevel = 0, globalModel = 0, globalUnmodelled = 0;
+    std::size_t unknownTargets = 0, noTargets = 0;
+    // Room #2297/#2300: outputs of these externals with an empty Andersen set
+    // that later reach a store's pointer operand (through copy, gep, phi or
+    // select). The AE reads them as unknown; Andersen and the memory SSA give
+    // the store no target, so a write through them is not seen.
+    std::size_t emptyReturns = 0, emptyReturnStores = 0, emptySlotLoads = 0, emptySlotLoadStores = 0;
+    NodeBS writtenSlots;
+    const auto reachesStore = [&](const SVFVar* start)
+    {
+        NodeBS seen;
+        std::vector<SVFVar*> pending{const_cast<SVFVar*>(start)};
+        while (!pending.empty())
+        {
+            SVFVar* var = pending.back();
+            pending.pop_back();
+            if (seen.test_and_set(var->getId()) == false)
+                continue;
+            if (var->hasIncomingEdges(SVFStmt::Store))
+                for (const SVFStmt* store : var->getIncomingEdges(SVFStmt::Store))
+                    if (store->getDstNode() == var)
+                        return true;
+            for (auto kind : {SVFStmt::Copy, SVFStmt::Gep, SVFStmt::Phi, SVFStmt::Select})
+                if (var->hasOutgoingEdges(kind))
+                    for (const SVFStmt* edge : var->getOutgoingEdges(kind))
+                        pending.push_back(edge->getDstNode());
+        }
+        return false;
+    };
+    for (auto it = icfg->begin(); it != icfg->end(); ++it)
+    {
+        const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second);
+        const FunObjVar* callee = call ? call->getCalledFunction() : nullptr;
+        const auto kind = ExtAPI::getExtAPI()->externalWriteKind(callee);
+        if (kind == ExtAPI::NoExternalWrite)
+            continue;
+        // An unmodelled pointer return that Andersen resolves to nothing.
+        if (const SVFVar* ret = call->getRetICFGNode()->getActualRet())
+            if (ret->isPointer() && pta->getPts(ret->getId()).empty())
+            {
+                ++emptyReturns;
+                if (reachesStore(ret))
+                    ++emptyReturnStores;
+            }
+        const auto writes = ExtAPI::getExtAPI()->externalArgWrites(call);
+        const bool globals = !ExtAPI::getExtAPI()->externalGlobalWrites(callee).empty();
+        const bool unmodelledGlobals = ExtAPI::getExtAPI()->writesUnmodelledGlobals(callee);
+        if (writes.empty() && !globals && !unmodelledGlobals)
+            continue;
+        ++calls;
+        globalModel += globals;
+        globalUnmodelled += unmodelledGlobals;
+        CalleeCensus& entry = callees[ExtAPI::externalBaseName(callee->getName())];
+        entry.kind = kind == ExtAPI::ExternalBody ? "body" : "decl";
+        ++entry.calls;
+        for (const ExternalArgWrite& write : writes)
+        {
+            ++ruleCount[write.rule];
+            entry.rules[write.arg] = ruleNames[write.rule];
+            if (write.rule <= ExternalArgWrite::AliasOut && holdsPointers(call->getArgument(write.arg)))
+            {
+                ++multiLevel;
+                entry.multiLevel.insert(write.arg);
+            }
+            if (write.rule <= ExternalArgWrite::AliasOut)
+            {
+                if (holdsPointers(call->getArgument(write.arg)))
+                    for (NodeID id : pta->getPts(call->getArgument(write.arg)->getId()))
+                        if (!svfir->isNullOrBlkObj(id) && svfir->getObjVar(id))
+                        {
+                            const BaseObjVar* base = svfir->getBaseObject(id);
+                            writtenSlots |= svfir->getAllFieldsObjVars(base);
+                            writtenSlots.set(base->getId());
+                            writtenSlots.set(id);
+                        }
+                const auto& points = pta->getPts(call->getArgument(write.arg)->getId());
+                if (pta->containBlackHoleNode(points))
+                {
+                    ++unknownTargets;
+                    entry.unknown.insert(write.arg);
+                }
+                else if (points.empty())
+                    ++noTargets;
+            }
+        }
+    }
+    for (const SVFStmt* stmt : svfir->getSVFStmtSet(SVFStmt::Load))
+    {
+        const auto* load = SVFUtil::cast<LoadStmt>(stmt);
+        const SVFVar* value = load->getLHSVar();
+        if (!value->isPointer() || !pta->getPts(value->getId()).empty())
+            continue;
+        if (!pta->getPts(load->getRHSVar()->getId()).toNodeBS().intersects(writtenSlots))
+            continue;
+        ++emptySlotLoads;
+        if (reachesStore(value))
+            ++emptySlotLoadStores;
+    }
+    for (const auto& [name, entry] : callees)
+    {
+        SVFUtil::outs() << "AE_EXT_WRITE callee=" << name << " kind=" << entry.kind << " calls=" << entry.calls << " args:";
+        for (const auto& [arg, rule] : entry.rules)
+            SVFUtil::outs() << ' ' << arg << '=' << rule << (entry.multiLevel.count(arg) ? "(holds-pointers)" : "")
+                            << (entry.unknown.count(arg) ? "(unknown-target)" : "");
+        SVFUtil::outs() << '\n';
+    }
+    SVFUtil::outs() << "AE_EXT_WRITE_SUMMARY flag=" << (Options::ExtUnmodelledWrites() ? "on" : "off")
+                    << " calls=" << calls << " callees=" << callees.size()
+                    << " whole=" << ruleCount[ExternalArgWrite::Whole]
+                    << " bounded=" << ruleCount[ExternalArgWrite::Bounded]
+                    << " nested=" << ruleCount[ExternalArgWrite::Nested]
+                    << " alias_out=" << ruleCount[ExternalArgWrite::AliasOut]
+                    << " exempt_annotation=" << ruleCount[ExternalArgWrite::ExemptAnnotation]
+                    << " exempt_readonly=" << ruleCount[ExternalArgWrite::ExemptReadOnly]
+                    << " exempt_list=" << ruleCount[ExternalArgWrite::ExemptList]
+                    << " written_holding_pointers=" << multiLevel
+                    << " unknown_target_args=" << unknownTargets << " no_target_args=" << noTargets
+                    << " global_model_calls=" << globalModel
+                    << " unmodelled_global_calls=" << globalUnmodelled
+                    << " empty_pts_returns=" << emptyReturns
+                    << " empty_pts_returns_stored_through=" << emptyReturnStores
+                    << " empty_pts_slot_loads=" << emptySlotLoads
+                    << " empty_pts_slot_loads_stored_through=" << emptySlotLoadStores << '\n';
+}
+
 void AbstractInterpretation::analyzeFromAllProgEntries()
 {
     // Trust assumption (v2.3, Room #2221/#2225): an external function reached
@@ -425,6 +599,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
                         << " mixed=" << mixed << " with_result=" << used << " writing=" << writing
                         << (writing ? " FLAGGED: verdicts withheld (external writes through a pointer are not applied)"
                             : "") << '\n';
+        printExternalWriteCensus();
         if (report && std::string(report) == "exit")
             std::exit(0);
     }
@@ -498,6 +673,11 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     actFinish();
     ovlReport();
     preDigest();
+    SVFUtil::outs() << "AE_EXT_WRITE_FALLBACK unknown_target=" << externalWritesUnknownTarget_
+                    << " all_cells=" << externalWritesToAllCells_
+                    << " bytecopy=" << byteCopyUnknownTarget_
+                    << " alias_stores=" << externalAliasStores_ << '\n';
+    s1Report();
 }
 
 /// Given a cmp operand, walk its SSA def edge to find the LoadStmt that
@@ -1047,6 +1227,12 @@ bool AbstractInterpretation::recordBranchRefinement(
 void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 {
     OvlAt ovlAt(node);
+    struct TransferScope
+    {
+        const ICFGNode* saved;
+        explicit TransferScope(const ICFGNode* node) : saved(transferNode()) { transferNode() = node; }
+        ~TransferScope() { transferNode() = saved; }
+    } transferScope(node);
     // Diagnostics (one thread): AE_TRACE_FIELD_BASE=<object id> names each node
     // whose handling created a field of that base; AE_TRACE_NODE=<node id>
     // logs every handling of that node, in order.
@@ -1149,6 +1335,8 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     {
         handleCallSite(callNode);
     }
+    else if (const RetICFGNode* retNode = SVFUtil::dyn_cast<RetICFGNode>(node))
+        utils->applyExternalAliasOutputs(retNode);
 
     // Run detectors
     {
@@ -1335,7 +1523,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
 }
 
 std::optional<AbstractInterpretation::ComponentInput>
-AbstractInterpretation::probeComponentInput(const ICFGNode* node)
+AbstractInterpretation::probeComponentInput(const ICFGNode* node, bool)
 {
     std::optional<State> output;
     const auto previous = std::as_const(abstractTrace_).find(node);
@@ -1418,24 +1606,14 @@ bool AbstractInterpretation::hasOutsideCalleeCaller(
 bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* comp,
                                                          bool& inputInstalled)
 {
+    if (!ComponentMemoEnabled())
+        return false;
+
     const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
     const ICFGNode* head = singleton ? singleton->getICFGNode()
                            : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
-    auto input = probeComponentInput(head);
-    if (!input)
-        return false;
-
-    // Keep the merged flow state separate from the enriched memoization key.
-    std::optional<State> mergedState;
-    if (Options::AESparsity() == AESparsity::Sparse)
-        mergedState = input->state;
-    CensusKey censusKey;
-    cKeyBegin(comp);
-    {
-        CensusAt censusAt(head);
-        collectComponentScalarInputs(head, input->state);
-    }
     Set<const ICFGNode*> visited{head};
+    std::vector<const ICFGNode*> body;
     if (!singleton)
     {
         std::vector<const ICFGWTOComp*> pending{comp};
@@ -1455,29 +1633,80 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                     pending.push_back(child);
             }
             if (visited.insert(node).second)
-            {
-                CensusAt censusAt(node);
-                collectComponentScalarInputs(node, input->state);
-            }
+                body.push_back(node);
         }
-        cKeyInside_.clear();
-        if (ComponentMemoRoutesOption())
-            for (const auto* node : visited)
-                if (node != head)
-                    collectComponentRouteInputs(node, visited, input->routes);
     }
     if (ComponentMemoSkipSharedCalls())
         for (const auto* node : visited)
             if (hasOutsideCalleeCaller(node, visited))
                 return false;
-    if (ComponentMemoGEPOffsets())
-        for (const auto& detector : detectors)
-            if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
-                input->gepOffsetRevision = overflow->gepOffsetRevision();
+    if (ComponentMemoSkipInternalCalls())
+        for (const auto* node : visited)
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node); call && !isExtCall(call))
+                return false;
+    const bool exactInput = ComponentMemoExactLoadInputs() &&
+        std::any_of(visited.begin(), visited.end(), [](const ICFGNode* node)
+    {
+        // Include models and their stub-function detector reads without
+        // keeping a second list of which externals inspect memory.
+        if (SVFUtil::isa<CallICFGNode>(node))
+            return true;
+        const auto& statements = node->getSVFStmts();
+        return std::any_of(statements.begin(), statements.end(), [](const SVFStmt* statement)
+        {
+            return SVFUtil::isa<LoadStmt>(statement);
+        });
+    });
+    // Re-entering a cycle reads its old body and pack states. Equality of
+    // entry and outside routes alone does not cover that warm start.
+    if (exactInput && !singleton)
+        return false;
+
     const summary::Cache::Key key{head, callContext()};
     // Overlay heads keep their memo inputs in the activation frames (step 2):
     // the previous activation from this call site supplies the input.
     const bool overlayHead = ovlHead(head);
+    auto input = probeComponentInput(head, exactInput);
+    if (!input)
+    {
+        // A relational probe can reject a new pack input before returning
+        // its Box input. The next execution supersedes the old Box key too.
+        if (exactInput && !overlayHead)
+        {
+            std::lock_guard<std::mutex> guard(componentMemoMutex());
+            componentMemo_.inputs.erase(key);
+        }
+        return false;
+    }
+
+    // Keep the merged flow state separate from the enriched memoization key.
+    std::optional<State> mergedState;
+    if (Options::AESparsity() == AESparsity::Sparse)
+        mergedState = input->state;
+    CensusKey censusKey;
+    cKeyBegin(comp);
+    {
+        CensusAt censusAt(head);
+        collectComponentScalarInputs(head, input->state);
+    }
+    for (const auto* node : body)
+    {
+        CensusAt censusAt(node);
+        collectComponentScalarInputs(node, input->state);
+    }
+    cKeyInside_.clear();
+    if (!singleton && ComponentMemoRoutesOption())
+        for (const auto* node : visited)
+            if (node != head)
+                collectComponentRouteInputs(node, visited, input->routes);
+    if (exactInput || input->state.hasWalkMarkers() ||
+            std::any_of(input->routes.begin(), input->routes.end(),
+                        [](const auto& route) { return route.second.state.hasWalkMarkers(); }))
+        input->layoutGeneration = summaryGeneration();
+    if (ComponentMemoGEPOffsets())
+        for (const auto& detector : detectors)
+            if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
+                input->gepOffsetRevision = overflow->gepOffsetRevision();
     // Root and recursive heads share the map; tasks of one DAG insert other
     // heads' keys at once (a key's own entry is touched by one task at a time).
     const ComponentInput* prior = nullptr;
@@ -1518,9 +1747,11 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             input->definedValues == prior->definedValues &&
             input->memorySupport == prior->memorySupport &&
             input->gepOffsetRevision == prior->gepOffsetRevision &&
-            input->state.isSubsetOf(prior->state) == CheckResult::True &&
-            prior->coversRoutes(*input) && !memoSharedCalleeMiss(comp, head) &&
-            actHitUsable(comp, head);
+            input->layoutGeneration == prior->layoutGeneration &&
+            (exactInput ? input->state.isIdenticalTo(prior->state) :
+                          input->state.isSubsetOf(prior->state) == CheckResult::True) &&
+            (exactInput ? prior->routes == input->routes : prior->coversRoutes(*input)) &&
+            !memoSharedCalleeMiss(comp, head) && actHitUsable(comp, head);
     if (covered)
     {
         // Verification keeps the fresh output. Associate it with the input
@@ -1579,6 +1810,11 @@ void AbstractInterpretation::handleCallSite(const ICFGNode* node)
         }
         else
         {
+            // An extapi.c body without a write model (fgets): apply its
+            // writes at the call, then run the body.
+            if (ExtAPI::getExtAPI()->externalWriteKind(callNode->getCalledFunction()) ==
+                    ExtAPI::ExternalBody)
+                utils->applyExternalWrites(callNode);
             // Handle both direct and indirect calls uniformly
             handleFunCall(callNode);
         }

@@ -39,6 +39,12 @@ const OptionMap<NodeIDAllocator::Strategy> Options::NodeAllocStrat(
 }
 );
 
+const Option<bool> Options::ExtUnmodelledWrites(
+    "ext-unmodelled-writes",
+    "Weakly set to Top the memory reached by pointer arguments of external calls without a write model",
+    true
+);
+
 const Option<u32_t> Options::MaxFieldLimit(
     "field-limit",
     "Maximum number of fields for field sensitive analysis",

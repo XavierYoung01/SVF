@@ -48,6 +48,7 @@
 #include "Util/SVFBugReport.h"
 #include "Util/WorkList.h"
 #include <map>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -266,6 +267,30 @@ public:
 
     /// Weakens every modeled field of each possible destination object.
     void weakenByteCopyDestination(const ValVar* pointer, const ICFGNode* node);
+    void printExternalWriteCensus();
+    /// Weakly set to Top the cells of bytes [p, p + bytes) for each target of
+    /// pointer; the whole object when the layout or the length is unknown.
+    void weakenMemoryRange(const ValVar* pointer, const Interval& bytes, const ICFGNode* node);
+    /// Weakly set to Top every object pointer may point to (external writes).
+    void weakenExternalPointees(const ValVar* pointer, const ICFGNode* node);
+    // Counted by running tasks under the pre-scheduled runtime.
+    std::atomic<std::size_t> externalWritesToAllCells_{0};
+    std::atomic<std::size_t> externalWritesUnknownTarget_{0};
+    std::atomic<std::size_t> byteCopyUnknownTarget_{0};
+    /// Weakly set to Top every object reachable from pointer (Andersen closure).
+    void weakenReachableMemory(const ValVar* pointer, const ICFGNode* node);
+    /// Weakly set to Top the objects the slots of pointer may point to
+    /// (Andersen, one level below the slots): getline and strsep write them.
+    void weakenSlotPointees(const ValVar* pointer, const ICFGNode* node);
+    /// Every field of every object in pointees; Top for an unknown object.
+    SVF::AddressSet interiorAddresses(const SVF::AddressSet& pointees);
+    /// Set the slots of an AliasOut argument to the interior of its source
+    /// (strtol's endptr, strsep's *stringp), at the return node.
+    void storeExternalAlias(const CallICFGNode* call, u32_t arg, s32_t source, s32_t flags,
+                            const ICFGNode* node);
+    std::atomic<std::size_t> externalAliasStores_{0};
+    /// Weakly set to Top every cell of the global object with this name.
+    void weakenGlobalObject(const std::string& name, const ICFGNode* node);
     /// Zero every fully covered scalar cell. A missing extent means calloc.
     void zeroMemoryObject(const BaseObjVar& base, const ICFGNode* node,
                           const Interval* extent = nullptr);
@@ -427,6 +452,7 @@ protected:
         bool hasDefinedValues;
         ComponentRoutes routes{};
         std::uint64_t gepOffsetRevision = 0;
+        std::uint64_t layoutGeneration = 0;
         bool coversRoutes(const ComponentInput& current) const;
     };
     /// Exact equality for summary-cache inputs: every facet of the state,
@@ -454,6 +480,7 @@ protected:
                    left.definedValues == right.definedValues &&
                    left.memorySupport == right.memorySupport &&
                    left.gepOffsetRevision == right.gepOffsetRevision &&
+                   left.layoutGeneration == right.layoutGeneration &&
                    left.state.isIdenticalTo(right.state) && left.routes == right.routes;
         }
         static std::size_t retentionCost(const ComponentInput& value)
@@ -468,7 +495,7 @@ protected:
     /// Changes when the PAG or the memory layout grows; summaries recorded
     /// under another generation never match.
     std::uint64_t summaryGeneration() const;
-    virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node);
+    virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node, bool exact);
     virtual void installComponentInput(const ICFGNode* node, ComponentInput input);
     virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}
     virtual void collectComponentRouteInputs(const ICFGNode*,
@@ -560,6 +587,30 @@ protected:
                            const SVF::AddressSet& addresses);
     void weakenMemoryCell(const ObjVar& object, const AddressSet& writtenAddresses,
                           const ICFGNode* node);
+    /// S1 census (Room #2369, #2385; parallel-dep-20261207/review.md, "S1
+    /// census"). A walk applies one effect to every field of a base that exists
+    /// when it runs, so a field created on that base later misses the effect.
+    /// The first walk over a base marks it and snapshots its fields; the mark
+    /// stays for the rest of the run, across routes, activations and replays
+    /// (a replay repeats a walk that already marked the base). The report
+    /// counts every field created on a marked base after its snapshot. It is an
+    /// over-count: a later walk may have covered the field, and a field outside
+    /// a partial walk's extent counts too. A walk over every cell of the
+    /// layout (unknown target) marks all bases at once. Every walk site calls
+    /// s1Walk or s1WalkAll; node may be null where the caller has none.
+    void s1Walk(const BaseObjVar* base, const ICFGNode* node, const char* kind) const;
+    void s1WalkAll(const ICFGNode* node, const char* kind) const;
+    void s1Report() const;
+    struct S1Mark
+    {
+        NodeBS fields;
+        const ICFGNode* node = nullptr;
+        const char* kind = nullptr;
+    };
+    mutable Map<NodeID, S1Mark> s1Marks_;
+    mutable std::optional<S1Mark> s1AllMark_;
+    mutable std::uint64_t s1Walks_ = 0;
+    mutable std::mutex s1Mutex_;
     static bool isSyntheticByteTransferStore(const SVFStmt* statement);
     void inferHeapCellTypes();
     const SVFType* boxMemoryCellType(const ObjVar& object) const;
@@ -569,6 +620,16 @@ protected:
     NodeBS overlappingStoreCells(const SVFType* access, const ObjVar& object,
                                 const SVFType* cellType = nullptr) const;
     virtual void recordMemoryDefinition(const ObjVar&, const ICFGNode*) {}
+    bool needsWalkValue(const ObjVar& object, const State& state) const;
+    void materializeWalkValue(const ObjVar& object, State& state) const;
+    /// The node whose transfer this thread runs (handleICFGNode). A read of
+    /// another node's state materializes a late field in a copy: other tasks
+    /// may read that state at the same time (Reviewer #2440 C3).
+    static const ICFGNode*& transferNode();
+    void representWalkValue(const ObjVar& object, State& state) const;
+    void recordWalk(State& state, const BaseObjVar& base, State::WalkEffect effect,
+                    const NodeBS& fields, bool replaces = false) const;
+    void recordWeakWalks(const NodeBS& destinations, const ICFGNode* node);
     /// Strong writes require a definite, non-summary, live memory cell.
     bool canStrongStore(const SVF::AddressSet& pointees,
                         const ObjVar& object, const State& state);

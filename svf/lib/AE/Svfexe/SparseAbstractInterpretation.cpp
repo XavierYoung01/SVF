@@ -45,6 +45,10 @@ static const Option<bool> SparseRoutesOption(
     "Let a memory route pass a conditional branch that cannot refine its object; "
     "a definition that passed one counts at its target only through a live arm",
     false);
+static const Option<bool> PreserveFeasibleBranchMemory(
+    "ae-preserve-feasible-branch-memory",
+    "Keep unrefined memory when flow enters an arm whose memory refinement fails",
+    true);
 
 SemiSparseAbstractInterpretation::SemiSparseAbstractInterpretation()
 {
@@ -276,6 +280,17 @@ void SemiSparseAbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, 
             }
 }
 
+SemiSparseAbstractInterpretation::BranchMemory SemiSparseAbstractInterpretation::refineBranchMemory(
+    const IntraCFGEdge* branch, const State& input, std::optional<State>& refined)
+{
+    // Feasibility belongs to the control edge, even when a memory route
+    // carries values from a different snapshot.
+    if (!isBranchEdgeFeasibleAt(branch, branch->getSrcNode()))
+        return BranchMemory::Infeasible;
+    refined.emplace(input);
+    return collectBranchRefinement(branch, *refined) ? BranchMemory::Refined : BranchMemory::Unrefined;
+}
+
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
     OvlAt ovlAt(node);
@@ -297,10 +312,12 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
         preCensusRead(node, predecessor, CensusRead::Flow);
         if (branch && branch->getCondition())
         {
-            if (!isBranchEdgeFeasibleAt(branch, predecessor)) continue;
-            State incoming = state(predecessor);
-            collectBranchRefinement(branch, incoming);
-            merged.joinWith(propagatedState(incoming));
+            const State& input = state(predecessor);
+            std::optional<State> refined;
+            const BranchMemory decision = refineBranchMemory(branch, input, refined);
+            if (decision == BranchMemory::Infeasible) continue;
+            merged.joinWith(propagatedState(decision == BranchMemory::Unrefined &&
+                                            PreserveFeasibleBranchMemory() ? input : *refined));
         }
         else
             merged.joinWith(propagatedState(state(predecessor)));
@@ -565,6 +582,7 @@ propagatedState(const State& source) const
     State result = topState();
     result.lifetimes() = source.lifetimes();
     result.copyAllocationSizesFrom(source);
+    result.copyWalkMarkersFrom(source);
     return result;
 }
 
@@ -602,13 +620,13 @@ void FullSparseAbstractInterpretation::recordMemoryDefinition(
 }
 
 std::optional<FullSparseAbstractInterpretation::ComponentInput>
-FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node)
+FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool exact)
 {
     const auto oldSupport = std::as_const(memoryDefinitionSupport_).find(node);
     std::optional<NodeBS> support;
     if (oldSupport != memoryDefinitionSupport_.end())
         support = oldSupport->second;
-    auto input = Base::probeComponentInput(node);
+    auto input = Base::probeComponentInput(node, exact);
     const auto current = memoryDefinitionSupport_.find(node);
     if (input && current != memoryDefinitionSupport_.end())
         input->memorySupport = std::move(current->second);
@@ -711,6 +729,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const double memoryStart = pre::spanClock();
     State& merged = ensureState(node);
     NodeBS pulled;
+    static const bool traceWalkRoutes = std::getenv("AE_WALK_VALUES") != nullptr;
+    const auto& statements = node->getSVFStmts();
+    const bool traceLoad = traceWalkRoutes && std::any_of(statements.begin(), statements.end(),
+        [](const SVFStmt* statement) { return SVFUtil::isa<LoadStmt>(statement); });
     std::vector<std::uint32_t> boundIds;
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
@@ -745,12 +767,12 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         const State* values = input;
         if (sourceNode->branch)
         {
-            if (!isBranchEdgeFeasibleAt(sourceNode->branch, source))
+            const BranchMemory decision = refineBranchMemory(sourceNode->branch, *input, refined);
+            if (decision == BranchMemory::Infeasible ||
+                    (decision == BranchMemory::Unrefined && !PreserveFeasibleBranchMemory()))
                 continue;
-            refined = *input;
-            if (!collectBranchRefinement(sourceNode->branch, *refined))
-                continue;
-            values = &*refined;
+            if (decision == BranchMemory::Refined)
+                values = &*refined;
         }
         // J1: a base that reached this node only by passing a branch counts
         // only if one of the branch edges it passed is feasible there.
@@ -801,6 +823,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         const bool reuseGuards = canImportFresh && values == input &&
                                  sourceAllLive && targetAllLive;
         NodeBS pendingBounds;
+        std::optional<State> walkSource;
         const auto importFresh = [&](Variable content,
                                      State::CoordinateInitialization guards, bool batch)
         {
@@ -816,6 +839,12 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             // before this merge, so the loop below skips it. Batched and
             // single imports copy the same bounds.
             const auto& fields = svfir->getAllFieldsObjVars(svfir->getBaseObject(base));
+            if (traceLoad)
+                SVFUtil::errs() << "AE_WALK_ROUTE read=" << node->getId()
+                                << " source=" << source->getId()
+                                << " site=" << source->getSourceLoc()
+                                << " base=" << base
+                                << " marker=" << (values->walkMarker(base) != nullptr) << '\n';
             const bool batch = canImportFresh && fields.count() >= 16;
             for (NodeID id : fields)
             {
@@ -824,6 +853,21 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 if (!object)
                     continue;
                 const Variable content = adapter_.contentVariable(*object);
+                if (needsWalkValue(*object, *values))
+                {
+                    // Materialize in a local source so a late field affects
+                    // this predecessor even when another already defined it.
+                    if (!walkSource)
+                        walkSource = *values;
+                    materializeWalkValue(*object, *walkSource);
+                    const Variable from = memoryVariable(*object, *walkSource);
+                    const Variable to = memoryVariable(*object, merged);
+                    if (pulled.test_and_set(id))
+                        merged.assignValueFrom(to, *walkSource, from);
+                    else
+                        merged.joinValueFrom(to, *walkSource, from);
+                    continue;
+                }
                 if (reuseGuards)
                 {
                     const auto guards = input->coordinateInitialization(content);

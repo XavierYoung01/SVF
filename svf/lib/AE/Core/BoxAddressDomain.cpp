@@ -79,7 +79,7 @@ BoxAddressDomain::BoxAddressDomain(const BoxAddressDomain& other)
     : numerical_(cloneNumerical(*other.numerical_)),
       memoryLayout_(other.memoryLayout_), addresses_(other.addresses_),
       lifetimes_(other.lifetimes_),
-      allocationSizes_(other.allocationSizes_),
+      allocationSizes_(other.allocationSizes_), walkMarkers_(other.walkMarkers_),
       trackInitialization_(other.trackInitialization_),
       numericalInitialization_(other.numericalInitialization_),
       addressInitialization_(other.addressInitialization_)
@@ -95,6 +95,7 @@ BoxAddressDomain& BoxAddressDomain::operator=(const BoxAddressDomain& other)
     addresses_ = other.addresses_;
     lifetimes_ = other.lifetimes_;
     allocationSizes_ = other.allocationSizes_;
+    walkMarkers_ = other.walkMarkers_;
     trackInitialization_ = other.trackInitialization_;
     numericalInitialization_ = other.numericalInitialization_;
     addressInitialization_ = other.addressInitialization_;
@@ -151,6 +152,15 @@ void BoxAddressDomain::addUninitializedNumericalAlternative(Variable variable)
     numericalInitialization_.assign(
         variable,
         joinInitialization(numericalInitialization_.value(variable),
+                           InitializationState::Uninitialized));
+}
+
+void BoxAddressDomain::addUninitializedAddressAlternative(Variable variable)
+{
+    if (!trackInitialization_ || isBottomDomain())
+        return;
+    addressInitialization_.assign(variable,
+        joinInitialization(addressInitialization_.value(variable),
                            InitializationState::Uninitialized));
 }
 
@@ -279,11 +289,90 @@ void BoxAddressDomain::combineAllocationSizes(const BoxAddressDomain& other, Com
     allocationSizes_ = merged->empty() ? nullptr : std::move(merged);
 }
 
+const BoxAddressDomain::WalkMarker* BoxAddressDomain::walkMarker(std::uint32_t base) const
+{
+    if (!walkMarkers_)
+        return nullptr;
+    const auto found = walkMarkers_->find(base);
+    return found == walkMarkers_->end() ? nullptr : &found->second;
+}
+
+BoxAddressDomain::WalkMarkers& BoxAddressDomain::writableWalkMarkers()
+{
+    if (!walkMarkers_)
+        walkMarkers_ = std::make_shared<WalkMarkers>();
+    else if (!walkMarkers_.unique())
+        walkMarkers_ = std::make_shared<WalkMarkers>(*walkMarkers_);
+    return *walkMarkers_;
+}
+
+void BoxAddressDomain::observeWalk(std::uint32_t base, WalkEffect effect,
+                                  WalkFields represented, bool replaces)
+{
+    if (isBottomDomain())
+        return;
+    const auto* previous = walkMarker(base);
+    const auto combined = replaces ? effect : (previous ? previous->effect : NoWalk) | effect;
+    writableWalkMarkers().insert_or_assign(base, WalkMarker{combined, std::move(represented)});
+}
+
+void BoxAddressDomain::representWalkField(std::uint32_t base, std::uint32_t field)
+{
+    const auto* marker = walkMarker(base);
+    if (marker && !marker->represented.test(field))
+        writableWalkMarkers().at(base).represented.set(field);
+}
+
+bool BoxAddressDomain::sameWalkMarkers(const BoxAddressDomain& other) const
+{
+    return walkMarkers_ == other.walkMarkers_ ||
+           (walkMarkers_ && other.walkMarkers_ && *walkMarkers_ == *other.walkMarkers_);
+}
+
+bool BoxAddressDomain::walkMarkersCoveredBy(const BoxAddressDomain& other) const
+{
+    if (walkMarkers_ == other.walkMarkers_)
+        return true;
+    if (walkMarkers_)
+        for (const auto& [base, marker] : *walkMarkers_)
+        {
+            const auto* target = other.walkMarker(base);
+            if (!target || (marker.effect & ~target->effect) ||
+                    !marker.represented.contains(target->represented))
+                return false;
+        }
+    if (other.walkMarkers_)
+        for (const auto& [base, marker] : *other.walkMarkers_)
+            if (!(marker.effect & NoWalk) && !walkMarker(base))
+                return false;
+    return true;
+}
+
+void BoxAddressDomain::joinWalkMarkers(const BoxAddressDomain& other)
+{
+    if (walkMarkers_ == other.walkMarkers_ || other.walkMarkersCoveredBy(*this))
+        return;
+    auto& result = writableWalkMarkers();
+    for (auto& [base, marker] : result)
+    {
+        if (const auto* incoming = other.walkMarker(base))
+        {
+            marker.effect |= incoming->effect;
+            marker.represented &= incoming->represented;
+        }
+        else
+            marker.effect |= NoWalk;
+    }
+    if (other.walkMarkers_)
+        for (const auto& [base, marker] : *other.walkMarkers_)
+            result.try_emplace(base, WalkMarker{marker.effect | NoWalk, marker.represented});
+}
+
 bool BoxAddressDomain::hasSameValues(const BoxAddressDomain& other) const
 {
     if (isBottomDomain() != other.isBottomDomain())
         return false;
-    if (!sameAllocationSizes(other))
+    if (!sameAllocationSizes(other) || !sameWalkMarkers(other))
         return false;
     const auto check = [&](const BoxAddressDomain& source, bool compare)
     {
@@ -317,7 +406,8 @@ bool BoxAddressDomain::isIdenticalTo(const BoxAddressDomain& other) const
 {
     if (this == &other)
         return true;
-    if (trackInitialization_ != other.trackInitialization_ || !sameAllocationSizes(other))
+    if (trackInitialization_ != other.trackInitialization_ || !sameAllocationSizes(other) ||
+            !sameWalkMarkers(other))
         return false;
     const auto same = [](const AbstractDomain& left, const AbstractDomain& right)
     {

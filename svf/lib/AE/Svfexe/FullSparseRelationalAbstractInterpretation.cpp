@@ -827,9 +827,9 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
         addDetector(std::make_unique<BufOverflowDetector>(*this, [&](const auto& access)
         {
             if (summary::Journal::recording())
-                observe(access, activeCallContext_);
+                observe(access, callContext());
             else
-                accesses.observe(access, activeCallContext_);
+                accesses.observe(access, callContext());
         }));
 
     if (eager)
@@ -1256,7 +1256,7 @@ std::vector<PackSSA::VersionID> FullSparseRelationalAbstractInterpretation::merg
 }
 
 std::optional<AbstractInterpretation::ComponentInput>
-FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* node)
+FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool exact)
 {
     // The native probe merges (through mergeStatesFromPredecessors) and then
     // restores its own state; restore the pack versions the merge wrote too.
@@ -1272,7 +1272,7 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
             saved.emplace(version, it->second);
     }
     const ICFGNode* current = current_;
-    auto input = Base::probeComponentInput(node);
+    auto input = Base::probeComponentInput(node, exact);
     // The memoization key: the head's merged edge and input versions, and
     // every version the component reads from outside it.
     std::vector<PackSSA::VersionID> keys;
@@ -1328,7 +1328,9 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
                 }
                 continue;
             }
-            if (now == packs.end() || now->second.isSubsetOf(old->second) != CheckResult::True)
+            if (now == packs.end() ||
+                    (exact ? now->second.isEquivalentTo(old->second) :
+                             now->second.isSubsetOf(old->second)) != CheckResult::True)
             {
                 covered = false;
                 break;

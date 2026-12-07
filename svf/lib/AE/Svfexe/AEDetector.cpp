@@ -49,6 +49,12 @@ bool upperAtLeast(const Interval& interval, u32_t size)
            (interval.upper().isFinite() && interval.upper().value() >= Rational(size));
 }
 
+bool mayStartBeforeAllocation(const Interval& offset)
+{
+    return offset.isBottom() || !offset.lower().isFinite() ||
+           offset.lower().value() < Rational(0);
+}
+
 bool isLibcCtypeTable(const BaseObjVar* obj)
 {
     return RelationalOptions::LibcValueModels() && obj &&
@@ -153,9 +159,9 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         SVFUtil::errs() << "AE_SIZE_CAND gep=" << gep->getEdgeID() << " node=" << node->getId()
                                         << " alloc=" << (allocation ? 1 : 0) << " base=" << SVFUtil::isa<BaseObjVar>(object)
                                         << " size=" << size << " off=" << accessOffset.toString() << '\n';
-                    bool outOfBounds = upperAtLeast(accessOffset, lower) ||
-                        (ctypeTable && (accessOffset.isBottom() || !accessOffset.lower().isFinite() ||
-                                       accessOffset.lower().value() < Rational(0)));
+                    const bool badStart = (ctypeTable || RelationalOptions::UnclampedDetectorOffsets()) &&
+                                          mayStartBeforeAllocation(accessOffset);
+                    bool outOfBounds = badStart || upperAtLeast(accessOffset, lower);
                     if (allocation && allocation->isHostedArgv())
                     {
                         const auto& indices = gep->getOffsetVarAndGepTypePairVec();
@@ -175,7 +181,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                                 !ae.hostedArgvIndexBelowArgc(gep, allocation, node, false);
                         }
                     }
-                    else if (outOfBounds && allocation && SVFUtil::isa<BaseObjVar>(object))
+                    else if (outOfBounds && !badStart && allocation && SVFUtil::isa<BaseObjVar>(object))
                         outOfBounds = !ae.relationalOffsetBelowSize(gep, allocation, node);
                     if (outOfBounds)
                     {
@@ -694,20 +700,11 @@ bool BufOverflowDetector::canSafelyAccessMemory(const ValVar* value, const Inter
             continue;
         }
 
-        Interval offset = integerInterval(0);
-        // if the object is a GepObjVar, get the offset from the base object
-        if (SVFUtil::isa<GepObjVar>(svfir->getSVFVar(objId)))
-        {
-            offset = add(getGepObjOffsetFromBase(SVFUtil::cast<GepObjVar>(svfir->getSVFVar(objId))), len);
-        }
-        else if (SVFUtil::isa<BaseObjVar>(svfir->getSVFVar(objId)))
-        {
-            // if the object is a BaseObjVar, get the offset directly
-            offset = len;
-        }
-
-        // if the offset is greater than the size, return false
-        if (upperAtLeast(offset, lower))
+        const bool signedOffsets = RelationalOptions::UnclampedDetectorOffsets();
+        const Interval start = accessOffsetForObject(*this, object, integerInterval(0));
+        const Interval offset = !signedOffsets && SVFUtil::isa<DummyObjVar>(object)
+                                ? integerInterval(0) : add(start, len);
+        if (upperAtLeast(offset, lower) || (signedOffsets && mayStartBeforeAllocation(start)))
         {
             if (info) *info = {Interval::closed(Rational(lower), Rational(size)), offset};
             return false;

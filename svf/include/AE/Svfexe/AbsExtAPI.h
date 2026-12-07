@@ -97,6 +97,10 @@ public:
      * @param call Pointer to the call ICFG node.
      */
     void handleExtAPI(const CallICFGNode* call);
+    /// Writes of an external call without a write model (Room #2253).
+    void applyExternalWrites(const CallICFGNode* call);
+    /// AliasOut slots and unknown pointer returns, after the call returns.
+    void applyExternalAliasOutputs(const RetICFGNode* ret);
     void refinePointerReturn(const FunObjVar* fun, AddressSet& addresses) const;
     static ExtAPIType classifyMemoryTransfer(const FunObjVar* fun);
 

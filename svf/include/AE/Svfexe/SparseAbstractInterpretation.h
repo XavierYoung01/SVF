@@ -63,6 +63,8 @@ protected:
     void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes) override;
     void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads) override;
     bool mergeStatesFromPredecessors(const ICFGNode*) override;
+    enum class BranchMemory { Infeasible, Refined, Unrefined };
+    BranchMemory refineBranchMemory(const IntraCFGEdge*, const State&, std::optional<State>&);
     std::unique_ptr<SVF::AbstractDomain> cloneCycleHeadState(const ICFGCycleWTO*) override;
     bool widenCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;
     bool narrowCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;
@@ -89,7 +91,7 @@ protected:
     /// -ae-sparse-routes (J1): whether a route leaving the passed edge's
     /// branch on that edge would count, by the merge's own branch test.
     bool isArmLive(const IntraCFGEdge* passed);
-    std::optional<ComponentInput> probeComponentInput(const ICFGNode*) override;
+    std::optional<ComponentInput> probeComponentInput(const ICFGNode*, bool exact) override;
     void installComponentInput(const ICFGNode*, ComponentInput) override;
     void collectComponentRouteInputs(const ICFGNode*, const Set<const ICFGNode*>&,
                                      ComponentRoutes&) override;
