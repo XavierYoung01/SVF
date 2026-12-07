@@ -138,6 +138,7 @@ protected:
     summary::JournaledMap<Map<const ICFGEdge*, EdgeFlow>, EdgeFlowEqual> edgeFlow_{"edge-flow", 57};
     std::atomic<std::uint64_t> controlSteps_{0};
     std::atomic<std::uint64_t> edgeFlowMissing_{0};
+    std::atomic<std::uint64_t> controlInconsistent_{0};
 };
 
 class FullSparseAbstractInterpretation : public SemiSparseAbstractInterpretation
