@@ -2221,6 +2221,16 @@ bool FullSparseRelationalAbstractInterpretation::equalValues(const Values& left,
     return true;
 }
 
+unsigned FullSparseRelationalAbstractInterpretation::cycleHeadDifference(
+    const SVF::AbstractDomain& left, const SVF::AbstractDomain& right) const
+{
+    unsigned difference = Base::cycleHeadDifference(left, right);
+    const auto l = snapshots_.find(&left), r = snapshots_.find(&right);
+    if (l == snapshots_.end() || r == snapshots_.end() || !equalValues(l->second, r->second))
+        difference |= 2u;
+    return difference;
+}
+
 std::unique_ptr<SVF::AbstractDomain> FullSparseRelationalAbstractInterpretation::cloneCycleHeadState(
     const ICFGCycleWTO* cycle)
 {

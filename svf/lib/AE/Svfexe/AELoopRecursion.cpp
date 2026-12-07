@@ -310,6 +310,28 @@ bool AbstractInterpretation::narrowCycleState(
 //  fixpoint can observe ValVar growth across iterations.
 // =====================================================================
 
+unsigned AbstractInterpretation::cycleHeadDifference(const SVF::AbstractDomain& left,
+        const SVF::AbstractDomain& right) const
+{
+    return equivalentValues(static_cast<const State&>(left), static_cast<const State&>(right)) ? 0u : 1u;
+}
+
+namespace
+{
+// -ae-loop-skip-check counters, printed at exit (measurement only).
+struct LoopSkipCheckStats
+{
+    u64_t checked = 0, boxDiff = 0, packDiff = 0, printed = 0;
+    ~LoopSkipCheckStats()
+    {
+        // Static destruction order across files is unspecified, so no option read here.
+        if (checked)
+            std::cerr << "AE_LOOP_SKIP_CHECK checked=" << checked << " differ_box=" << boxDiff
+                      << " differ_pack=" << packDiff << "\n";
+    }
+} loopSkipCheckStats;
+}
+
 void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, const CallICFGNode* caller)
 {
     const ICFGNode* cycle_head = cycle->head()->getICFGNode();
@@ -334,7 +356,11 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
     } restore{loopAddressGrowth_, loopAddressGrowth_};
     loopAddressGrowth_ = &growth;
     // A relational body may consume pack state outside the head snapshot.
-    const bool skipRepeat = Options::LoopSkipRepeat() && !RelationalOptions::Enabled();
+    // -ae-loop-skip-check (measurement only): run the pass the skip would drop
+    // and compare its merged head M_{k+1} with the skip's narrowing input M_k.
+    const bool skipCheck = Options::LoopSkipCheck();
+    const bool skipRepeat = Options::LoopSkipRepeat() && !RelationalOptions::Enabled() && !skipCheck;
+    std::unique_ptr<SVF::AbstractDomain> skippedInput;
     std::unique_ptr<SVF::AbstractDomain> previous;
     for (u32_t iteration = 0;; ++iteration)
     {
@@ -344,6 +370,22 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         // AE_READ_CHECK: the iteration's snapshots and comparisons read for
         // the head (ReadCheck.h); the body's transfers below read for their nodes.
         std::optional<readcheck::HeadScope> atHead(std::in_place, cycle_head);
+        if (skippedInput)
+        {
+            // The pass the skip drops has just run; compare its merged head
+            // M_{k+1} with M_k.
+            auto again = cloneCycleHeadState(cycle);
+            const unsigned difference = cycleHeadDifference(*skippedInput, *again);
+            ++loopSkipCheckStats.checked;
+            loopSkipCheckStats.boxDiff += difference & 1u;
+            loopSkipCheckStats.packDiff += (difference >> 1) & 1u;
+            if (difference && loopSkipCheckStats.printed++ < 200)
+                std::cerr << "AE_LOOP_SKIP_DIFF fun=" << cycle_head->getFun()->getName()
+                          << " head=" << cycle_head->getId() << " box=" << (difference & 1u)
+                          << " pack=" << ((difference >> 1) & 1u) << " "
+                          << cycle_head->getSourceLoc() << "\n";
+            skippedInput.reset();
+        }
         auto current = cloneCycleHeadState(cycle);
         if (!previous || iteration < widenDelay)
             previous = std::move(current);
@@ -351,13 +393,15 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         {
             // Widening may consume current's pack snapshot.
             std::unique_ptr<SVF::AbstractDomain> merged;
-            if (skipRepeat)
+            if (skipRepeat || skipCheck)
                 merged = cloneCycleHeadState(cycle);
             if (widenCycleState(*previous, *current, cycle))
             {
                 increasing = false;
                 // The previous body pass ran with the same widened head.
                 // Use its back-edge merge for the first narrowing step.
+                if (skipCheck)
+                    skippedInput = std::move(merged);
                 if (skipRepeat)
                 {
                     previous = cloneCycleHeadState(cycle);

@@ -826,7 +826,11 @@ const Option<u32_t> Options::WidenDelay(
     "widen-delay", "Loop Widen Delay", 3);
 const Option<bool> Options::LoopSkipRepeat(
     "ae-loop-skip-repeat",
-    "When widening finds the loop head stable, narrow with the back-edge value just computed instead of repeating the body pass (Box arms; ignored with -ae-relational)",
+    "When widening finds the loop head stable, narrow with the back-edge value just computed instead of repeating the body pass (Box arms;
+const Option<bool> Options::LoopSkipCheck(
+    "ae-loop-skip-check",
+    "Check mode for -ae-loop-skip-repeat (measurement only, all arms): run the pass the skip would drop and count loops whose next merged head differs from the skipped narrowing's input",
+    false); ignored with -ae-relational)",
     false);
 const OptionMap<u32_t> Options::HandleRecur(
     "handle-recur",

@@ -343,6 +343,10 @@ protected:
     virtual bool narrowCycleState(const SVF::AbstractDomain& prev,
                                   const SVF::AbstractDomain& cur,
                                   const ICFGCycleWTO* cycle);
+    /// -ae-loop-skip-check: how two cycle-head copies differ.
+    /// Bit 0: the Box values; bit 1: the relational pack values.
+    virtual unsigned cycleHeadDifference(const SVF::AbstractDomain& left,
+                                         const SVF::AbstractDomain& right) const;
 
 protected:
     /// Representation-independent state lifecycle used by the shared WTO and
