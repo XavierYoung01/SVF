@@ -1237,7 +1237,13 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             input->state.isSubsetOf(previous->second.state) == CheckResult::True &&
             previous->second.coversRoutes(*input);
     if (covered)
+    {
+        // Verification keeps the fresh output. Associate it with the input
+        // that produced it, just as an ordinary miss does.
+        if (ComponentMemoCheckOption())
+            componentMemo_.inputs.insert_or_assign(key, std::move(*input));
         return true;
+    }
     if (mergedState)
     {
         installComponentInput(head, ComponentInput{std::move(*mergedState), input->definedValues,
