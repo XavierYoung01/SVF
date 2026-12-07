@@ -46,6 +46,20 @@ inline std::recursive_mutex& detectorReportMutex()
     return mutex;
 }
 
+/// The GEP-offset table is keyed by field object, which the task DAG does not
+/// order; under the pre-scheduled runtime every access holds this lock, and a
+/// value is copied out under it.
+struct GepOffsetLock
+{
+    std::unique_lock<std::recursive_mutex> lock;
+    GepOffsetLock()
+    {
+        static std::recursive_mutex mutex;
+        if (pre::inPhase())
+            lock = std::unique_lock<std::recursive_mutex>(mutex);
+    }
+};
+
 
 class AbstractInterpretation;
 
@@ -212,6 +226,7 @@ public:
      */
     void addToGepObjOffsetFromBase(const GepObjVar* obj, const Interval& offset)
     {
+        GepOffsetLock lock;
         gepObjOffsetFromBase[obj] = offset;
     }
 
@@ -222,6 +237,7 @@ public:
      */
     bool hasGepObjOffsetFromBase(const GepObjVar* obj) const
     {
+        GepOffsetLock lock;
         return gepObjOffsetFromBase.find(obj) != gepObjOffsetFromBase.end();
     }
 
@@ -232,6 +248,7 @@ public:
      */
     Interval getGepObjOffsetFromBase(const GepObjVar* obj) const
     {
+        GepOffsetLock lock;
         auto offset = gepObjOffsetFromBase.find(obj);
         if (offset != gepObjOffsetFromBase.end())
             return offset->second;

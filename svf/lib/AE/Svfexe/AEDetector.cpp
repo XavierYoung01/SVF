@@ -470,6 +470,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
     if (tlsGepTargets.empty())
         return;
 
+    GepOffsetLock lock;
     bool filled = false;
     bool assignedBaseOffset = false;
     for (const auto location : objAddrs)
