@@ -1514,6 +1514,7 @@ void AbstractInterpretation::weakenMemoryRange(const ValVar* pointer, const Inte
         if (!target || svfir->isNullOrBlkObj(target->getId()))
             continue;
         const BaseObjVar* base = svfir->getBaseObject(target->getId());
+        s1Walk(base, node, "ext-range");
         NodeBS fields = svfir->getAllFieldsObjVars(base);
         fields.set(base->getId());
         fields.set(target->getId());
@@ -1571,6 +1572,7 @@ void AbstractInterpretation::weakenExternalPointees(const ValVar* pointer, const
         if (pta->containBlackHoleNode(points))
         {
             ++externalWritesToAllCells_;
+            s1WalkAll(node, "ext-all-cells");
             for (const auto& [location, content] : ensureState(node).memoryLayout().cells())
                 if (const auto* object = objectAt(location))
                     if (!svfir->isNullOrBlkObj(object->getId()))
@@ -1590,6 +1592,7 @@ void AbstractInterpretation::weakenExternalPointees(const ValVar* pointer, const
     for (NodeID id : destinations)
     {
         const BaseObjVar* base = svfir->getBaseObject(id);
+        s1Walk(base, node, "ext-write");
         cells |= svfir->getAllFieldsObjVars(base);
         cells.set(base->getId());
         cells.set(id);
@@ -1633,6 +1636,7 @@ void AbstractInterpretation::weakenReachableMemory(const ValVar* pointer, const 
     for (NodeID baseId : bases)
     {
         const BaseObjVar* base = svfir->getBaseObject(baseId);
+        s1Walk(base, node, "ext-reachable");
         NodeBS fields = svfir->getAllFieldsObjVars(base);
         fields.set(base->getId());
         for (NodeID id : fields)
@@ -1657,6 +1661,7 @@ void AbstractInterpretation::weakenGlobalObject(const std::string& name, const I
     if (found == globals.end())
         return;
     const BaseObjVar* base = svfir->getBaseObject(found->second);
+    s1Walk(base, node, "ext-global");
     NodeBS fields = svfir->getAllFieldsObjVars(base);
     fields.set(base->getId());
     for (NodeID id : fields)
@@ -1694,6 +1699,7 @@ void AbstractInterpretation::weakenSlotPointees(const ValVar* pointer, const ICF
     if (all)
     {
         ++externalWritesToAllCells_;
+        s1WalkAll(node, "ext-all-cells");
         for (const auto& [location, content] : ensureState(node).memoryLayout().cells())
             if (const auto* object = objectAt(location))
                 if (!svfir->isNullOrBlkObj(object->getId()))
@@ -1703,6 +1709,7 @@ void AbstractInterpretation::weakenSlotPointees(const ValVar* pointer, const ICF
     for (NodeID id : destinations)
     {
         const BaseObjVar* base = svfir->getBaseObject(id);
+        s1Walk(base, node, "ext-write");
         cells |= svfir->getAllFieldsObjVars(base);
         cells.set(base->getId());
         cells.set(id);
@@ -1728,6 +1735,8 @@ SVF::AddressSet AbstractInterpretation::interiorAddresses(const SVF::AddressSet&
         if (!object || svfir->isBlkObj(object->getId()))
             return AddressSet::top();
         const BaseObjVar* base = svfir->getBaseObject(object->getId());
+        // The result points at the fields the base has now (S1 census).
+        s1Walk(base, nullptr, "interior");
         NodeBS fields = svfir->getAllFieldsObjVars(base);
         fields.set(base->getId());
         fields.set(object->getId());
