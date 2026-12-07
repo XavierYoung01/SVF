@@ -823,13 +823,50 @@ SVF::Interval AbstractInterpretation::getDefinedInterval(const ValVar* var,
     return denseState.interval(variable);
 }
 
+bool AbstractInterpretation::observeUnroutedRead(const ObjVar& object, const SVFType* type,
+        const ICFGNode* node, const State& box)
+{
+    if (!lacksMemoryRoute(object, node, box))
+        return false;
+    auto& reads = type && type->isPointerTy() ? unroutedPointerReads_ : unroutedIntegerReads_;
+    reads.emplace(node->getId(), object.getId());
+    return RelationalOptions::UnroutedLoads();
+}
+
+void AbstractInterpretation::reportUnroutedReads() const
+{
+    SVFUtil::outs() << "AE_UNROUTED_LOADS flag=" << (RelationalOptions::UnroutedLoads() ? "on" : "off")
+                    << " integer=" << unroutedIntegerReads_.size()
+                    << " pointer=" << unroutedPointerReads_.size() << '\n';
+    const auto print = [&](const auto& reads, const char* kind)
+    {
+        for (const auto& [node, object] : reads)
+            SVFUtil::outs() << "AE_UNROUTED_READ kind=" << kind << " node=" << node
+                            << " object=" << object << ' ' << icfg->getICFGNode(node)->getSourceLoc() << '\n';
+    };
+    print(unroutedIntegerReads_, "integer");
+    print(unroutedPointerReads_, "pointer");
+}
+
+static Interval unroutedInterval(const SVFType* type)
+{
+    const auto* integer = type ? SVFUtil::dyn_cast<SVFIntegerType>(type) : nullptr;
+    unsigned width = integer ? integer->getBitWidth() : 0;
+    return width ? integerRange(width, width != 1) : Interval::top();
+}
+
 SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
         const ICFGNode* node)
 {
+    const bool reachable = hasAbsState(node);
     State& denseState = ensureState(node);
     materializeWalkValue(*var, denseState);
     const SVF::Variable content = memoryVariable(*var, denseState);
-    return denseState.interval(content);
+    const Interval interval = denseState.interval(content);
+    if (reachable && interval.isBottom() && !var->isPointer() &&
+            observeUnroutedRead(*var, boxMemoryCellType(*var), node, denseState))
+        return unroutedInterval(boxMemoryCellType(*var));
+    return interval;
 }
 
 SVF::Interval AbstractInterpretation::getInterval(const SVFVar* var,
@@ -869,6 +906,7 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ValVar* var,
 SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
         const ICFGNode* node)
 {
+    const bool reachable = hasAbsState(node);
     State& denseState = ensureState(node);
     materializeWalkValue(*var, denseState);
     const SVF::Variable content = memoryVariable(*var, denseState);
@@ -877,6 +915,9 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     // separate cells. The vector summary still includes its startup values.
     if (hostedArgvAllocation(var))
         contents.joinWith(hostedArgvStartupContents());
+    if (reachable && contents.isBottom() && var->isPointer() &&
+            observeUnroutedRead(*var, var->getType(), node, denseState))
+        return AddressSet::top();
     return contents;
 }
 
@@ -1151,9 +1192,23 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
                 addresses.joinWith(AddressSet::top());
             continue;
         }
-        if (denseState.memoryLayout().contains(location))
-        {
+        const bool hasSlot = denseState.memoryLayout().contains(location);
+        if (hasSlot)
             materializeWalkValue(*object, denseState);
+        if ((!pointerResult || !hostedArgvAllocation(object)) &&
+                observeUnroutedRead(*object, accessType, node, denseState))
+        {
+            if (pointerResult)
+                addresses.joinWith(AddressSet::top());
+            else
+            {
+                interval.joinWith(unroutedInterval(accessType));
+                numericalMayBeUninitialized = true;
+            }
+            continue;
+        }
+        if (hasSlot)
+        {
             const SVF::Variable content = memoryVariable(*object, denseState);
             numericalMayBeUninitialized |=
                 denseState.numericalMayBeUninitialized(content);

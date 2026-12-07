@@ -95,6 +95,7 @@ protected:
                     const AddressSet& addresses, const ICFGNode* node,
                     const SVFType* accessType = nullptr, u64_t alignment = 0) override;
     void recordMemoryDefinition(const ObjVar& object, const ICFGNode* node) override;
+    bool lacksMemoryRoute(const ObjVar&, const ICFGNode*, const State&) const override;
     /// Memory-definition support per node (integrated reuse moves it aside).
     using MemorySupport = summary::JournaledMap<Map<const ICFGNode*, NodeBS>>;
     MemorySupport& memorySupport()

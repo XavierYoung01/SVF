@@ -635,6 +635,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
                     << " bytecopy=" << byteCopyUnknownTarget_
                     << " alias_stores=" << externalAliasStores_ << '\n';
     s1Report();
+    reportUnroutedReads();
 }
 
 /// Given a cmp operand, walk its SSA def edge to find the LoadStmt that

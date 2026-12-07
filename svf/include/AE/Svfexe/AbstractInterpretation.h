@@ -610,6 +610,14 @@ protected:
     NodeBS overlappingStoreCells(const SVFType* access, const ObjVar& object,
                                 const SVFType* cellType = nullptr) const;
     virtual void recordMemoryDefinition(const ObjVar&, const ICFGNode*) {}
+    virtual bool lacksMemoryRoute(const ObjVar&, const ICFGNode*, const State&) const
+    {
+        return false;
+    }
+    bool observeUnroutedRead(const ObjVar&, const SVFType*, const ICFGNode*, const State&);
+    void reportUnroutedReads() const;
+    std::set<std::pair<NodeID, NodeID>> unroutedIntegerReads_;
+    std::set<std::pair<NodeID, NodeID>> unroutedPointerReads_;
     bool needsWalkValue(const ObjVar& object, const State& state) const;
     void materializeWalkValue(const ObjVar& object, State& state) const;
     void representWalkValue(const ObjVar& object, State& state) const;

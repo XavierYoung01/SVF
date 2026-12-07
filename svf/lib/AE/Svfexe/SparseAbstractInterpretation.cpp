@@ -437,6 +437,33 @@ void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNod
     }
 }
 
+bool FullSparseAbstractInterpretation::lacksMemoryRoute(
+    const ObjVar& object, const ICFGNode* node, const State& box) const
+{
+    if (box.isBottom() || box.hasValue(memoryVariable(object, box)) ||
+            svfir->isNullOrBlkObj(object.getId()))
+        return false;
+    const auto& supports = std::as_const(memoryDefinitionSupport_);
+    const auto accepted = supports.find(node);
+    if (accepted != supports.end() && accepted->second.test(object.getId()))
+        return false;
+    // A missing cell at a sparse read can also be ordinary uninitialized
+    // storage. Require an incoming route that could supply its definition.
+    const auto* base = staticMemoryCell(object).base;
+    if (!base)
+        return false;
+    for (const auto* edge : objRoutes_->getInputs(node))
+    {
+        const auto* origin = edge->getSrcNode()->getICFGNode();
+        if (origin == node || !edge->getBases().test(base->getId()))
+            continue;
+        const auto source = supports.find(origin);
+        if (source != supports.end() && source->second.test(object.getId()))
+            return true;
+    }
+    return false;
+}
+
 bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
