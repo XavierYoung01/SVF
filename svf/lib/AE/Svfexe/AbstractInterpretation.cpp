@@ -57,6 +57,10 @@ static const Option<bool> ComponentMemoSkipSharedCalls(
     "ae-component-memo-skip-shared-calls",
     "Recompute components containing a call to a function also called outside the component",
     false);
+static const Option<bool> ComponentMemoInvalidateReturns(
+    "ae-component-memo-invalidate-returns",
+    "Invalidate a component's memo result when a call replaces its return state",
+    true);
 static const Option<bool> ComponentMemoGEPOffsets(
     "ae-component-memo-gep-offsets",
     "Invalidate component memo hits when detector GEP offsets change",
@@ -1335,18 +1339,26 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
     if (skipRecursiveCall(callNode))
         return;
 
+    const ICFGNode* retNode = callNode->getRetICFGNode();
+    const auto resumeCall = [&]
+    {
+        copyAbstractState(callNode, retNode);
+        // The caller state replaces the old output of the return component.
+        // A memo hit would now leave the copy in place and lose callee flow.
+        if (ComponentMemoInvalidateReturns())
+            componentMemo_.lastContexts.erase(retNode);
+    };
+
     // Direct call: callee is known
     if (const FunObjVar* callee = callNode->getCalledFunction())
     {
         const ICFGNode* calleeEntry = icfg->getFunEntryICFGNode(callee);
         handleFunction(calleeEntry, callNode);
-        const RetICFGNode* retNode = callNode->getRetICFGNode();
-        copyAbstractState(callNode, retNode);
+        resumeCall();
         return;
     }
 
     // Indirect call: use Andersen's call graph to get all resolved callees.
-    const RetICFGNode* retNode = callNode->getRetICFGNode();
     if (callGraph->hasIndCSCallees(callNode))
     {
         const auto& callees = callGraph->getIndCSCallees(callNode);
@@ -1360,7 +1372,7 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
         }
     }
     // Resume return node from caller's state (context-insensitive)
-    copyAbstractState(callNode, retNode);
+    resumeCall();
 }
 
 bool AbstractInterpretation::mergeStatesFromPredecessors(
