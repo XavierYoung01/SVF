@@ -425,7 +425,7 @@ const std::unordered_map<std::string, std::vector<WriteSpec>>& namedWrites()
         {"readv", {{1, N}}},
         {"preadv", {{1, N}}},
         {"recvmsg", {{1, N}}},
-        {"recvmmsg", {{1, N}}},
+        {"recvmmsg", {{1, N}, {4, W}}},
         {"strsep", {{0, N}}},
     };
     return table;

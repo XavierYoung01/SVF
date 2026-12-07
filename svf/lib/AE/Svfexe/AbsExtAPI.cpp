@@ -588,10 +588,27 @@ void AbsExtAPI::applyExternalWrites(const CallICFGNode* call)
     for (const ExternalArgWrite& write : ExtAPI::getExtAPI()->externalArgWrites(call))
     {
         const ValVar* arg = call->getArgument(write.arg);
+        if (std::getenv("AE_EXT_WRITE_DEBUG"))
+        {
+            const auto targets = ae->getAddressSet(arg, call);
+            SVFUtil::errs() << "AE_EXT_WRITE_DEBUG call=" << call->getId() << " arg=" << write.arg
+                            << " rule=" << int(write.rule) << " unknown=" << targets.hasUnknownObject()
+                            << " finite=" << targets.isFinite() << " size=" << (targets.isFinite() ? targets.size() : 0)
+                            << " pts=" << ae->preAnalysis->getPointerAnalysis()->getPts(arg->getId()).count();
+            if (targets.isFinite())
+                for (Location location : targets)
+                {
+                    const ObjVar* object = location.isNull() ? nullptr : ae->objectAt(location);
+                    SVFUtil::errs() << " box:" << (object ? std::to_string(object->getId()) : std::string("null"));
+                }
+            for (NodeID id : ae->preAnalysis->getPointerAnalysis()->getPts(arg->getId()))
+                SVFUtil::errs() << " pt:" << id;
+            SVFUtil::errs() << '\n';
+        }
         switch (write.rule)
         {
         case ExternalArgWrite::Whole:
-            ae->weakenByteCopyDestination(arg, call);
+            ae->weakenExternalPointees(arg, call);
             break;
         case ExternalArgWrite::Bounded:
         {

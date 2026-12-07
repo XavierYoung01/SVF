@@ -261,6 +261,10 @@ public:
     /// Weakly set to Top the cells of bytes [p, p + bytes) for each target of
     /// pointer; the whole object when the layout or the length is unknown.
     void weakenMemoryRange(const ValVar* pointer, const Interval& bytes, const ICFGNode* node);
+    /// Weakly set to Top every object pointer may point to (external writes).
+    void weakenExternalPointees(const ValVar* pointer, const ICFGNode* node);
+    std::size_t externalWritesToAllCells_ = 0;
+    std::size_t externalWritesUnknownTarget_ = 0;
     /// Weakly set to Top every object reachable from pointer (Andersen closure).
     void weakenReachableMemory(const ValVar* pointer, const ICFGNode* node);
     /// Weakly set to Top every cell of the global object with this name.

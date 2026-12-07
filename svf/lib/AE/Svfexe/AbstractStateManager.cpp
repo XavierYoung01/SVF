@@ -1355,12 +1355,17 @@ void AbstractInterpretation::weakenMemoryRange(const ValVar* pointer, const Inte
         const ICFGNode* node)
 {
     const AddressSet targets = getAddressSet(pointer, node);
-    s64_t length = 0;
-    if (targets.hasUnknownObject() || !targets.isFinite() || bytes.isBottom() ||
+    std::int64_t length = 0;
+    bool unknown = targets.hasUnknownObject() || !targets.isFinite();
+    if (!unknown)
+        for (Location location : targets)
+            if (const auto* object = location.isNull() ? nullptr : objectAt(location))
+                unknown |= svfir->isBlkObj(object->getId());
+    if (unknown || bytes.isBottom() ||
             !bytes.lower().isFinite() || bytes.lower().value() < Rational(0) ||
             !bytes.upper().isFinite() || !bytes.upper().value().tryToInt64(length))
     {
-        weakenByteCopyDestination(pointer, node);
+        weakenExternalPointees(pointer, node);
         return;
     }
     if (length <= 0)
@@ -1412,13 +1417,64 @@ void AbstractInterpretation::weakenMemoryRange(const ValVar* pointer, const Inte
     }
 }
 
+void AbstractInterpretation::weakenExternalPointees(const ValVar* pointer, const ICFGNode* node)
+{
+    // Like weakenByteCopyDestination, except for an unknown Box target whose
+    // Andersen set is empty: the external then writes no program object, the
+    // same assumption the points-to analysis and the memory SSA mod set make.
+    // BlackHole in the Andersen set writes every cell; MRGenerator adds every
+    // object to the call's mod set in that case (Room #2280 R1).
+    const AddressSet targets = getAddressSet(pointer, node);
+    NodeBS destinations;
+    // A BlackHole Box target is an unknown object too, not "no object".
+    bool unknown = targets.hasUnknownObject() || !targets.isFinite();
+    if (!unknown)
+        for (Location location : targets)
+            if (const auto* object = location.isNull() ? nullptr : objectAt(location))
+                unknown |= svfir->isBlkObj(object->getId());
+    if (unknown)
+    {
+        ++externalWritesUnknownTarget_;
+        auto* pta = preAnalysis->getPointerAnalysis();
+        const auto& points = pta->getPts(pointer->getId());
+        if (pta->containBlackHoleNode(points))
+        {
+            ++externalWritesToAllCells_;
+            for (const auto& [location, content] : ensureState(node).memoryLayout().cells())
+                if (const auto* object = objectAt(location))
+                    if (!svfir->isNullOrBlkObj(object->getId()))
+                        destinations.set(object->getId());
+        }
+        else
+            for (NodeID id : points)
+                if (!svfir->isNullOrBlkObj(id))
+                    destinations.set(id);
+    }
+    else
+        for (Location location : targets)
+            if (const auto* object = location.isNull() ? nullptr : objectAt(location))
+                if (!svfir->isNullOrBlkObj(object->getId()))
+                    destinations.set(object->getId());
+    NodeBS cells;
+    for (NodeID id : destinations)
+    {
+        const BaseObjVar* base = svfir->getBaseObject(id);
+        cells |= svfir->getAllFieldsObjVars(base);
+        cells.set(base->getId());
+        cells.set(id);
+    }
+    for (NodeID id : cells)
+        if (const auto* object = svfir->getObjVar(id))
+            weakenMemoryCell(*object, AddressSet::bottom(), node);
+}
+
 void AbstractInterpretation::weakenReachableMemory(const ValVar* pointer, const ICFGNode* node)
 {
     auto* pta = preAnalysis->getPointerAnalysis();
     const auto& points = pta->getPts(pointer->getId());
     if (points.empty() || pta->containBlackHoleNode(points))
     {
-        weakenByteCopyDestination(pointer, node);
+        weakenExternalPointees(pointer, node);
         return;
     }
     NodeBS bases;

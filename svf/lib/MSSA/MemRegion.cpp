@@ -661,6 +661,14 @@ const NodeBS& MRGenerator::externalWriteTargets(const CallICFGNode* cs)
                 write.rule != ExternalArgWrite::Nested)
             continue;
         const NodeID arg = cs->getArgument(write.arg)->getId();
+        if (pta->containBlackHoleNode(pta->getPts(arg)))
+        {
+            // The AE writes every cell for an unknown target (Room #2280 R1).
+            for (auto it = pag->begin(); it != pag->end(); ++it)
+                if (SVFUtil::isa<ObjVar>(it->second))
+                    addObject(it->first);
+            continue;
+        }
         for (NodeID id : pta->getPts(arg))
         {
             addObject(id);
