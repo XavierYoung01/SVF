@@ -1128,11 +1128,13 @@ void AbstractInterpretation::ovlPrepare(const std::vector<const FunObjVar*>& roo
             collectNodes(comp, body);
         const auto index = static_cast<std::int32_t>(ovl::funSize.size());
         std::uint32_t local = 0, exit = UINT32_MAX;
+        ovlFunNodes_.emplace_back();
         for (const ICFGNode* node : body)
         {
             if (node->getId() >= nodes || ovl::funOf[node->getId()] >= 0)
                 continue;
             ovl::funOf[node->getId()] = index;
+            ovlFunNodes_.back().push_back(node);
             if (SVFUtil::isa<FunExitICFGNode>(node))
                 exit = local;
             ovl::localOf[node->getId()] = local++;
@@ -1149,6 +1151,9 @@ void AbstractInterpretation::ovlPrepare(const std::vector<const FunObjVar*>& roo
         std::fprintf(stderr, "  node %zu: %s\n", id, node->toString().substr(0, 160).c_str());
     };
     ovl::strict = std::getenv("AE_OVL_STRICT") != nullptr;
+    ovlDigestOn_ = std::getenv("AE_PRE_DIGEST") != nullptr;
+    if (ovlDigestOn_)
+        preDigestNames();
     ovl::on = true;
     std::fprintf(stderr, "AE_OVL functions=%zu strict=%d\n", ovl::funSize.size(), ovl::strict ? 1 : 0);
 }
@@ -1253,6 +1258,7 @@ AbstractInterpretation::ActScope::ActScope(AbstractInterpretation& engine, const
         }
         ovl::top = frame;
         this->frame = frame;
+        this->engine = &engine;
         return;
     }
     auto& nodes = engine.actNodes_[fun];
@@ -1289,6 +1295,8 @@ AbstractInterpretation::ActScope::~ActScope()
     // the caller's frame (or the shared records). It keeps its node tables for
     // the next activation's put-back; its own records keep their exits only.
     std::unique_ptr<ovl::Frame> done(static_cast<ovl::Frame*>(frame));
+    if (engine->ovlDigestOn_)
+        engine->ovlDigestActivation(done.get());
     ovl::top = done->parent;
     done->prev.reset();
     for (auto& [key, record] : done->records)
@@ -2909,6 +2917,8 @@ std::string AbstractInterpretation::preVarName(NodeID id) const
 
 std::string AbstractInterpretation::preObjectName(NodeID id) const
 {
+    if (!svfir->hasGNode(id))
+        return "x" + std::to_string(id);
     if (const auto* field = SVFUtil::dyn_cast<GepObjVar>(svfir->getSVFVar(id)))
         return "f" + preVarName(field->getBaseNode()) + "." +
                std::to_string(field->getConstantFieldIdx());
@@ -2917,25 +2927,98 @@ std::string AbstractInterpretation::preObjectName(NodeID id) const
 
 void AbstractInterpretation::preDigestNode(const ICFGNode*, std::vector<std::string>&) const {}
 
-void AbstractInterpretation::preDigest()
+namespace
 {
-    if (!std::getenv("AE_PRE_DIGEST"))
-        return;
-    const auto fnv = [](std::uint64_t hash, const std::string& text)
+std::uint64_t digestFnv(std::uint64_t hash, const std::string& text)
+{
+    for (unsigned char c : text)
+        hash = (hash ^ c) * 1099511628211ULL;
+    return (hash ^ 0xff) * 1099511628211ULL;
+}
+constexpr std::uint64_t digestSeed = 1469598103934665603ULL;
+} // namespace
+
+void AbstractInterpretation::preDigestNames()
+{
+    // Rank variables and nodes inside their function; field objects are
+    // named through their base, and functions by name. Under overlays this
+    // runs before the phase and again at the end: variables created between
+    // get larger ids, so the earlier names keep their ranks.
+    Map<std::string, std::uint32_t> varRank, nodeRank;
+    std::vector<NodeID> varIds;
+    for (const auto& [id, var] : *svfir)
+        if (!SVFUtil::isa<GepObjVar>(var))
+            varIds.push_back(id);
+    std::sort(varIds.begin(), varIds.end());
+    // Variables outside functions (globals, including linked library bodies,
+    // whose ids change between processes) by name and kind when that is unique.
+    Map<std::string, std::uint32_t> globalNames;
+    const auto globalName = [](const SVFVar* var)
     {
-        for (unsigned char c : text)
-            hash = (hash ^ c) * 1099511628211ULL;
-        return (hash ^ 0xff) * 1099511628211ULL;
+        return var->getName().empty() ? std::string()
+               : "@" + var->getName() + ":" + std::to_string(static_cast<int>(var->getNodeKind()));
     };
+    for (NodeID id : varIds)
+    {
+        const SVFVar* var = svfir->getSVFVar(id);
+        if (!SVFUtil::isa<FunObjVar>(var) && !var->getFunction())
+            ++globalNames[globalName(var)];
+    }
+    for (NodeID id : varIds)
+    {
+        const SVFVar* var = svfir->getSVFVar(id);
+        if (const auto* function = SVFUtil::dyn_cast<FunObjVar>(var))
+            preVarNames_[id] = "F" + function->getName();
+        else if (const FunObjVar* function = var->getFunction())
+            preVarNames_[id] = function->getName() + "#" +
+                               std::to_string(varRank[function->getName()]++);
+        else if (const std::string name = globalName(var); !name.empty() && globalNames[name] == 1)
+            preVarNames_[id] = name;
+    }
+    if (const char* describe = std::getenv("AE_PRE_DIGEST_DESCRIBE"))
+        for (const char* p = describe; *p;)
+        {
+            char* end = nullptr;
+            const NodeID id = static_cast<NodeID>(std::strtoul(p, &end, 10));
+            if (svfir->hasGNode(id))
+            {
+                std::string text = svfir->getSVFVar(id)->toString();
+                std::replace(text.begin(), text.end(), '\n', ' ');
+                std::fprintf(stderr, "AE_PRE_DIGEST_DESCRIBE %u kind=%d %s\n", id,
+                             static_cast<int>(svfir->getSVFVar(id)->getNodeKind()), text.substr(0, 300).c_str());
+            }
+            p = *end ? end + 1 : end;
+        }
+    std::vector<NodeID> nodeIds;
+    for (const auto& [id, node] : *icfg)
+        nodeIds.push_back(id);
+    std::sort(nodeIds.begin(), nodeIds.end());
+    for (NodeID id : nodeIds)
+    {
+        const ICFGNode* node = icfg->getICFGNode(id);
+        preNodeNames_[id] = node->getFun()
+                            ? node->getFun()->getName() + "#" +
+                            std::to_string(nodeRank[node->getFun()->getName()]++)
+                            : std::to_string(id);
+    }
+}
+
+void AbstractInterpretation::preDigestLines(const ICFGNode* node, std::vector<std::string>& lines) const
+{
     const auto addresses = [&](const SVF::AddressSet& set)
     {
         if (set.isBottom())
             return std::string("A_bot");
         if (set.isTop())
             return std::string("A_top");
+        // A set with every object has no enumeration; null and raw stay explicit.
+        if (set.hasUnknownObject())
+            return std::string("A_allobj") + (set.contains(SVF::Location::null()) ? " null" : "") +
+                   (set.mayContainRawAddress() ? " raw" : "");
         std::vector<std::string> names;
         for (SVF::Location location : set)
-            names.push_back(location.isNull() ? "null" : preObjectName(location.id()));
+            names.push_back(location.isNull() ? "null"
+                            : location.isSearchInterior() ? "interior" : preObjectName(location.id()));
         std::sort(names.begin(), names.end());
         std::string out = set.isObjectTop() ? "A_objtop" : set.isRawTop() ? "A_rawtop" : "A";
         out += set.hasUnknownObject() ? "?" : "";
@@ -2943,105 +3026,138 @@ void AbstractInterpretation::preDigest()
             out += " " + name;
         return out;
     };
-    // Rank variables and nodes inside their function; field objects are
-    // named through their base, and functions by name.
+    const auto found = std::as_const(abstractTrace_).find(node);
+    if (found != abstractTrace_.end())
     {
-        Map<std::string, std::uint32_t> varRank, nodeRank;
-        std::vector<NodeID> varIds;
-        for (const auto& [id, var] : *svfir)
-            if (!SVFUtil::isa<GepObjVar>(var))
-                varIds.push_back(id);
-        std::sort(varIds.begin(), varIds.end());
-        for (NodeID id : varIds)
-        {
-            const SVFVar* var = svfir->getSVFVar(id);
-            if (const auto* function = SVFUtil::dyn_cast<FunObjVar>(var))
-                preVarNames_[id] = "F" + function->getName();
-            else if (const FunObjVar* function = var->getFunction())
-                preVarNames_[id] = function->getName() + "#" +
-                                   std::to_string(varRank[function->getName()]++);
-        }
-        std::vector<NodeID> nodeIds;
-        for (const auto& [id, node] : *icfg)
-            nodeIds.push_back(id);
-        std::sort(nodeIds.begin(), nodeIds.end());
-        for (NodeID id : nodeIds)
-        {
-            const ICFGNode* node = icfg->getICFGNode(id);
-            preNodeNames_[id] = node->getFun()
-                                ? node->getFun()->getName() + "#" +
-                                std::to_string(nodeRank[node->getFun()->getName()]++)
-                                : std::to_string(id);
-        }
+        const State& state = found->second;
+        if (state.isBottomDomain())
+            lines.push_back("S_bottom");
+        else
+            for (SVF::Variable variable : state.initializedVariables())
+            {
+                const std::string name = variable.role() == SVF::Variable::Role::ObjectContent
+                                         ? "c" + preObjectName(variable.id())
+                                         : "v" + preVarName(variable.id());
+                const auto facets = state.coordinateInitialization(variable);
+                lines.push_back(name + " " + state.interval(variable).toString() + " " +
+                                addresses(state.addressSet(variable)) + " i" +
+                                std::to_string(static_cast<int>(facets.numeric)) +
+                                std::to_string(static_cast<int>(facets.address)));
+            }
     }
+    const auto defined = std::as_const(definedValues_).find(node);
+    if (defined != definedValues_.end())
+    {
+        std::ostringstream out;
+        out << "D";
+        std::vector<std::string> names;
+        for (NodeID var : defined->second)
+            names.push_back(preVarName(var));
+        std::sort(names.begin(), names.end());
+        for (const std::string& name : names)
+            out << " " << name;
+        lines.push_back(out.str());
+    }
+    preDigestNode(node, lines);
+    std::sort(lines.begin(), lines.end());
+}
+
+namespace
+{
+std::string digestText(const ICFGNode* node, const std::vector<std::string>& lines)
+{
+    std::string info = node->toString();
+    std::replace(info.begin(), info.end(), '\n', ' ');
+    std::string text = "  N " + std::to_string(node->getId()) + " " + info.substr(0, 160) + "\n";
+    for (const std::string& line : lines)
+        text += "  " + line + "\n";
+    return text;
+}
+} // namespace
+
+void AbstractInterpretation::ovlDigestActivation(const void* framePtr)
+{
+    const auto* frame = static_cast<const ovl::Frame*>(framePtr);
+    // The frame is the top of this thread's chain: its nodes resolve to it.
+    const NodeID savedVia = ovl::via;
+    ovl::Frame* savedForced = ovl::forced;
+    ovl::via = 0;
+    ovl::forced = nullptr;
+    std::string context;
+    for (const CallICFGNode* call : frame->context)
+        context += (call ? preNodeNames_.at(call->getId()) : std::string("-")) + ">";
+    const bool withText = std::getenv("AE_PRE_DIGEST_FILE") && std::getenv("AE_PRE_DIGEST_LINES");
+    std::vector<OvlDigestNode> nodes;
+    for (const ICFGNode* node : ovlFunNodes_[frame->fun])
+    {
+        std::vector<std::string> lines;
+        preDigestLines(node, lines);
+        if (lines.empty())
+            continue;
+        std::uint64_t hash = digestSeed;
+        for (const std::string& line : lines)
+            hash = digestFnv(hash, line);
+        nodes.push_back(OvlDigestNode{preNodeNames_.at(node->getId()), hash,
+                                      withText ? digestText(node, lines) : std::string()});
+    }
+    ovl::via = savedVia;
+    ovl::forced = savedForced;
+    std::lock_guard<std::mutex> guard(ovlDigestMutex_);
+    ++ovlDigestActivations_;
+    // AE_PRE_DIGEST_ALL (diagnostic): every activation, numbered within its call string.
+    static const bool all = std::getenv("AE_PRE_DIGEST_ALL") != nullptr;
+    if (all)
+        context += "@" + std::to_string(ovlDigestCount_[context]++) + ">";
+    ovlDigest_[context] = std::move(nodes);
+}
+
+void AbstractInterpretation::preDigest()
+{
+    if (!std::getenv("AE_PRE_DIGEST"))
+        return;
+    preDigestNames();
     std::unique_ptr<std::ofstream> file;
     if (const char* path = std::getenv("AE_PRE_DIGEST_FILE"))
         file = std::make_unique<std::ofstream>(path);
-    std::uint64_t total = 1469598103934665603ULL;
+    const bool withText = file && std::getenv("AE_PRE_DIGEST_LINES");
+    std::uint64_t total = digestSeed;
     std::size_t nodes = 0, entries = 0;
     std::vector<std::tuple<std::string, std::uint64_t, std::string>> records;
     for (const auto& [id, node] : *icfg)
     {
+        // Overlay functions' nodes were digested per activation at commit;
+        // their shared slots stay empty.
+        if (ovlRan_ && id < ovl::funOf.size() && ovl::funOf[id] >= 0)
+            continue;
         std::vector<std::string> lines;
-        const auto found = std::as_const(abstractTrace_).find(node);
-        if (found != abstractTrace_.end())
-        {
-            const State& state = found->second;
-            if (state.isBottomDomain())
-                lines.push_back("S_bottom");
-            else
-                for (SVF::Variable variable : state.initializedVariables())
-                {
-                    const std::string name = variable.role() == SVF::Variable::Role::ObjectContent
-                                             ? "c" + preObjectName(variable.id())
-                                             : "v" + preVarName(variable.id());
-                    const auto facets = state.coordinateInitialization(variable);
-                    lines.push_back(name + " " + state.interval(variable).toString() + " " +
-                                    addresses(state.addressSet(variable)) + " i" +
-                                    std::to_string(static_cast<int>(facets.numeric)) +
-                                    std::to_string(static_cast<int>(facets.address)));
-                }
-        }
-        const auto defined = std::as_const(definedValues_).find(node);
-        if (defined != definedValues_.end())
-        {
-            std::ostringstream out;
-            out << "D";
-            std::vector<std::string> names;
-            for (NodeID var : defined->second)
-                names.push_back(preVarName(var));
-            std::sort(names.begin(), names.end());
-            for (const std::string& name : names)
-                out << " " << name;
-            lines.push_back(out.str());
-        }
-        preDigestNode(node, lines);
+        preDigestLines(node, lines);
         if (lines.empty())
             continue;
-        std::sort(lines.begin(), lines.end());
-        std::uint64_t hash = 1469598103934665603ULL;
+        std::uint64_t hash = digestSeed;
         for (const std::string& line : lines)
-            hash = fnv(hash, line);
+            hash = digestFnv(hash, line);
         ++nodes;
         entries += lines.size();
-        std::string text;
-        if (file && std::getenv("AE_PRE_DIGEST_LINES"))
-        {
-            std::string info = node->toString();
-            std::replace(info.begin(), info.end(), '\n', ' ');
-            text += "  N " + std::to_string(id) + " " + info.substr(0, 160) + "\n";
-            for (const std::string& line : lines)
-                text += "  " + line + "\n";
-        }
-        records.emplace_back(preNodeNames_.at(id), hash, std::move(text));
+        records.emplace_back(preNodeNames_.at(id), hash, withText ? digestText(node, lines) : std::string());
     }
+    std::size_t ovlNodes = 0;
+    for (auto& [context, list] : ovlDigest_)
+        for (OvlDigestNode& entry : list)
+        {
+            records.emplace_back(context + entry.node, entry.hash, std::move(entry.text));
+            ++ovlNodes;
+        }
     std::sort(records.begin(), records.end());
     for (const auto& [name, hash, text] : records)
     {
-        total = fnv(total, name + ":" + std::to_string(hash));
+        total = digestFnv(total, name + ":" + std::to_string(hash));
         if (file)
             *file << name << " " << std::hex << hash << std::dec << "\n" << text;
     }
-    std::fprintf(stderr, "AE_PRE_DIGEST total=%016llx nodes=%zu entries=%zu\n",
-                 (unsigned long long)total, nodes, entries);
+    std::fprintf(stderr, "AE_PRE_DIGEST total=%016llx nodes=%zu entries=%zu", (unsigned long long)total,
+                 nodes, entries);
+    if (ovlRan_)
+        std::fprintf(stderr, " ovl_call_strings=%zu ovl_nodes=%zu ovl_activations=%llu", ovlDigest_.size(),
+                     ovlNodes, (unsigned long long)ovlDigestActivations_);
+    std::fprintf(stderr, "\n");
 }

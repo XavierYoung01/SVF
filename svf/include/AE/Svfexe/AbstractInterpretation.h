@@ -47,7 +47,9 @@
 #include "Graphs/PAG.h"
 #include "Util/SVFBugReport.h"
 #include "Util/WorkList.h"
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <vector>
@@ -773,6 +775,7 @@ protected:
         bool active;
         void* frame = nullptr;
         const ICFGNode* caller = nullptr;
+        AbstractInterpretation* engine = nullptr;
         ActScope(AbstractInterpretation& engine, const FunObjVar* fun, const ICFGNode* entry,
                  bool root, bool recursive);
         ~ActScope();
@@ -867,6 +870,28 @@ protected:
     /// tables with field objects named by (base, offset), printed and, with
     /// AE_PRE_DIGEST_FILE, written per node.
     void preDigest();
+    /// Names of variables and nodes for the digest (before the phase under
+    /// overlays, since activations digest themselves at commit).
+    void preDigestNames();
+    /// The sorted digest lines of node in the tables visible now.
+    void preDigestLines(const ICFGNode* node, std::vector<std::string>& lines) const;
+    /// E6 under overlays (parallel C step 4): each activation digests its
+    /// function's nodes at commit, keyed by its full call string. A later
+    /// activation with the same call string replaces the earlier one; such
+    /// activations never run at once, so the last one is fixed by the schedule.
+    struct OvlDigestNode
+    {
+        std::string node;
+        std::uint64_t hash = 0;
+        std::string text;
+    };
+    bool ovlDigestOn_ = false;
+    std::vector<std::vector<const ICFGNode*>> ovlFunNodes_;
+    std::mutex ovlDigestMutex_;
+    std::map<std::string, std::vector<OvlDigestNode>> ovlDigest_;
+    std::map<std::string, std::uint64_t> ovlDigestCount_;
+    std::uint64_t ovlDigestActivations_ = 0;
+    void ovlDigestActivation(const void* frame);
     /// Canonical name of a PAG object: field objects by (base, offset).
     std::string preObjectName(NodeID id) const;
     /// Canonical name of a PAG variable or ICFG node: its function and its

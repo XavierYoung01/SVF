@@ -1047,6 +1047,39 @@ bool AbstractInterpretation::recordBranchRefinement(
 void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 {
     OvlAt ovlAt(node);
+    // Diagnostics (one thread): AE_TRACE_FIELD_BASE=<object id> names each node
+    // whose handling created a field of that base; AE_TRACE_NODE=<node id>
+    // logs every handling of that node, in order.
+    static const char* traceBaseText = std::getenv("AE_TRACE_FIELD_BASE");
+    static const char* traceNodeText = std::getenv("AE_TRACE_NODE");
+    struct FieldTrace
+    {
+        const BaseObjVar* base = nullptr;
+        const ICFGNode* node = nullptr;
+        std::size_t before = 0;
+        ~FieldTrace()
+        {
+            if (!base)
+                return;
+            const std::size_t after = PAG::getPAG()->getAllFieldsObjVars(base).count();
+            if (after != before)
+                std::fprintf(stderr, "AE_TRACE_FIELD base=%u fields=%zu->%zu at node %u %s\n", base->getId(), before,
+                             after, node->getId(), node->getFun() ? node->getFun()->getName().c_str() : "-");
+        }
+    } fieldTrace;
+    if (traceBaseText)
+    {
+        fieldTrace.base = svfir->getBaseObject(static_cast<NodeID>(std::strtoul(traceBaseText, nullptr, 10)));
+        fieldTrace.node = node;
+        fieldTrace.before = svfir->getAllFieldsObjVars(fieldTrace.base).count();
+    }
+    if (traceNodeText && node->getId() == std::strtoul(traceNodeText, nullptr, 10))
+    {
+        std::string context;
+        for (const CallICFGNode* call : callContext())
+            context += " " + std::to_string(call ? call->getId() : 0);
+        std::fprintf(stderr, "AE_TRACE_NODE %u ctx%s\n", node->getId(), context.c_str());
+    }
     // Check reachability: pre-state must have been propagated by predecessors
     bool isFunEntry = SVFUtil::isa<FunEntryICFGNode>(node);
     if (!hasAbsState(node))
