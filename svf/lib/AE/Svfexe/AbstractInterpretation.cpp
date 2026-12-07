@@ -1427,7 +1427,12 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
                 input->gepOffsetRevision = overflow->gepOffsetRevision();
     const summary::Cache::Key key{head, callContext()};
+    // Overlay heads keep their memo inputs in the activation frames (step 2):
+    // the previous activation from this call site supplies the input.
+    const bool overlayHead = ovlHead(head);
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
+    const ComponentInput* prior = overlayHead ? ovlMemoPrev(head)
+                                  : previous != componentMemo_.inputs.end() ? &previous->second : nullptr;
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
     // AE_NO_MEMO (experiment): never reuse a component run, so every check runs.
     static const bool noMemo = std::getenv("AE_NO_MEMO") != nullptr;
@@ -1450,15 +1455,15 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     // actHitUsable comes last: it refuses hits that put-back cannot serve
     // under empty overlays, before any put-back or lastContexts write.
     const bool covered = !noMemo && !noMemoHeads.count(head->getId()) &&
-            previous != componentMemo_.inputs.end() &&
-            (ovlHead(head) ? ovlHitPossible(head)
+            prior != nullptr &&
+            (overlayHead ? ovlHitPossible(head)
              : lastContexts.find(head) != lastContexts.end() && lastContexts.at(head) == callContext()) &&
-            input->hasDefinedValues == previous->second.hasDefinedValues &&
-            input->definedValues == previous->second.definedValues &&
-            input->memorySupport == previous->second.memorySupport &&
-            input->gepOffsetRevision == previous->second.gepOffsetRevision &&
-            input->state.isSubsetOf(previous->second.state) == CheckResult::True &&
-            previous->second.coversRoutes(*input) && !memoSharedCalleeMiss(comp, head) &&
+            input->hasDefinedValues == prior->hasDefinedValues &&
+            input->definedValues == prior->definedValues &&
+            input->memorySupport == prior->memorySupport &&
+            input->gepOffsetRevision == prior->gepOffsetRevision &&
+            input->state.isSubsetOf(prior->state) == CheckResult::True &&
+            prior->coversRoutes(*input) && !memoSharedCalleeMiss(comp, head) &&
             actHitUsable(comp, head);
     if (covered)
     {
@@ -1466,8 +1471,10 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         // that produced it, just as an ordinary miss does.
         if (ComponentMemoCheckOption())
         {
-            ovlNoteInput(key);
-            componentMemo_.inputs.insert_or_assign(key, std::move(*input));
+            if (overlayHead)
+                ovlMemoStore(head, std::move(*input));
+            else
+                componentMemo_.inputs.insert_or_assign(key, std::move(*input));
         }
         return true;
     }
@@ -1477,8 +1484,10 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                                                   input->memorySupport, input->hasDefinedValues});
         inputInstalled = true;
     }
-    ovlNoteInput(key);
-    componentMemo_.inputs.insert_or_assign(key, std::move(*input));
+    if (overlayHead)
+        ovlMemoStore(head, std::move(*input));
+    else
+        componentMemo_.inputs.insert_or_assign(key, std::move(*input));
     return false;
 }
 

@@ -758,10 +758,11 @@ std::atomic<std::uint64_t> made{0}, live{0}, peak{0}, fallbacks{0}, viaReads{0},
 // C's global lastContexts would hold it, to count hits C's check also allows.
 std::unordered_map<NodeID, summary::Cache::Context> shadowLast;
 std::uint64_t hitsCContext = 0;
-// One thread: the activation that stored each memo input. A hit's put-back
-// source must be that run (review P1, #1760): checked in actCoveredOverlay.
-std::map<summary::Cache::Key, std::uint64_t> inputRun;
+// A hit's put-back source must be the run that stored its memo input
+// (review P1, #1760): checked in actCoveredOverlay under AE_OVL_STRICT.
 std::uint64_t inputRunMismatch = 0;
+std::atomic<std::uint64_t> memoStored{0};
+std::atomic<std::uint64_t> splitOverlay{0}; // split hits served by a record moved from the previous activation
 
 struct Frame
 {
@@ -774,6 +775,7 @@ struct Frame
     std::unordered_map<NodeID, std::uint64_t> headRun;  // component head -> activation of its run
     std::unique_ptr<Frame> prev; // the previous activation from the same call site in the same caller activation
     std::map<std::pair<NodeID, std::int32_t>, std::unique_ptr<Frame>> records; // (call node, callee) -> finished activation
+    std::unordered_map<NodeID, std::shared_ptr<void>> memo; // component head -> AbstractInterpretation::OvlMemo
     Frame()
     {
         const auto now = live.fetch_add(1) + 1;
@@ -794,6 +796,7 @@ struct Frame
         prev.reset();
         records.clear();
         headRun.clear();
+        memo.clear();
         const std::uint32_t exit = exitLocal[fun];
         for (std::size_t t = 0; t < tables.size(); ++t)
             if (tables[t])
@@ -954,7 +957,7 @@ void AbstractInterpretation::ovlReport()
     for (const auto& [key, record] : ovl::sharedRecords)
         sharedTables += record ? 1 : 0;
     std::fprintf(stderr, "AE_OVL_STATS frames=%llu peak_live=%llu live_end=%llu prev_taken=%llu records_stored=%llu "
-                 "records_moved=%llu hits=%llu hits_c_context=%llu input_run_mismatch=%llu via_reads=%llu via_absent=%llu fallbacks=%llu shared_records=%zu memo_inputs=%zu\n",
+                 "records_moved=%llu hits=%llu hits_c_context=%llu input_run_mismatch=%llu via_reads=%llu via_absent=%llu fallbacks=%llu shared_records=%zu memo_inputs=%zu memo_frames=%llu split_overlay=%llu\n",
                  (unsigned long long)ovl::made.load(), (unsigned long long)ovl::peak.load(),
                  (unsigned long long)ovl::live.load(), (unsigned long long)ovl::prevTaken.load(),
                  (unsigned long long)ovl::recordsStored.load(), (unsigned long long)ovl::recordsMoved.load(),
@@ -962,7 +965,8 @@ void AbstractInterpretation::ovlReport()
                  (unsigned long long)ovl::inputRunMismatch,
                  (unsigned long long)ovl::viaReads.load(),
                  (unsigned long long)ovl::viaAbsent.load(),
-                 (unsigned long long)ovl::fallbacks.load(), sharedTables, componentMemo_.inputs.size());
+                 (unsigned long long)ovl::fallbacks.load(), sharedTables, componentMemo_.inputs.size(),
+                 (unsigned long long)ovl::memoStored.load(), (unsigned long long)ovl::splitOverlay);
     // Post-analysis reads (digest, reports) see the shared slots only.
     ovl::sharedRecords.clear();
     ovl::on = false;
@@ -975,12 +979,32 @@ void AbstractInterpretation::ovlShadowRan(const ICFGNode* head)
         ovl::shadowLast[head->getId()] = callContext();
 }
 
-void AbstractInterpretation::ovlNoteInput(const summary::Cache::Key& key)
+const AbstractInterpretation::ComponentInput* AbstractInterpretation::ovlMemoPrev(const ICFGNode* head) const
 {
-    const NodeID id = key.first->getId();
-    if (ovl::on && ovl::strict && pre::threads() <= 1 && !act::stack.empty() && id < ovl::funOf.size() &&
-            ovl::funOf[id] >= 0)
-        ovl::inputRun[key] = act::stack.back();
+    ovl::Frame* frame = ovl::resolve(head->getId());
+    if (!frame || !frame->prev)
+        return nullptr;
+    const auto found = frame->prev->memo.find(head->getId());
+    return found == frame->prev->memo.end() ? nullptr : &static_cast<OvlMemo*>(found->second.get())->input;
+}
+
+void AbstractInterpretation::ovlMemoStore(const ICFGNode* head, ComponentInput&& input)
+{
+    ovl::Frame* frame = ovl::resolve(head->getId());
+    if (!frame)
+    {
+        std::fprintf(stderr, "AE_OVL: memo input at head %u outside its activation\n", head->getId());
+        std::abort();
+    }
+    auto memo = std::make_shared<OvlMemo>(OvlMemo{std::move(input), act::stack.empty() ? 0 : act::stack.back()});
+    frame->memo[head->getId()] = std::move(memo);
+    ++ovl::memoStored;
+}
+
+bool AbstractInterpretation::ovlCallee(const FunObjVar* fun) const
+{
+    const NodeID entry = icfg->getFunEntryICFGNode(fun)->getId();
+    return ovl::on && entry < ovl::funOf.size() && ovl::funOf[entry] >= 0;
 }
 
 bool AbstractInterpretation::ovlHitPossible(const ICFGNode* head) const
@@ -1333,6 +1357,28 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
                 }
             }
         grew |= uncovered;
+        // AE_ACT_MEMO_NARROW (diagnostic): name the node behind each covered
+        // change, so a narrower count can be split by node kind.
+        static const bool narrowExplain = std::getenv("AE_ACT_MEMO_NARROW") != nullptr;
+        if (narrowExplain && !uncovered && before && !before->isIdenticalTo(live->second))
+        {
+            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+            bool onlyResult = false;
+            if (call)
+                if (const auto* value = call->getRetICFGNode()->getActualRet()
+                                        ? SVFUtil::dyn_cast<ValVar>(call->getRetICFGNode()->getActualRet()) : nullptr)
+                    if (adapter_.contains(*value))
+                    {
+                        State cached = *before;
+                        State fresh = live->second;
+                        cached.resetValue(adapter_.variable(*value));
+                        fresh.resetValue(adapter_.variable(*value));
+                        onlyResult = cached.isIdenticalTo(fresh);
+                    }
+            SVFUtil::errs() << "AE_ACT_MEMO_NARROW head=" << head->getId() << " node=" << node->getId()
+                            << " kind=" << (int)node->getNodeKind() << " call=" << (call != nullptr)
+                            << " only_result=" << onlyResult << " source=" << snapshot.source << '\n';
+        }
         if (explain && uncovered && explained.emplace(head->getId(), node->getId()).second)
             SVFUtil::errs() << "AE_ACT_MEMO_EXPLAIN head=" << head->getId()
                             << " node=" << node->getId() << " source=" << snapshot.source
@@ -1578,18 +1624,33 @@ bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const
     if (entryCallerOnly())
     {
         std::lock_guard<std::mutex> lock(m4::mutex);
-        // Above one thread the last contexts are not kept (no commit order).
-        if (pre::threads() > 1 && !m4::split[comp].empty())
-        {
-            ++m4::splitForced;
-            return true;
-        }
+        // Above one thread the last contexts are not kept (no commit order):
+        // a split callee outside the overlays refuses the hit (below).
+        // Overlays (step 2): a hit moves the previous activation's record for
+        // each of the component's calls, so a return site outside the
+        // component reads the callee exit that the memo run produced. Only a
+        // callee in shared slots (recursive) still needs its last context.
+        // AE_OVL_SPLIT_REFUSE (A/B test): keep the step-1 refusal for split
+        // calls whose callee runs in an overlay.
+        static const bool refuseSplit = std::getenv("AE_OVL_SPLIT_REFUSE") != nullptr;
+        const bool overlay = ovlHead(head) && !refuseSplit;
+        bool served = false;
         for (const auto& [call, callees] : m4::split[comp])
         {
             ComponentContext want = callContext();
             want.push_back(call);
             for (const FunObjVar* callee : callees)
             {
+                if (overlay && ovlCallee(callee))
+                {
+                    served = true;
+                    continue;
+                }
+                if (pre::threads() > 1)
+                {
+                    ++m4::splitForced;
+                    return true;
+                }
                 const auto last = lastActivationContext_.find(callee);
                 if (last == lastActivationContext_.end() || last->second != want)
                 {
@@ -1598,6 +1659,7 @@ bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const
                 }
             }
         }
+        ovl::splitOverlay += served;
     }
     return false;
 }
@@ -1716,20 +1778,29 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
     frame->headRun[head->getId()] = memoRun;
     ++act::hits;
     ++ovl::hitsFromPrev;
-    if (ovl::strict && pre::threads() <= 1)
+    // The memo input travels with the put-back: the next activation from this
+    // site compares against it.
+    const auto memo = prev->memo.find(head->getId());
+    if (ovl::strict)
     {
-        const auto stored = ovl::inputRun.find({head, callContext()});
-        if (stored == ovl::inputRun.end() || stored->second != memoRun)
+        const std::uint64_t stored = memo == prev->memo.end() ? UINT64_MAX
+                                     : static_cast<OvlMemo*>(memo->second.get())->run;
+        if (stored != memoRun)
         {
             ++ovl::inputRunMismatch;
-            if (ovl::strict)
-            {
-                std::fprintf(stderr, "AE_OVL_STRICT: hit at head %u puts back run %llu, memo input from run %lld\n",
-                             head->getId(), (unsigned long long)memoRun,
-                             stored == ovl::inputRun.end() ? -1LL : (long long)stored->second);
-                std::abort();
-            }
+            std::fprintf(stderr, "AE_OVL_STRICT: hit at head %u puts back run %llu, memo input from run %lld\n",
+                         head->getId(), (unsigned long long)memoRun,
+                         stored == UINT64_MAX ? -1LL : (long long)stored);
+            std::abort();
         }
+    }
+    if (memo != prev->memo.end())
+    {
+        frame->memo[head->getId()] = std::move(memo->second);
+        prev->memo.erase(memo);
+    }
+    if (ovl::strict && pre::threads() <= 1)
+    {
         auto& last = ovl::shadowLast[head->getId()];
         ovl::hitsCContext += last == callContext();
         last = callContext();

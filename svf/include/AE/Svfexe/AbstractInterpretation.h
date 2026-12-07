@@ -732,7 +732,18 @@ protected:
     /// caller activation) ran head in the same context.
     bool ovlHitPossible(const ICFGNode* head) const;
     void ovlShadowRan(const ICFGNode* head);
-    static void ovlNoteInput(const summary::Cache::Key& key);
+    /// Step 2: memo inputs of overlay heads live in the activation frames.
+    struct OvlMemo
+    {
+        ComponentInput input;
+        std::uint64_t run = 0; // the activation whose run stored the input
+    };
+    /// The previous activation's memo input at head (an overlay head), or null.
+    const ComponentInput* ovlMemoPrev(const ICFGNode* head) const;
+    /// Store a run's memo input at head in the current activation's frame.
+    void ovlMemoStore(const ICFGNode* head, ComponentInput&& input);
+    /// Whether fun's nodes live in overlays (non-root, non-recursive).
+    bool ovlCallee(const FunObjVar* fun) const;
     void ovlReport();
     bool ovlRan_ = false;
     struct ActScope
