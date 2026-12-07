@@ -216,9 +216,11 @@ bool on = false;
 std::vector<std::uint64_t> computedBy, coveredBy; // by ICFG node id
 std::vector<NodeID> topCycle;                     // head id + 1, 0 outside cycles
 std::uint64_t nextId = 0, activations = 0, recursiveActivations = 0, maxDepth = 0;
-const ICFGNode* current = nullptr;
-bool key = false;
-bool detector = false;
+// Scope markers: every worker sets them (census on or off), so they are
+// per thread; the census reads them only when on (sequential).
+thread_local const ICFGNode* current = nullptr;
+thread_local bool key = false;
+thread_local bool detector = false;
 struct Act
 {
     std::uint64_t id;
@@ -255,7 +257,7 @@ std::uint64_t examples = 0;
 // call site, split by whether it is the activating one; returns whose callee
 // exit another call site's activation computed; routes from another function
 // into a callee body past its entry.
-const ICFGNode* via = nullptr; // the call site whose actual a CallPE reads
+thread_local const ICFGNode* via = nullptr; // the call site whose actual a CallPE reads
 std::uint64_t crossSite[OutKinds] = {}, sameSite[OutKinds] = {};
 std::uint64_t retCross[OutClasses] = {}, retSame[OutClasses] = {}, routeBody[OutClasses] = {};
 std::uint64_t crossShown = 0;
@@ -2974,6 +2976,12 @@ void AbstractInterpretation::preDigestNames()
                                std::to_string(varRank[function->getName()]++);
         else if (const std::string name = globalName(var); !name.empty() && globalNames[name] == 1)
             preVarNames_[id] = name;
+    }
+    if (const char* path = std::getenv("AE_PRE_DIGEST_NAMES"))
+    {
+        std::ofstream names(path);
+        for (const auto& [id, name] : preVarNames_)
+            names << id << " " << name << "\n";
     }
     if (const char* describe = std::getenv("AE_PRE_DIGEST_DESCRIBE"))
         for (const char* p = describe; *p;)

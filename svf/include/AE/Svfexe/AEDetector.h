@@ -235,7 +235,12 @@ public:
         gepOffsetRevision_ = static_cast<std::uint64_t>(gepOffsetRevision_) + 1;
     }
 
-    std::uint64_t gepOffsetRevision() const { return gepOffsetRevision_; }
+    std::uint64_t gepOffsetRevision() const
+    {
+        // Memo checks read the revision while other tasks add offsets.
+        GepOffsetLock lock;
+        return gepOffsetRevision_;
+    }
 
     /**
      * @brief Checks if a GEP object has an associated offset.
