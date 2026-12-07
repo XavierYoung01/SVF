@@ -1793,17 +1793,45 @@ void AbstractInterpretation::updateStateOnCall(const CallPE* callPE)
 
 }
 
+// AE_RET_JOIN_OFF=1 (experiment): the old per-RetPE overwrite.
+static bool AE_RET_JOIN_OFF()
+{
+    static const bool off = std::getenv("AE_RET_JOIN_OFF") != nullptr;
+    return off;
+}
+
 void AbstractInterpretation::updateStateOnRet(const RetPE* retPE)
 {
     const ICFGNode* node = retPE->getICFGNode();
-    AddressSet addresses = getAddressSet(retPE->getRHSVar(), node);
-    const FunObjVar* callee = retPE->getFunExitICFGNode()->getFun();
-    if (retPE->getLHSVar()->isPointer() &&
-            ExtAPI::getExtAPI()->hasExtFuncAnnotation(callee, "OVERWRITE_EXTAPI_BODY"))
-        utils->refinePointerReturn(callee, addresses);
-    updateValue(retPE->getLHSVar(),
-                getInterval(retPE->getRHSVar(), node),
-                addresses, node);
+    const auto valueOf = [&](const RetPE* pe, SVF::Interval& interval, AddressSet& addresses)
+    {
+        AddressSet values = getAddressSet(pe->getRHSVar(), node);
+        const FunObjVar* callee = pe->getFunExitICFGNode()->getFun();
+        if (pe->getLHSVar()->isPointer() &&
+                ExtAPI::getExtAPI()->hasExtFuncAnnotation(callee, "OVERWRITE_EXTAPI_BODY"))
+            utils->refinePointerReturn(callee, values);
+        interval.joinWith(getInterval(pe->getRHSVar(), node));
+        addresses.joinWith(values);
+    };
+    SVF::Interval interval = SVF::Interval::bottom();
+    AddressSet addresses = AddressSet::bottom();
+    valueOf(retPE, interval, addresses);
+    // An indirect call with several targets has one RetPE per callee at the
+    // return site, all assigning the same actual return; assigning each in
+    // turn kept only the last. Join every other callee whose exit reached the
+    // site (an unreached one has no formal return to read).
+    if (!AE_RET_JOIN_OFF())
+        for (const SVFStmt* stmt : node->getSVFStmts())
+        {
+            const auto* other = SVFUtil::dyn_cast<RetPE>(stmt);
+            if (!other || other == retPE || other->getLHSVar() != retPE->getLHSVar())
+                continue;
+            const ICFGNode* exit = other->getFunExitICFGNode();
+            if (!hasAbsState(exit) || getAbstractState(exit).isBottom())
+                continue;
+            valueOf(other, interval, addresses);
+        }
+    updateValue(retPE->getLHSVar(), interval, addresses, node);
 }
 
 void AbstractInterpretation::updateStateOnAddr(const AddrStmt* addr)
