@@ -754,10 +754,14 @@ static std::vector<void (*)(void*)> drops;
 static std::vector<void (*)(void*, std::size_t)> keeps;
 std::atomic<std::uint64_t> made{0}, live{0}, peak{0}, fallbacks{0}, viaReads{0}, prevTaken{0},
     recordsStored{0}, recordsMoved{0}, hitsFromPrev{0}, viaAbsent{0};
-// Diagnostic (one thread): the context of each head's latest run or hit, as
+// Checks under AE_OVL_STRICT, one thread. The context of each head's latest run or hit, as
 // C's global lastContexts would hold it, to count hits C's check also allows.
 std::unordered_map<NodeID, summary::Cache::Context> shadowLast;
 std::uint64_t hitsCContext = 0;
+// One thread: the activation that stored each memo input. A hit's put-back
+// source must be that run (review P1, #1760): checked in actCoveredOverlay.
+std::map<summary::Cache::Key, std::uint64_t> inputRun;
+std::uint64_t inputRunMismatch = 0;
 
 struct Frame
 {
@@ -950,11 +954,12 @@ void AbstractInterpretation::ovlReport()
     for (const auto& [key, record] : ovl::sharedRecords)
         sharedTables += record ? 1 : 0;
     std::fprintf(stderr, "AE_OVL_STATS frames=%llu peak_live=%llu live_end=%llu prev_taken=%llu records_stored=%llu "
-                 "records_moved=%llu hits=%llu hits_c_context=%llu via_reads=%llu via_absent=%llu fallbacks=%llu shared_records=%zu memo_inputs=%zu\n",
+                 "records_moved=%llu hits=%llu hits_c_context=%llu input_run_mismatch=%llu via_reads=%llu via_absent=%llu fallbacks=%llu shared_records=%zu memo_inputs=%zu\n",
                  (unsigned long long)ovl::made.load(), (unsigned long long)ovl::peak.load(),
                  (unsigned long long)ovl::live.load(), (unsigned long long)ovl::prevTaken.load(),
                  (unsigned long long)ovl::recordsStored.load(), (unsigned long long)ovl::recordsMoved.load(),
                  (unsigned long long)ovl::hitsFromPrev.load(), (unsigned long long)ovl::hitsCContext,
+                 (unsigned long long)ovl::inputRunMismatch,
                  (unsigned long long)ovl::viaReads.load(),
                  (unsigned long long)ovl::viaAbsent.load(),
                  (unsigned long long)ovl::fallbacks.load(), sharedTables, componentMemo_.inputs.size());
@@ -966,8 +971,16 @@ void AbstractInterpretation::ovlReport()
 
 void AbstractInterpretation::ovlShadowRan(const ICFGNode* head)
 {
-    if (ovl::on && pre::threads() <= 1 && ovl::resolve(head->getId()))
+    if (ovl::on && ovl::strict && pre::threads() <= 1 && ovl::resolve(head->getId()))
         ovl::shadowLast[head->getId()] = callContext();
+}
+
+void AbstractInterpretation::ovlNoteInput(const summary::Cache::Key& key)
+{
+    const NodeID id = key.first->getId();
+    if (ovl::on && ovl::strict && pre::threads() <= 1 && !act::stack.empty() && id < ovl::funOf.size() &&
+            ovl::funOf[id] >= 0)
+        ovl::inputRun[key] = act::stack.back();
 }
 
 bool AbstractInterpretation::ovlHitPossible(const ICFGNode* head) const
@@ -1674,8 +1687,20 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
     frame->headRun[head->getId()] = memoRun;
     ++act::hits;
     ++ovl::hitsFromPrev;
-    if (pre::threads() <= 1)
+    if (ovl::strict && pre::threads() <= 1)
     {
+        const auto stored = ovl::inputRun.find({head, callContext()});
+        if (stored == ovl::inputRun.end() || stored->second != memoRun)
+        {
+            ++ovl::inputRunMismatch;
+            if (ovl::strict)
+            {
+                std::fprintf(stderr, "AE_OVL_STRICT: hit at head %u puts back run %llu, memo input from run %lld\n",
+                             head->getId(), (unsigned long long)memoRun,
+                             stored == ovl::inputRun.end() ? -1LL : (long long)stored->second);
+                std::abort();
+            }
+        }
         auto& last = ovl::shadowLast[head->getId()];
         ovl::hitsCContext += last == callContext();
         last = callContext();

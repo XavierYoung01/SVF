@@ -732,6 +732,7 @@ protected:
     /// caller activation) ran head in the same context.
     bool ovlHitPossible(const ICFGNode* head) const;
     void ovlShadowRan(const ICFGNode* head);
+    static void ovlNoteInput(const summary::Cache::Key& key);
     void ovlReport();
     bool ovlRan_ = false;
     struct ActScope

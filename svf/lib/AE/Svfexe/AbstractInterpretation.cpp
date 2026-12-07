@@ -1405,7 +1405,10 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         // Verification keeps the fresh output. Associate it with the input
         // that produced it, just as an ordinary miss does.
         if (ComponentMemoCheckOption())
+        {
+            ovlNoteInput(key);
             componentMemo_.inputs.insert_or_assign(key, std::move(*input));
+        }
         return true;
     }
     if (mergedState)
@@ -1414,6 +1417,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                                                   input->memorySupport, input->hasDefinedValues});
         inputInstalled = true;
     }
+    ovlNoteInput(key);
     componentMemo_.inputs.insert_or_assign(key, std::move(*input));
     return false;
 }
