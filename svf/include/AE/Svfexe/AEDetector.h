@@ -227,11 +227,8 @@ public:
         auto offset = gepObjOffsetFromBase.find(obj);
         if (offset != gepObjOffsetFromBase.end())
             return offset->second;
-        else
-        {
-            assert(false && "GepObjVar not found in gepObjOffsetFromBase");
-            abort();
-        }
+        // In v2.1's order the GEP that created obj recorded its offset first.
+        par::speculationFailed("gep-offset");
     }
 
     /**

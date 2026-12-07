@@ -476,10 +476,7 @@ state(const ICFGNode* node) const
 
     const auto iterator = abstractTrace_.find(node);
     if (iterator == abstractTrace_.end())
-    {
-        assert(false && "no dense abstract state for ICFG node");
-        std::abort();
-    }
+        par::speculationFailed("state"); // callers test hasAbsState first
     return iterator->second;
 }
 

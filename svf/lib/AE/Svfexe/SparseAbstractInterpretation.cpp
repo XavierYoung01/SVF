@@ -225,14 +225,9 @@ SemiSparseAbstractInterpretation::computeEdgeFlow(const IntraCFGEdge* edge, cons
     // Committed tables agree on existence: control facts and the trace are
     // synced at every boundary, and a prediction is replaced by the visit
     // that follows its step. A speculative event can still see a predicted
-    // entry before the predecessor's state; that pair fails its commit
-    // check, so the value returned here is never used. Without threads it
-    // cannot happen (control_inconsistent, expected 0).
+    // entry before the predecessor's state; that pair fails its commit check.
     if (!hasAbsState(predecessor))
-    {
-        ++controlInconsistent_;
-        return flow;
-    }
+        par::speculationFailed("control");
     if (!isBranchEdgeFeasibleAt(edge, predecessor))
         return flow;
     // The refinement's result is ignored, as in v2.2's merge: an edge refined
@@ -343,7 +338,6 @@ void SemiSparseAbstractInterpretation::reportControl(const char* label)
         return;
     SVFUtil::outs() << "AE_CONTROL pass=" << label << " steps=" << controlSteps_.load()
                     << " edge_flow_missing=" << edgeFlowMissing_.load()
-                    << " control_inconsistent=" << controlInconsistent_.load()
                     << " late_dirty=" << summary::lateDirty().load() << '\n';
 }
 

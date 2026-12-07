@@ -45,7 +45,7 @@ struct Counters
 {
     std::atomic<std::uint64_t> events{0}, reruns{0}, aborts{0}, growthAborts{0},
         cancelled{0}, failedChecks{0}, growths{0}, bypass{0}, helped{0}, inline_{0}, staleGrowths{0}, staleLoops{0},
-        nonSpeculative{0}, promoted{0}, promoteFailed{0};
+        nonSpeculative{0}, promoted{0}, promoteFailed{0}, inconsistent{0};
 };
 
 struct Runtime
@@ -630,6 +630,19 @@ void noteBypass()
     ++rt().counters.bypass;
 }
 
+void speculationFailed(const char* why)
+{
+    Event* event = tlsEvent;
+    if (!event || !active() || event->nonSpeculative)
+    {
+        std::fprintf(stderr, "AE: impossible state (%s)%s\n", why,
+                     event && active() ? " in a non-speculative event" : "");
+        std::abort();
+    }
+    ++rt().counters.inconsistent;
+    throw Abort{why};
+}
+
 void wholeTable(const char* table)
 {
     if (!active())
@@ -970,7 +983,7 @@ void printStats()
     std::fprintf(stdout,
                  "AE_PAR_STATS threads=%u window=%zu events=%llu reruns=%llu aborts=%llu growth_aborts=%llu "
                  "cancelled=%llu failed_checks=%llu growths=%llu stale_growths=%llu stale_loops=%llu bypass=%llu helped=%llu inline=%llu "
-                 "non_speculative=%llu promoted=%llu promote_failed=%llu",
+                 "non_speculative=%llu promoted=%llu promote_failed=%llu inconsistent=%llu",
                  r.threads, r.window, (unsigned long long)c.events.load(), (unsigned long long)c.reruns.load(),
                  (unsigned long long)c.aborts.load(), (unsigned long long)c.growthAborts.load(),
                  (unsigned long long)c.cancelled.load(), (unsigned long long)c.failedChecks.load(),
@@ -978,7 +991,7 @@ void printStats()
                  (unsigned long long)c.bypass.load(),
                  (unsigned long long)c.helped.load(), (unsigned long long)c.inline_.load(),
                  (unsigned long long)c.nonSpeculative.load(), (unsigned long long)c.promoted.load(),
-                 (unsigned long long)c.promoteFailed.load());
+                 (unsigned long long)c.promoteFailed.load(), (unsigned long long)c.inconsistent.load());
     std::lock_guard<std::mutex> lock(failedMutex);
     for (const auto& [why, n] : failedReasons)
         std::fprintf(stdout, " failed_%s=%llu", why.c_str(), (unsigned long long)n);

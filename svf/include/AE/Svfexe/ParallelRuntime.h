@@ -172,6 +172,13 @@ TableState* existingState(Event& event, const TableHandle& table);
 const PosPtr& segmentPosition(Event& event);
 /// Count a keyed access made in a phase outside any event (expected 0).
 void noteBypass();
+/// The running event met a state that cannot occur in v2.1's order (a check
+/// that would otherwise abort the process). A speculative event read values
+/// that are not yet consistent with each other, and one of its reads fails
+/// its commit check: the attempt aborts and reruns (counted as inconsistent).
+/// Outside a phase, at the root or in a non-speculative event it is a real
+/// error: print why and abort.
+[[noreturn]] void speculationFailed(const char* why);
 /// A whole-table operation: fatal inside an event of a phase.
 void wholeTable(const char* table);
 
