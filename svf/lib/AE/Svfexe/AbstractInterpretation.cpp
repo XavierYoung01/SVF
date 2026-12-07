@@ -634,6 +634,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
                     << " all_cells=" << externalWritesToAllCells_
                     << " bytecopy=" << byteCopyUnknownTarget_
                     << " alias_stores=" << externalAliasStores_ << '\n';
+    s1Report();
 }
 
 /// Given a cmp operand, walk its SSA def edge to find the LoadStmt that

@@ -46,6 +46,7 @@
 #include "Util/SVFBugReport.h"
 #include "Util/WorkList.h"
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <vector>
@@ -576,6 +577,30 @@ protected:
                            const SVF::AddressSet& addresses);
     void weakenMemoryCell(const ObjVar& object, const AddressSet& writtenAddresses,
                           const ICFGNode* node);
+    /// S1 census (Room #2369, #2385; parallel-dep-20261207/review.md, "S1
+    /// census"). A walk applies one effect to every field of a base that exists
+    /// when it runs, so a field created on that base later misses the effect.
+    /// The first walk over a base marks it and snapshots its fields; the mark
+    /// stays for the rest of the run, across routes, activations and replays
+    /// (a replay repeats a walk that already marked the base). The report
+    /// counts every field created on a marked base after its snapshot. It is an
+    /// over-count: a later walk may have covered the field, and a field outside
+    /// a partial walk's extent counts too. A walk over every cell of the
+    /// layout (unknown target) marks all bases at once. Every walk site calls
+    /// s1Walk or s1WalkAll; node may be null where the caller has none.
+    void s1Walk(const BaseObjVar* base, const ICFGNode* node, const char* kind) const;
+    void s1WalkAll(const ICFGNode* node, const char* kind) const;
+    void s1Report() const;
+    struct S1Mark
+    {
+        NodeBS fields;
+        const ICFGNode* node = nullptr;
+        const char* kind = nullptr;
+    };
+    mutable Map<NodeID, S1Mark> s1Marks_;
+    mutable std::optional<S1Mark> s1AllMark_;
+    mutable std::uint64_t s1Walks_ = 0;
+    mutable std::mutex s1Mutex_;
     static bool isSyntheticByteTransferStore(const SVFStmt* statement);
     void inferHeapCellTypes();
     const SVFType* boxMemoryCellType(const ObjVar& object) const;
