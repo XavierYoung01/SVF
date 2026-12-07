@@ -360,6 +360,41 @@ void AbstractInterpretation::analyseWithoutReporting()
 /// earlier entries are not re-analyzed from scratch.
 void AbstractInterpretation::analyzeFromAllProgEntries()
 {
+    // AE_IND_EXT_REPORT=1|exit (diagnostic): indirect calls whose Andersen
+    // targets include an external function. handleFunCall runs no model for
+    // those targets, so their side effects and result are not applied.
+    if (const char* report = std::getenv("AE_IND_EXT_REPORT"))
+    {
+        std::size_t indirect = 0, withExternal = 0, mixed = 0, used = 0;
+        for (auto it = icfg->begin(); it != icfg->end(); ++it)
+        {
+            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second);
+            if (!call || call->getCalledFunction() || !callGraph->hasIndCSCallees(call))
+                continue;
+            ++indirect;
+            std::size_t internal = 0, external = 0;
+            std::string names;
+            for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
+            {
+                (callee->isDeclaration() ? external : internal) += 1;
+                if (callee->isDeclaration())
+                    names += " " + callee->getName();
+            }
+            if (!external)
+                continue;
+            ++withExternal;
+            mixed += internal != 0;
+            const bool result = call->getRetICFGNode()->getActualRet() != nullptr;
+            used += result;
+            SVFUtil::outs() << "AE_IND_EXT call=" << call->getId() << " fun="
+                            << (call->getFun() ? call->getFun()->getName() : "?") << " internal=" << internal
+                            << " external=" << external << " result=" << result << " ext:" << names << '\n';
+        }
+        SVFUtil::outs() << "AE_IND_EXT_SUMMARY indirect_calls=" << indirect << " with_external=" << withExternal
+                        << " mixed=" << mixed << " with_result=" << used << '\n';
+        if (std::string(report) == "exit")
+            std::exit(0);
+    }
     // Collect all entry point functions
     FIFOWorkList<const FunObjVar*> entryFunctions = collectProgEntryFuns();
 
@@ -1830,6 +1865,25 @@ void AbstractInterpretation::updateStateOnRet(const RetPE* retPE)
             if (!hasAbsState(exit) || getAbstractState(exit).isBottom())
                 continue;
             valueOf(other, interval, addresses);
+        }
+    // An external target of an indirect call runs no model (handleFunCall
+    // skips declarations) and has no RetPE, so its result is unknown: join
+    // the default an undefined result gets (Top, or the black hole for a
+    // pointer). Without it a mixed target set returned the internal join only.
+    if (!AE_RET_JOIN_OFF())
+        if (const auto* retNode = SVFUtil::dyn_cast<RetICFGNode>(node))
+        {
+            const CallICFGNode* call = retNode->getCallICFGNode();
+            bool external = false;
+            if (!call->getCalledFunction() && callGraph->hasIndCSCallees(call))
+                for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
+                    external |= callee->isDeclaration();
+            if (external)
+            {
+                const bool pointer = retPE->getLHSVar()->isPointer();
+                interval.joinWith(pointer ? SVF::Interval::bottom() : SVF::Interval::top());
+                addresses.joinWith(pointer ? blackHoleAddressSet() : AddressSet::bottom());
+            }
         }
     updateValue(retPE->getLHSVar(), interval, addresses, node);
 }
