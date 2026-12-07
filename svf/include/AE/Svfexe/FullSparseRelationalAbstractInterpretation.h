@@ -122,6 +122,12 @@ private:
     RelationPacking runImpactBoxAndPack(bool eager);
     void resetEagerBoxState();
     bool impactEagerPrepass_ = false;
+    /// DUET and Impact's relational pass run uncached under threads; Impact's
+    /// Box prepass may use the relaxed cache (Room #1220).
+    bool summaryCacheUnderThreads() const override
+    {
+        return impactEagerPrepass_;
+    }
     /// On-demand packing: keep the packs that Box-May numeric queries read.
     RelationPacking demandedPacks(RelationPacking packs);
     /// AE_PACK_ATTRIB: per Box-May query, whether eager Closure keeps the

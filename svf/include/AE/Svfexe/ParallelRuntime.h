@@ -114,6 +114,18 @@ public:
     std::atomic<bool> claimed{false};
     std::atomic<bool> head{false};
     std::atomic<bool> cancelled{false};
+    /// Set when an attempt starts first in order at every level up to the
+    /// root under a non-speculative parent (the root is), or later by
+    /// promote(). Its reads are v2.1's, it never aborts, and it applies
+    /// summary-cache operations at once (DESIGN.md §7, G3).
+    std::atomic<bool> nonSpeculative{false};
+    /// promote() found a stale read in this attempt.
+    bool promoteFailed = false;
+    /// The parent's summary journal was recording when this event was
+    /// submitted: the event's accesses belong to the parent's top frame.
+    bool inheritRecording = false;
+    /// The summary journal of the current attempt (summary::EventJournal).
+    std::shared_ptr<void> journal;
     bool aborted = false;
     const char* abortWhy = nullptr;
     std::uint32_t attempt = 0;
@@ -162,6 +174,28 @@ void wholeTable(const char* table);
 
 /// True inside a non-root event of a phase: visible effects must be deferred.
 bool shouldDefer();
+/// True outside a phase, outside events and in a non-speculative event.
+bool nonSpeculative();
+/// A speculative event that is now first in order at every level, under a
+/// non-speculative parent, becomes non-speculative if every read it logged
+/// is still current: every earlier event has committed, so none can change
+/// and its commit check cannot fail. Tried at the running event's cache
+/// operations and before each commit of a child (only while the journal
+/// hooks ask for it). Returns nonSpeculative().
+bool promote();
+/// Commit every submitted child of the current event (no-op outside events).
+void settle();
+
+/// Hooks for the summary journal (SummaryCache.h): whether an event's
+/// journal records, and the merge of a committed child into its parent.
+struct JournalHooks
+{
+    bool (*recording)(Event& event) = nullptr;
+    void (*commit)(Event& parent, Event& child) = nullptr;
+    /// event became non-speculative: apply what it logged. Null: no promotion.
+    void (*promoted)(Event& event) = nullptr;
+};
+void setJournalHooks(const JournalHooks& hooks);
 /// Run fn when the current event commits at the root, in v2.1's order.
 /// Outside a phase, or at the root, run it now.
 void defer(std::function<void()> fn);

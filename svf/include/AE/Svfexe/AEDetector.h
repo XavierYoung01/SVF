@@ -258,12 +258,9 @@ public:
     {
         if (observer_ || !reportFindings_)
             return;
-        if (par::shouldDefer())
-        {
-            par::defer([this, node, info, stmt] { addBugToReporter(node, info, stmt); });
-            return;
-        }
-        // A summary-cache effect; the ledger alarm below is part of it.
+        // A summary-cache effect; the ledger alarm below is part of it. It is
+        // recorded where it is produced; inside an event the report waits for
+        // the root commit, where nothing records it again.
         summary::Journal::effect([this, node, info, stmt]
         {
             addBugToReporter(node, info, stmt);
@@ -274,6 +271,11 @@ public:
                                                   std::to_string(stmt ? stmt->getEdgeID() : 0) + "|" +
                                                   info.bufferSize.toString() + "|" + info.accessOffset.toString()));
         });
+        if (par::shouldDefer())
+        {
+            par::defer([this, node, info, stmt] { addBugToReporter(node, info, stmt); });
+            return;
+        }
         summary::Journal::Quiet quiet;
         QueryLedger::instance().alarm(node, stmt, "buffer-overflow");
 
@@ -405,11 +407,6 @@ public:
     {
         if (!reportFindings_)
             return;
-        if (par::shouldDefer())
-        {
-            par::defer([this, node, stmt] { addBugToReporter(node, stmt); });
-            return;
-        }
         summary::Journal::effect([this, node, stmt]
         {
             addBugToReporter(node, stmt);
@@ -419,6 +416,11 @@ public:
                                                   "bug-null|" + std::to_string(node->getId()) + "|" +
                                                   std::to_string(stmt ? stmt->getEdgeID() : 0)));
         });
+        if (par::shouldDefer())
+        {
+            par::defer([this, node, stmt] { addBugToReporter(node, stmt); });
+            return;
+        }
         summary::Journal::Quiet quiet;
         QueryLedger::instance().alarm(node, stmt, "null-dereference");
         GenericBug::EventStack eventStack;

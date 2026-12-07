@@ -7,6 +7,7 @@
 #include "Util/CommandLine.h"
 #include "Util/SVFUtil.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <iomanip>
 #include <sstream>
@@ -22,6 +23,102 @@ static const Option<bool> SummaryCacheOption(
     "when every analysis cell it reads is unchanged (exact; replays its queries)",
     false);
 
+Journal::~Journal()
+{
+    if (!ops_.empty())
+        droppedOps_ += ops_.size();
+}
+
+void Journal::create(par::Event& event)
+{
+    auto journal = std::make_shared<Journal>();
+    journal->event_ = true;
+    if (event.inheritRecording)
+    {
+        journal->push();
+        journal->inherited_ = true;
+    }
+    event.journal = std::move(journal);
+}
+
+bool Journal::parentRecording(par::Event& event)
+{
+    if (!event.journal)
+        return event.inheritRecording;
+    return static_cast<Journal*>(event.journal.get())->recordingHere();
+}
+
+/// child committed into parent: its base frame merges into the parent's top
+/// frame, and its logged cache changes are applied (non-speculative parent)
+/// or handed to the parent.
+void Journal::commitEvent(par::Event& parent, par::Event& child)
+{
+    Journal& from = *static_cast<Journal*>(child.journal.get());
+    if (from.inherited_ && !from.frames_.empty())
+    {
+        if (from.frames_.size() != 1)
+        {
+            std::fprintf(stderr, "AE_PAR: an event committed with %zu open summary frames\n", from.frames_.size());
+            std::abort();
+        }
+        Journal& to = of(parent);
+        if (to.frames_.empty())
+        {
+            std::fprintf(stderr, "AE_PAR: an event recorded into a parent that no longer records\n");
+            std::abort();
+        }
+        Frame& base = from.frames_.front();
+        Frame& top = to.frames_.back();
+        for (const TableBase* table : base.touched)
+            table->mergeEvent(from, to);
+        top.poisoned |= base.poisoned;
+        for (auto& effect : base.effects)
+            top.effects.push_back(std::move(effect));
+        for (const auto& [fun, count] : base.activations)
+            top.activations[fun] += count;
+        from.frames_.clear();
+    }
+    if (from.ops_.empty())
+        return;
+    if (parent.nonSpeculative)
+    {
+        for (auto& op : from.ops_)
+            op();
+        appliedOps_ += from.ops_.size();
+    }
+    else
+    {
+        Journal& to = of(parent);
+        for (auto& op : from.ops_)
+            to.ops_.push_back(std::move(op));
+        for (const auto& [key, count] : from.pendingRequests_)
+            to.pendingRequests_[key] += count;
+    }
+    from.ops_.clear();
+    from.pendingRequests_.clear();
+}
+
+void Journal::promotedEvent(par::Event& event)
+{
+    if (!event.journal)
+        return;
+    Journal& journal = *static_cast<Journal*>(event.journal.get());
+    for (auto& op : journal.ops_)
+        op();
+    appliedOps_ += journal.ops_.size();
+    journal.ops_.clear();
+    journal.pendingRequests_.clear();
+}
+
+void Journal::installParHooks(bool promote)
+{
+    par::JournalHooks hooks;
+    hooks.recording = &Journal::parentRecording;
+    hooks.commit = &Journal::commitEvent;
+    hooks.promoted = promote ? &Journal::promotedEvent : nullptr;
+    par::setJournalHooks(hooks);
+}
+
 std::unique_ptr<Entry> Journal::pop(bool capture)
 {
     Frame& frame = frames_.back();
@@ -31,7 +128,7 @@ std::unique_ptr<Entry> Journal::pop(bool capture)
     {
         entry = std::make_unique<Entry>();
         for (const TableBase* table : frame.touched)
-            entry->parts.push_back(table->capture(top));
+            entry->parts.push_back(table->capture(*this, top));
         // Cheap and selective tables first; a mismatch usually shows early.
         std::stable_sort(entry->parts.begin(), entry->parts.end(),
                          [](const auto& left, const auto& right)
@@ -42,7 +139,7 @@ std::unique_ptr<Entry> Journal::pop(bool capture)
         entry->activations.assign(frame.activations.begin(), frame.activations.end());
     }
     for (const TableBase* table : frame.touched)
-        table->mergeDown(top);
+        table->mergeDown(*this, top);
     if (top > 0)
     {
         Frame& outer = frames_[top - 1];
@@ -53,11 +150,12 @@ std::unique_ptr<Entry> Journal::pop(bool capture)
             outer.activations[fun] += count;
     }
     frames_.pop_back();
-    recording_ = !frames_.empty();
+    if (this == &global())
+        recording_ = !frames_.empty();
     return entry;
 }
 
-std::size_t Cache::KeyHash::operator()(const Key& key) const
+std::size_t ActivationKeyHash::operator()(const ActivationKey& key) const
 {
     std::size_t hash = std::hash<const void*>{}(key.first);
     for (const CallICFGNode* call : key.second)
@@ -78,70 +176,123 @@ void Cache::beginPass(bool enabled)
     enabled_ = enabled && SummaryCacheOption();
     const char* verify = std::getenv("AE_SUMMARY_VERIFY");
     verify_ = enabled_ && verify && *verify && std::string(verify) != "0";
-    Journal::get().setSignatures(verify_);
+    Journal::global().setSignatures(verify_);
+    Journal::installParHooks(enabled_);
     if (const char* ways = std::getenv("AE_SUMMARY_WAYS"))
         ways_ = std::max<std::size_t>(1, std::strtoul(ways, nullptr, 10));
 }
 
 std::size_t Cache::request(const Key& key)
 {
-    ++functions_[key.first->getFun()].requests;
-    return ++requests_[key];
+    if (Journal::promote())
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++functions_[key.first->getFun()].requests;
+        return ++requests_[key];
+    }
+    // A speculative event sees the applied requests and its own.
+    std::size_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = requests_.find(key);
+        if (found != requests_.end())
+            count = found->second;
+    }
+    count += ++Journal::get().pendingRequests(key);
+    change([this, key]
+    {
+        ++functions_[key.first->getFun()].requests;
+        ++requests_[key];
+    });
+    return count;
 }
 
 std::shared_ptr<Entry> Cache::lookup(const Key& key, std::uint64_t generation)
 {
-    const auto bucket = buckets_.find(key);
-    if (bucket == buckets_.end())
-        return nullptr;
-    ++lookups_;
-    auto& entries = bucket->second;
-    for (std::size_t index = 0; index < entries.size(); ++index)
+    // Inputs are compared outside the lock: a comparison reads tables, which
+    // can run other events.
+    Journal::promote();
+    std::vector<std::shared_ptr<Entry>> entries;
     {
-        Entry& entry = *entries[index];
-        if (entry.generation != generation)
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto bucket = buckets_.find(key);
+        if (bucket == buckets_.end())
+            return nullptr;
+        entries = bucket->second;
+    }
+    std::uint64_t compared = 0;
+    std::vector<const char*> blockers;
+    std::shared_ptr<Entry> found;
+    for (const auto& entry : entries)
+    {
+        if (entry->generation != generation)
             continue;
-        ++compared_;
+        ++compared;
         bool matches = true;
-        for (const auto& part : entry.parts)
+        for (const auto& part : entry->parts)
             if (!part->matches())
             {
                 matches = false;
-                ++blockers_[part->table()->name()];
+                blockers.push_back(part->table()->name());
                 break;
             }
-        if (!matches)
-            continue;
-        // Most recently used first.
-        std::rotate(entries.begin(), entries.begin() + index, entries.begin() + index + 1);
-        entries.front()->age = ++clock_;
-        return entries.front();
+        if (matches)
+        {
+            found = entry;
+            break;
+        }
     }
-    return nullptr;
+    change([this, key, compared, blockers = std::move(blockers), found]
+    {
+        ++lookups_;
+        compared_ += compared;
+        for (const char* table : blockers)
+            ++blockers_[table];
+        if (!found)
+            return;
+        // Most recently used first (an entry evicted meanwhile stays out).
+        const auto bucket = buckets_.find(key);
+        if (bucket == buckets_.end())
+            return;
+        auto& list = bucket->second;
+        const auto at = std::find(list.begin(), list.end(), found);
+        if (at == list.end())
+            return;
+        std::rotate(list.begin(), at, at + 1);
+        found->age = ++clock_;
+    });
+    return found;
 }
 
-void Cache::replay(Entry& entry, const FunObjVar* fun)
+void Cache::replay(const std::shared_ptr<Entry>& entry, const FunObjVar* fun)
 {
-    for (const auto& part : entry.parts)
+    for (const auto& part : entry->parts)
         part->noteInputs();
-    for (const auto& part : entry.parts)
+    for (const auto& part : entry->parts)
         part->apply();
     Journal& journal = Journal::get();
-    for (const auto& effect : entry.effects)
+    for (const auto& effect : entry->effects)
         journal.replayEffect(effect);
     journal.noteActivation(fun);
-    FunctionCounters& counters = functions_[fun];
-    ++counters.hits;
-    for (const auto& [nested, count] : entry.activations)
-    {
-        functions_[nested].covered += count;
+    for (const auto& [nested, count] : entry->activations)
         journal.noteActivation(nested, count);
-    }
-    ++entry.hits;
-    ++hits_;
+    change([this, entry, fun]
+    {
+        ++functions_[fun].hits;
+        for (const auto& [nested, count] : entry->activations)
+            functions_[nested].covered += count;
+        ++entry->hits;
+        ++hits_;
+    });
 }
 
 void Cache::store(const Key& key, std::unique_ptr<Entry> entry)
+{
+    std::shared_ptr<Entry> shared(std::move(entry));
+    change([this, key, shared] { storeNow(key, shared); });
+}
+
+void Cache::storeNow(const Key& key, std::shared_ptr<Entry> entry)
 {
     // Estimate retained payload, charging shared payload to each summary.
     // The limit is an admission policy, independent of the exact match test.
@@ -191,8 +342,6 @@ void Cache::store(const Key& key, std::unique_ptr<Entry> entry)
 
 void Cache::verify(const FunObjVar* fun, const Entry& stored, const Entry& fresh)
 {
-    ++verified_;
-    ++functions_[fun].verified;
     std::string why;
     bool same = stored.parts.size() == fresh.parts.size();
     if (!same)
@@ -224,8 +373,13 @@ void Cache::verify(const FunObjVar* fun, const Entry& stored, const Entry& fresh
             same = false;
             why = "effect " + std::to_string(index);
         }
-    if (!same && mismatches_++ < 20)
-        SVFUtil::outs() << "AE_SUMMARY_MISMATCH fun=" << fun->getName() << " " << why << '\n';
+    change([this, fun, same, why]
+    {
+        ++verified_;
+        ++functions_[fun].verified;
+        if (!same && mismatches_++ < 20)
+            SVFUtil::outs() << "AE_SUMMARY_MISMATCH fun=" << fun->getName() << " " << why << '\n';
+    });
 }
 
 void Cache::endPass(const char* label)
@@ -266,7 +420,11 @@ void Cache::endPass(const char* label)
                     << " generation_changed=" << generationChanged_ << " entries=" << entries
                     << " inputs=" << inputs << " outputs=" << outputs << " effects=" << effects
                     << " estimated_bytes=" << retainedBytes_ << " budget_drops=" << budgetDrops_
-                    << " verified=" << verified_ << " mismatches=" << mismatches_ << '\n';
+                    << " verified=" << verified_ << " mismatches=" << mismatches_;
+    if (par::threads() > 0)
+        SVFUtil::outs() << " par_ops_applied=" << Journal::appliedOps()
+                        << " par_ops_dropped=" << Journal::droppedOps();
+    SVFUtil::outs() << '\n';
     SVFUtil::outs() << "AE_SUMMARY_BLOCKERS pass=" << label;
     for (const auto& [table, count] : blockers_)
         SVFUtil::outs() << ' ' << table << '=' << count;

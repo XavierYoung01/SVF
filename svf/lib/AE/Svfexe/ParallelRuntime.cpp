@@ -44,7 +44,8 @@ thread_local int tlsGrowthDepth = 0;
 struct Counters
 {
     std::atomic<std::uint64_t> events{0}, reruns{0}, aborts{0}, growthAborts{0},
-        cancelled{0}, failedChecks{0}, growths{0}, bypass{0}, helped{0}, inline_{0}, staleGrowths{0}, staleLoops{0};
+        cancelled{0}, failedChecks{0}, growths{0}, bypass{0}, helped{0}, inline_{0}, staleGrowths{0}, staleLoops{0},
+        nonSpeculative{0}, promoted{0}, promoteFailed{0};
 };
 
 struct Runtime
@@ -72,6 +73,7 @@ struct Runtime
     std::atomic<std::uint64_t> epoch{0};
 
     Counters counters;
+    JournalHooks hooks;
 
     Runtime()
     {
@@ -310,6 +312,7 @@ void discard(Event& event)
             table->withdraw();
     event.tables.clear();
     event.effects.clear();
+    event.journal.reset();
     event.segment.reset();
     event.nextIndex = 0;
     event.growths = 0;
@@ -371,6 +374,29 @@ bool validate(Event& event, const char*& why)
 
 void drainEvent(Event& event, std::size_t keep);
 
+/// See par::promote(); runs on event's own thread.
+bool promoteEvent(Event& event)
+{
+    if (event.nonSpeculative)
+        return true;
+    Runtime& r = rt();
+    if (!r.hooks.promoted || event.promoteFailed || !event.parent || !event.parent->nonSpeculative ||
+            !globallyHead(&event))
+        return false;
+    const char* why = nullptr;
+    if (!validate(event, why))
+    {
+        // It fails its commit check too; stop trying in this attempt.
+        event.promoteFailed = true;
+        ++r.counters.promoteFailed;
+        return false;
+    }
+    event.nonSpeculative = true;
+    ++r.counters.promoted;
+    r.hooks.promoted(event);
+    return true;
+}
+
 void execute(Event* event)
 {
     Runtime& r = rt();
@@ -383,7 +409,12 @@ void execute(Event* event)
     event->growths = 0;
     event->growthReads.clear();
     event->growthAll = event->growthMin = ~std::uint64_t(0);
+    event->journal.reset();
+    event->promoteFailed = false;
+    event->nonSpeculative = (!event->parent || event->parent->nonSpeculative) && globallyHead(event);
     ++r.counters.events;
+    if (event->nonSpeculative)
+        ++r.counters.nonSpeculative;
     Event* saved = tlsEvent;
     tlsEvent = event;
     try
@@ -406,6 +437,13 @@ void execute(Event* event)
         event->abortWhy = "exception";
     }
     tlsEvent = saved;
+    if (event->aborted && event->nonSpeculative)
+    {
+        // Its reads are v2.1's and its summary-cache operations are applied.
+        std::fprintf(stderr, "AE_PAR: a non-speculative event aborted (%s) at %s\n",
+                     event->abortWhy ? event->abortWhy : "?", str(*event->pos).c_str());
+        std::abort();
+    }
     if (event->aborted)
     {
         ++r.counters.aborts;
@@ -453,6 +491,9 @@ void commitChild(Event& parent, Event& child)
     parent.growthAll = std::min(parent.growthAll, child.growthAll);
     parent.growthMin = std::min(parent.growthMin, child.growthMin);
     child.growthReads.clear();
+    if (r.hooks.commit && child.journal)
+        r.hooks.commit(parent, child);
+    child.journal.reset();
     if (root)
     {
         Event* saved = tlsEvent;
@@ -481,6 +522,9 @@ void drainEvent(Event& event, std::size_t keep)
                 return;
             child = event.children[event.committed].get();
         }
+        // Earlier children committed: the event itself may now be first in order.
+        if (!event.nonSpeculative)
+            promoteEvent(event);
         child->head = true;
         if (claim(child))
         {
@@ -599,6 +643,31 @@ bool shouldDefer()
     return active() && tlsEvent && tlsEvent->parent;
 }
 
+bool nonSpeculative()
+{
+    return !active() || !tlsEvent || tlsEvent->nonSpeculative;
+}
+
+bool promote()
+{
+    Event* event = tlsEvent;
+    if (!active() || !event)
+        return true;
+    return promoteEvent(*event);
+}
+
+void settle()
+{
+    // An open segment implies no uncommitted children (submit closes it).
+    if (Event* event = tlsEvent; event && active())
+        drainEvent(*event, 0);
+}
+
+void setJournalHooks(const JournalHooks& hooks)
+{
+    rt().hooks = hooks;
+}
+
 void defer(std::function<void()> fn)
 {
     Event* event = tlsEvent;
@@ -636,6 +705,7 @@ void submit(std::function<void()> body, const Hints& hints)
     child->body = std::move(body);
     child->context = parent->context;
     child->submittedContext = parent->context;
+    child->inheritRecording = rt().hooks.recording && rt().hooks.recording(*parent);
     child->pendingDeps = 1;
     Event* raw = child.get();
 
@@ -710,6 +780,7 @@ void* rootMain(void* arg)
     root.pos = std::make_shared<Pos>();
     root.context = job->context;
     root.head = true;
+    root.nonSpeculative = true;
     root.claimed = true;
     root.status = Event::Running;
     root.startEpoch = r.epoch.load();
@@ -893,13 +964,16 @@ void printStats()
     const auto& c = r.counters;
     std::fprintf(stdout,
                  "AE_PAR_STATS threads=%u window=%zu events=%llu reruns=%llu aborts=%llu growth_aborts=%llu "
-                 "cancelled=%llu failed_checks=%llu growths=%llu stale_growths=%llu stale_loops=%llu bypass=%llu helped=%llu inline=%llu",
+                 "cancelled=%llu failed_checks=%llu growths=%llu stale_growths=%llu stale_loops=%llu bypass=%llu helped=%llu inline=%llu "
+                 "non_speculative=%llu promoted=%llu promote_failed=%llu",
                  r.threads, r.window, (unsigned long long)c.events.load(), (unsigned long long)c.reruns.load(),
                  (unsigned long long)c.aborts.load(), (unsigned long long)c.growthAborts.load(),
                  (unsigned long long)c.cancelled.load(), (unsigned long long)c.failedChecks.load(),
                  (unsigned long long)c.growths.load(), (unsigned long long)c.staleGrowths.load(), (unsigned long long)c.staleLoops.load(),
                  (unsigned long long)c.bypass.load(),
-                 (unsigned long long)c.helped.load(), (unsigned long long)c.inline_.load());
+                 (unsigned long long)c.helped.load(), (unsigned long long)c.inline_.load(),
+                 (unsigned long long)c.nonSpeculative.load(), (unsigned long long)c.promoted.load(),
+                 (unsigned long long)c.promoteFailed.load());
     std::lock_guard<std::mutex> lock(failedMutex);
     for (const auto& [why, n] : failedReasons)
         std::fprintf(stdout, " failed_%s=%llu", why.c_str(), (unsigned long long)n);

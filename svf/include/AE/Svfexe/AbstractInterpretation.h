@@ -441,6 +441,11 @@ protected:
     /// Changes when the PAG or the memory layout grows; summaries recorded
     /// under another generation never match.
     std::uint64_t summaryGeneration() const;
+    /// Whether the summary cache runs under threads (relaxed order, G3).
+    virtual bool summaryCacheUnderThreads() const
+    {
+        return true;
+    }
     virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node);
     virtual void installComponentInput(const ICFGNode* node, ComponentInput input);
     virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}

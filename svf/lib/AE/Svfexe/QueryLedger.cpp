@@ -78,15 +78,17 @@ void QueryLedger::visit(const ICFGNode* node, const SVFStmt* stmt, const char* k
 {
     if (!enabled() || !node)
         return;
+    // Recorded where it is produced; inside an event the row itself waits for
+    // the root commit, where nothing records it again.
+    recordLedgerEffect([node, stmt, kind]
+    {
+        QueryLedger::instance().visit(node, stmt, kind);
+    }, 'v', node, stmt, kind);
     if (par::shouldDefer())
     {
         par::defer([node, stmt, kind] { QueryLedger::instance().visit(node, stmt, kind); });
         return;
     }
-    recordLedgerEffect([node, stmt, kind]
-    {
-        QueryLedger::instance().visit(node, stmt, kind);
-    }, 'v', node, stmt, kind);
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
     firstPass_.emplace(key, pass_);
     auto& pass = passOf_[key];
@@ -103,15 +105,15 @@ void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* k
 {
     if (!enabled() || !node)
         return;
+    recordLedgerEffect([node, stmt, kind]
+    {
+        QueryLedger::instance().alarm(node, stmt, kind);
+    }, 'a', node, stmt, kind);
     if (par::shouldDefer())
     {
         par::defer([node, stmt, kind] { QueryLedger::instance().alarm(node, stmt, kind); });
         return;
     }
-    recordLedgerEffect([node, stmt, kind]
-    {
-        QueryLedger::instance().alarm(node, stmt, kind);
-    }, 'a', node, stmt, kind);
     const Key key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind};
     // A later pass (integrated on-demand) only refines the queries it may
     // reset; every other query already visited keeps the outcome of the sound

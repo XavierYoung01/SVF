@@ -37,6 +37,7 @@
 #define SVF_AE_SUMMARY_CACHE_H
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -73,7 +74,22 @@ struct Effect
 };
 using SharedEffect = std::shared_ptr<const Effect>;
 
+/// A function activation's cache key: its entry node and calling context.
+using ActivationKey = std::pair<const ICFGNode*, std::vector<const CallICFGNode*>>;
+struct ActivationKeyHash
+{
+    std::size_t operator()(const ActivationKey& key) const;
+};
+
 /// Recording frames of the activations being summarised (innermost last).
+///
+/// Outside a parallel phase there is one journal. During a phase each event
+/// attempt has its own (DESIGN.md §7, G3): an event submitted while its parent
+/// recorded starts with a base frame that stands for the parent's top frame,
+/// and its records, effects and activations merge into that frame when it
+/// commits. A speculative event also logs its summary-cache operations here;
+/// they are applied when it commits into a non-speculative parent and dropped
+/// when it reruns.
 class Journal
 {
 public:
@@ -86,16 +102,72 @@ public:
         std::map<const FunObjVar*, std::uint64_t> activations;
         bool poisoned = false;
     };
+    /// One table's logs in an event journal, one per frame level.
+    struct TableLogs
+    {
+        virtual ~TableLogs() = default;
+    };
 
+    Journal() = default;
+    Journal(const Journal&) = delete;
+    Journal& operator=(const Journal&) = delete;
+    ~Journal();
+
+    /// The journal in use: the global one outside a phase, else the running
+    /// event's (a quiet one, never recording, outside events).
     static Journal& get()
+    {
+        if (!par::active())
+            return global();
+        par::Event* event = par::current();
+        return event ? of(*event) : quiet();
+    }
+    static Journal& global()
     {
         static Journal journal;
         return journal;
     }
+    /// The journal of event's current attempt, created on first use.
+    static Journal& of(par::Event& event)
+    {
+        if (!event.journal)
+            create(event);
+        return *static_cast<Journal*>(event.journal.get());
+    }
+    /// Connect event journals to the parallel runtime; with promote, events
+    /// that become first in order are promoted (the cache is on).
+    static void installParHooks(bool promote);
+    /// par::promote(): whether cache changes apply at once. A promoted
+    /// event's logged changes are applied first, in order.
+    static bool promote()
+    {
+        return par::promote();
+    }
 
     static bool recording()
     {
-        return recording_;
+        if (!par::active())
+            return recording_;
+        return recordingEventJournal() != nullptr;
+    }
+    /// During a phase: the running event's journal if it records, else null.
+    static Journal* recordingEventJournal()
+    {
+        par::Event* event = par::current();
+        if (!event)
+            return nullptr;
+        if (!event->journal && !event->inheritRecording)
+            return nullptr;
+        Journal& journal = of(*event);
+        return journal.frames_.empty() ? nullptr : &journal;
+    }
+    bool recordingHere() const
+    {
+        return !frames_.empty();
+    }
+    bool isEventJournal() const
+    {
+        return event_;
     }
     std::size_t level() const
     {
@@ -109,16 +181,17 @@ public:
     {
         return frames_[level];
     }
-    std::uint64_t nextSequence()
+    static std::uint64_t nextSequence()
     {
-        return ++sequence_;
+        return sequence_.fetch_add(1, std::memory_order_relaxed) + 1;
     }
 
     void push()
     {
         frames_.emplace_back();
-        frames_.back().id = ++nextId_;
-        recording_ = true;
+        frames_.back().id = frameIds_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (this == &global())
+            recording_ = true;
     }
     /// Pop the top frame. With capture, return its inputs, outputs and effects.
     std::unique_ptr<Entry> pop(bool capture);
@@ -150,21 +223,55 @@ public:
             return;
         journal.frames_.back().effects.push_back(
             std::make_shared<const Effect>(Effect{
-                std::forward<Run>(run), journal.signatures_ ? signature() : 0}));
+                std::forward<Run>(run), signatures_ ? signature() : 0}));
     }
 
+    /// Record a replayed effect, then run it; inside a non-root event it runs
+    /// at the root commit, where nothing records it again.
     void replayEffect(const SharedEffect& effect)
     {
-        if (recording())
+        if (recordingHere())
             frames_.back().effects.push_back(effect);
+        if (par::shouldDefer())
+        {
+            par::defer([effect] { effect->run(); });
+            return;
+        }
         Quiet quiet;
         effect->run();
     }
 
     void noteActivation(const FunObjVar* fun, std::uint64_t count = 1)
     {
-        if (recording())
+        if (recordingHere())
             frames_.back().activations[fun] += count;
+    }
+
+    /// A speculative event's summary-cache operation, applied in order when
+    /// the event commits into a non-speculative parent.
+    void logOp(std::function<void()> op)
+    {
+        ops_.push_back(std::move(op));
+    }
+    /// Requests of key logged here and not yet applied.
+    std::size_t& pendingRequests(const ActivationKey& key)
+    {
+        return pendingRequests_[key];
+    }
+    std::unique_ptr<TableLogs>& tableLogs(std::size_t id)
+    {
+        if (tableLogs_.size() <= id)
+            tableLogs_.resize(id + 1);
+        return tableLogs_[id];
+    }
+    /// Operations applied at a commit and dropped with a rerun attempt.
+    static std::uint64_t appliedOps()
+    {
+        return appliedOps_.load();
+    }
+    static std::uint64_t droppedOps()
+    {
+        return droppedOps_.load();
     }
 
     /// While alive, effects nested in an effect are not recorded separately.
@@ -189,13 +296,32 @@ public:
     };
 
 private:
-    // The analysis and its journal are single-threaded.
+    static Journal& quiet()
+    {
+        static Journal journal;
+        return journal;
+    }
+    static void create(par::Event& event);
+    static bool parentRecording(par::Event& event);
+    static void commitEvent(par::Event& parent, par::Event& child);
+    static void promotedEvent(par::Event& event);
+
+    // The global journal is used by one thread; an event journal by the
+    // thread running its event, and by its parent's thread after it finished.
     static inline bool recording_ = false;
+    static inline bool signatures_ = false;
+    static inline std::atomic<std::uint64_t> sequence_{0};
+    static inline std::atomic<std::uint64_t> frameIds_{0};
+    static inline std::atomic<std::uint64_t> appliedOps_{0};
+    static inline std::atomic<std::uint64_t> droppedOps_{0};
     std::vector<Frame> frames_;
-    std::uint64_t nextId_ = 0;
-    std::uint64_t sequence_ = 0;
     int suppress_ = 0;
-    bool signatures_ = false;
+    bool event_ = false;
+    /// frames_[0] stands for the parent's top frame.
+    bool inherited_ = false;
+    std::vector<std::unique_ptr<TableLogs>> tableLogs_;
+    std::vector<std::function<void()>> ops_;
+    std::unordered_map<ActivationKey, std::size_t, ActivationKeyHash> pendingRequests_;
 };
 
 /// The summary part of one journaled table.
@@ -232,9 +358,12 @@ public:
     {
         return priority_;
     }
-    virtual std::unique_ptr<PartBase> capture(std::size_t level) const = 0;
+    virtual std::unique_ptr<PartBase> capture(Journal& journal, std::size_t level) const = 0;
     /// Move the log at level into level - 1 (or drop it at level 0).
-    virtual void mergeDown(std::size_t level) const = 0;
+    virtual void mergeDown(Journal& journal, std::size_t level) const = 0;
+    /// A committed event's base frame (level 0 of from) into to's top frame,
+    /// as if its accesses had been made there in order.
+    virtual void mergeEvent(Journal& from, Journal& to) const = 0;
 
 private:
     const char* name_;
@@ -340,13 +469,28 @@ protected:
         return static_cast<const Derived&>(*this);
     }
 
-    /// The log of the frame at level; created (and registered) on first use.
-    Log& logAt(std::size_t level) const
+    struct Logs final : Journal::TableLogs
     {
-        Journal& journal = Journal::get();
-        if (levels_.size() <= level)
-            levels_.resize(level + 1);
-        Level& entry = levels_[level];
+        std::vector<Level> levels;
+    };
+    /// This table's logs in journal: the member for the global journal.
+    std::vector<Level>& levelsIn(Journal& journal) const
+    {
+        if (!journal.isEventJournal())
+            return levels_;
+        auto& slot = journal.tableLogs(this->parId);
+        if (!slot)
+            slot = std::make_unique<Logs>();
+        return static_cast<Logs&>(*slot).levels;
+    }
+
+    /// The log of the frame at level; created (and registered) on first use.
+    Log& logAt(Journal& journal, std::size_t level) const
+    {
+        std::vector<Level>& levels = levelsIn(journal);
+        if (levels.size() <= level)
+            levels.resize(level + 1);
+        Level& entry = levels[level];
         if (entry.frame != journal.frameId(level))
         {
             entry.log.clear();
@@ -356,11 +500,12 @@ protected:
         return entry.log;
     }
 
-    Log* existingLog(std::size_t level) const
+    Log* existingLog(Journal& journal, std::size_t level) const
     {
-        if (levels_.size() <= level || levels_[level].frame != Journal::get().frameId(level))
+        std::vector<Level>& levels = levelsIn(journal);
+        if (levels.size() <= level || levels[level].frame != journal.frameId(level))
             return nullptr;
-        return &levels_[level].log;
+        return &levels[level].log;
     }
 
     std::shared_ptr<const std::optional<Value>> snapshot(const Key& key) const
@@ -374,9 +519,9 @@ protected:
         if (!Journal::recording())
             return;
         Journal& journal = Journal::get();
-        Log& log = logAt(journal.level());
+        Log& log = logAt(journal, journal.level());
         if (log.find(key) == log.end())
-            log.emplace(key, Record{true, false, journal.nextSequence(), nullptr});
+            log.emplace(key, Record{true, false, Journal::nextSequence(), nullptr});
     }
 
     /// A write of a cell. A frame that read the cell first keeps its value
@@ -387,11 +532,11 @@ protected:
             return;
         Journal& journal = Journal::get();
         const std::size_t top = journal.level();
-        Log& log = logAt(top);
+        Log& log = logAt(journal, top);
         auto found = log.find(key);
         std::shared_ptr<const std::optional<Value>> before;
         if (found == log.end())
-            log.emplace(key, Record{false, true, journal.nextSequence(), nullptr});
+            log.emplace(key, Record{false, true, Journal::nextSequence(), nullptr});
         else if (!found->second.written)
         {
             if (found->second.readFirst)
@@ -403,7 +548,7 @@ protected:
         // Enclosing frames that read the cell but have not written it.
         for (std::size_t level = top; level-- > 0;)
         {
-            Log* outer = existingLog(level);
+            Log* outer = existingLog(journal, level);
             if (!outer)
                 continue;
             auto record = outer->find(key);
@@ -440,6 +585,13 @@ public:
         }
         bool matches() const override
         {
+            if (auto* state = table_.parState())
+            {
+                for (const auto& [key, value] : inputs_)
+                    if (!table_.parMatches(*state, key, value))
+                        return false;
+                return true;
+            }
             for (const auto& [key, value] : inputs_)
                 if (!table_.matchesCurrent(key, value))
                     return false;
@@ -447,11 +599,26 @@ public:
         }
         void noteInputs() const override
         {
+            if (auto* state = table_.parState())
+            {
+                for (const auto& input : inputs_)
+                    table_.parNoteRead(*state, input.first);
+                return;
+            }
             for (const auto& input : inputs_)
                 table_.noteRead(input.first);
         }
         void apply() const override
         {
+            if (auto* state = table_.parState())
+            {
+                for (const auto& [key, value] : outputs_)
+                {
+                    table_.parWrite(*state, key);
+                    Derived::viewPut(state->view, key, value);
+                }
+                return;
+            }
             for (const auto& [key, value] : outputs_)
             {
                 table_.noteWrite(key);
@@ -520,12 +687,15 @@ public:
         std::vector<std::pair<Key, std::optional<Value>>> outputs_;
     };
 
-    std::unique_ptr<PartBase> capture(std::size_t level) const override
+    std::unique_ptr<PartBase> capture(Journal& journal, std::size_t level) const override
     {
         auto part = std::make_unique<Part>(self());
-        Log* log = existingLog(level);
+        Log* log = existingLog(journal, level);
         if (!log)
             return part;
+        // In an event journal an input's value was kept at its first read (a
+        // null value: the frozen table), and outputs are read through the view.
+        ParState* state = journal.isEventJournal() ? parState() : nullptr;
         std::vector<std::pair<std::uint64_t, const Key*>> order;
         order.reserve(log->size());
         for (const auto& [key, record] : *log)
@@ -540,27 +710,54 @@ public:
         for (const auto& [sequence, key] : order)
         {
             const Record& record = log->at(*key);
-            part->inputs_.emplace_back(*key, record.written ? *record.before : self().current(*key));
+            if (state)
+                part->inputs_.emplace_back(*key, record.before ? *record.before : self().current(*key));
+            else
+                part->inputs_.emplace_back(*key, record.written ? *record.before : self().current(*key));
         }
         for (const auto& [key, record] : *log)
             if (record.written)
-                part->outputs_.emplace_back(key, self().current(key));
+            {
+                if (state)
+                    part->outputs_.emplace_back(key, *parPeek(*state, key));
+                else
+                    part->outputs_.emplace_back(key, self().current(key));
+            }
         return part;
     }
 
-    void mergeDown(std::size_t level) const override
+    void mergeDown(Journal& journal, std::size_t level) const override
     {
-        Log* log = existingLog(level);
+        Log* log = existingLog(journal, level);
         if (!log)
             return;
         if (level > 0)
         {
-            Log& outer = logAt(level - 1);
+            Log& outer = logAt(journal, level - 1);
             for (auto& [key, record] : *log)
                 outer.emplace(key, std::move(record));
         }
         log->clear();
-        levels_[level].frame = 0;
+        levelsIn(journal)[level].frame = 0;
+    }
+
+    void mergeEvent(Journal& from, Journal& to) const override
+    {
+        Log* log = existingLog(from, 0);
+        if (!log)
+            return;
+        const std::size_t top = to.level();
+        Log& target = logAt(to, top);
+        for (auto& [key, record] : *log)
+        {
+            const bool wrote = record.written;
+            auto [entry, fresh] = target.try_emplace(key, std::move(record));
+            if (!wrote || (!fresh && entry->second.written))
+                continue;
+            entry->second.written = true;
+            markWritten(to, top, key);
+        }
+        log->clear();
     }
 
 private:
@@ -651,13 +848,12 @@ protected:
         return !left || Equal{}(*left, *right);
     }
 
-    /// Load key into the view and log the read (once per segment).
-    void parLoad(ParState& state, const Key& key) const
+    /// The version key resolves to for the running event (null: the frozen
+    /// table), with the read logged; the view is not changed.
+    ValuePtr parResolve(ParState& state, const Key& key) const
     {
-        ParKnown& known = state.known[key];
-        if (known.loaded || known.written)
-            return;
-        const par::PosPtr& at = par::current()->segment;
+        const par::Event& event = *par::current();
+        const par::PosPtr& at = event.segment;
         ValuePtr value;
         par::PosPtr version;
         std::uint64_t stamp = 0;
@@ -678,17 +874,106 @@ protected:
                     }
             }
         }
+        // A version inside the reading event was committed into it before
+        // this segment opened; only reads that resolve outside are checked.
+        if (!version || !par::within(*version, *event.pos))
+            parLog(state, ParRead{key, at, value, std::move(version), stamp});
+        return value;
+    }
+
+    /// Load key into the view and log the read (once per segment).
+    void parFetch(ParState& state, const Key& key) const
+    {
+        ParKnown& known = state.known[key];
+        if (known.loaded || known.written)
+            return;
+        ValuePtr value = parResolve(state, key);
         if (value)
             Derived::viewPut(state.view, key, *value);
         else
             self().copyBase(state.view, key);
         known.loaded = true;
         known.readBase = !value;
-        known.read = value;
-        // A version inside the reading event was committed into it before
-        // this segment opened; only reads that resolve outside are checked.
-        if (!version || !par::within(*version, *par::current()->pos))
-            parLog(state, ParRead{key, at, std::move(value), std::move(version), stamp});
+        known.read = std::move(value);
+    }
+
+    /// The running event's current value of key (null: the frozen table's),
+    /// without loading it into the view.
+    ValuePtr parBefore(ParState& state, const Key& key) const
+    {
+        auto it = state.known.find(key);
+        if (it != state.known.end() && (it->second.loaded || it->second.written))
+        {
+            if (!it->second.written && !it->second.touched)
+                return it->second.read;
+            return std::make_shared<const std::optional<Value>>(Derived::viewGet(state.view, key));
+        }
+        return parResolve(state, key);
+    }
+    ValuePtr parPeek(ParState& state, const Key& key) const
+    {
+        ValuePtr value = parBefore(state, key);
+        return value ? value : std::make_shared<const std::optional<Value>>(self().current(key));
+    }
+    /// A summary input against the running event's value, read like parLoad.
+    bool parMatches(ParState& state, const Key& key, const std::optional<Value>& stored) const
+    {
+        auto it = state.known.find(key);
+        if (it != state.known.end() && (it->second.loaded || it->second.written))
+            return Derived::viewMatches(state.view, key, stored);
+        ValuePtr value = parResolve(state, key);
+        return value ? sameValue(*value, stored) : self().matchesCurrent(key, stored);
+    }
+
+    // Summary journal records of an event (G3). An input's value is kept at
+    // its first read, since the frame's first write may run in another event.
+    void parNoteRead(ParState& state, const Key& key) const
+    {
+        Journal* journal = Journal::recordingEventJournal();
+        if (!journal)
+            return;
+        Log& log = logAt(*journal, journal->level());
+        if (log.find(key) != log.end())
+            return;
+        log.emplace(key, Record{true, false, Journal::nextSequence(), parBefore(state, key)});
+    }
+    void parNoteWrite(const Key& key) const
+    {
+        Journal* journal = Journal::recordingEventJournal();
+        if (!journal)
+            return;
+        const std::size_t top = journal->level();
+        Log& log = logAt(*journal, top);
+        auto found = log.find(key);
+        if (found == log.end())
+            log.emplace(key, Record{false, true, Journal::nextSequence(), nullptr});
+        else if (!found->second.written)
+            found->second.written = true;
+        else
+            return;
+        markWritten(*journal, top, key);
+    }
+    /// Enclosing frames that read the cell but have not written it.
+    void markWritten(Journal& journal, std::size_t top, const Key& key) const
+    {
+        for (std::size_t level = top; level-- > 0;)
+        {
+            Log* outer = existingLog(journal, level);
+            if (!outer)
+                continue;
+            auto record = outer->find(key);
+            if (record == outer->end())
+                continue;
+            if (record->second.written)
+                break;
+            record->second.written = true;
+        }
+    }
+
+    void parLoad(ParState& state, const Key& key) const
+    {
+        parFetch(state, key);
+        parNoteRead(state, key);
     }
     /// Every outside read of a key inside one event must resolve to the same
     /// version, so a second read of the same version is not logged again.
@@ -705,11 +990,14 @@ protected:
     }
     void parWrite(ParState& state, const Key& key) const
     {
+        parNoteWrite(key);
         state.known[key].written = true;
     }
     void parTouch(ParState& state, const Key& key) const
     {
-        parLoad(state, key);
+        parFetch(state, key);
+        parNoteRead(state, key);
+        parNoteWrite(key);
         state.known[key].touched = true;
     }
 
@@ -1160,6 +1448,18 @@ private:
         view.erase(it);
         return value;
     }
+    static std::optional<mapped_type> viewGet(const View& view, const key_type& key)
+    {
+        auto it = view.find(key);
+        if (it == view.end())
+            return std::nullopt;
+        return it->second;
+    }
+    static bool viewMatches(const View& view, const key_type& key, const std::optional<mapped_type>& value)
+    {
+        const auto it = view.find(key);
+        return it == view.end() ? !value : value && Equal{}(it->second, *value);
+    }
     static void viewClear(View& view)
     {
         view.clear();
@@ -1311,6 +1611,16 @@ private:
             return true;
         return std::nullopt;
     }
+    static std::optional<bool> viewGet(const View& view, const key_type& key)
+    {
+        if (view.count(key))
+            return true;
+        return std::nullopt;
+    }
+    static bool viewMatches(const View& view, const key_type& key, const std::optional<bool>& value)
+    {
+        return value == viewGet(view, key);
+    }
     static void viewClear(View& view)
     {
         view.clear();
@@ -1393,6 +1703,14 @@ private:
         view.reset();
         return value;
     }
+    static std::optional<T> viewGet(const View& view, char)
+    {
+        return view;
+    }
+    static bool viewMatches(const View& view, char, const std::optional<T>& value)
+    {
+        return view && value && *view == *value;
+    }
     static void viewClear(View& view)
     {
         view.reset();
@@ -1415,12 +1733,18 @@ private:
 };
 
 /// Function activations indexed by (function, calling context).
+///
+/// During a parallel phase (DESIGN.md §7, G3, relaxed order) a lookup reads
+/// the cache under a lock. Every change (request counts, LRU order, clock,
+/// stores, evictions, counters) is applied at once in a non-speculative event
+/// and otherwise logged in the event's journal, so changes apply in v2.1's
+/// order of commits and a rerun attempt's changes are dropped.
 class Cache
 {
 public:
     using Context = std::vector<const CallICFGNode*>;
 
-    using Key = std::pair<const ICFGNode*, Context>;
+    using Key = ActivationKey;
 
     bool enabled() const
     {
@@ -1440,21 +1764,37 @@ public:
     /// A stored activation whose inputs equal the current cells, or null.
     std::shared_ptr<Entry> lookup(const Key& key, std::uint64_t generation);
     /// Answer an activation: register inputs, write outputs, replay effects.
-    void replay(Entry& entry, const FunObjVar* fun);
+    void replay(const std::shared_ptr<Entry>& entry, const FunObjVar* fun);
     /// Keep a recorded activation.
     void store(const Key& key, std::unique_ptr<Entry> entry);
     /// Verify mode: compare a fresh recording with the entry that matched.
     void verify(const FunObjVar* fun, const Entry& stored, const Entry& fresh);
     void dropped(bool poisoned)
     {
-        ++(poisoned ? poisoned_ : generationChanged_);
+        change([this, poisoned] { ++(poisoned ? poisoned_ : generationChanged_); });
     }
 
 private:
-    struct KeyHash
+    using KeyHash = ActivationKeyHash;
+    /// Apply a change now (outside threads, or in a non-speculative event),
+    /// else log it in the running event's journal.
+    template <typename Change>
+    void change(Change&& apply)
     {
-        std::size_t operator()(const Key& key) const;
-    };
+        if (Journal::promote())
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            apply();
+            return;
+        }
+        Journal::get().logOp([this, apply = std::forward<Change>(apply)]() mutable
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            apply();
+        });
+    }
+    void storeNow(const Key& key, std::shared_ptr<Entry> entry);
+    std::mutex mutex_;
     struct FunctionCounters
     {
         std::uint64_t requests = 0, hits = 0, covered = 0, recorded = 0, verified = 0;

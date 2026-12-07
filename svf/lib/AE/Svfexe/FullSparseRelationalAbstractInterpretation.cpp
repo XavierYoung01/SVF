@@ -802,7 +802,13 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
     // An observation is a summary-cache effect: an answered activation
     // replays it with the calling context it was made in.
     std::function<void(const BufOverflowDetector::RangeObservation&, const ComponentContext&)> observe;
+    std::function<void(const BufOverflowDetector::RangeObservation&, const ComponentContext&)> recordObservation;
     observe = [&](const BufOverflowDetector::RangeObservation& access, const ComponentContext& context)
+    {
+        recordObservation(access, context);
+        accesses.observe(access, context);
+    };
+    recordObservation = [&](const BufOverflowDetector::RangeObservation& access, const ComponentContext& context)
     {
         summary::Journal::effect([&observe, access, context]
         {
@@ -821,7 +827,6 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
                                              access.relativeLastByte.toString());
             return static_cast<std::uint64_t>(hash);
         });
-        accesses.observe(access, context);
     };
     if (observeAccesses)
         addDetector(std::make_unique<BufOverflowDetector>(*this, [&](const auto& access)
@@ -830,7 +835,11 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
             // (Reviewer's condition (b)): inside an event it waits for the commit.
             const ComponentContext& context = callContext();
             if (par::shouldDefer())
+            {
+                // Recorded where it is made; applied at the root commit.
+                recordObservation(access, context);
                 par::defer([&accesses, access, context] { accesses.observe(access, context); });
+            }
             else if (summary::Journal::recording())
                 observe(access, context);
             else

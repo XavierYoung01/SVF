@@ -335,6 +335,9 @@ void AbstractInterpretation::analyse()
 
 std::uint64_t AbstractInterpretation::summaryGeneration() const
 {
+    // The whole PAG and layout size: inside an event, any growth earlier in
+    // order invalidates it.
+    par::noteGrowthReadAll();
     return (static_cast<std::uint64_t>(svfir->getTotalNodeNum()) << 32) ^
            static_cast<std::uint64_t>(adapter_.memoryLayout().cells().size());
 }
@@ -1000,15 +1003,18 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     std::shared_ptr<const summary::Entry> matched;
     std::uint64_t generation = 0;
     std::optional<summary::Cache::Key> key;
-    if (cache.enabled() && caller && !par::active())
+    if (cache.enabled() && caller && (!par::active() || summaryCacheUnderThreads()))
     {
+        // Under threads, cache operations follow every child submitted so far,
+        // as in v2.1's order (DESIGN.md §7, G3).
+        par::settle();
         generation = summaryGeneration();
-        key.emplace(funEntry, activeCallContext_);
+        key.emplace(funEntry, callContext());
         const auto requests = cache.request(*key);
         const auto entry = cache.lookup(*key, generation);
         if (entry && !cache.verifying())
         {
-            cache.replay(*entry, fun);
+            cache.replay(entry, fun);
             callContext().pop_back();
             return;
         }
@@ -1468,11 +1474,10 @@ void AbstractInterpretation::prepareParallelPhase()
         if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(var))
             (void)svfir->getAllFieldsObjVars(base);
     (void)hostedArgvStrings();
-    if (componentMemo_.activations.enabled())
-    {
-        SVFUtil::errs() << "AE_PAR: run the parallel phase with -ae-summary-cache=false (G3)\n";
-        std::abort();
-    }
+    // The summary cache runs under threads in relaxed order where allowed
+    // (G3); elsewhere this phase runs uncached.
+    if (componentMemo_.activations.enabled() && !summaryCacheUnderThreads())
+        SVFUtil::errs() << "AE_PAR: summary cache off in this phase (relational pass)\n";
 }
 
 // Loop / recursion handling (handleLoopOrRecursion + cycle helpers +
