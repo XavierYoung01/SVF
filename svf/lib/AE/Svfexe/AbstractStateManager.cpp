@@ -1317,7 +1317,18 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
 {
     const AddressSet targets = getAddressSet(pointer, node);
     NodeBS destinations;
-    if (targets.hasUnknownObject())
+    bool unknown = targets.hasUnknownObject();
+    // With -ext-unmodelled-writes, a BlackHole Box target is an unknown
+    // destination too (Room #2285/#2294); before, the copy skipped it.
+    if (!unknown && Options::ExtUnmodelledWrites() && targets.isFinite())
+        for (Location location : targets)
+            if (const auto* object = location.isNull() ? nullptr : objectAt(location))
+                if (svfir->isBlkObj(object->getId()))
+                {
+                    unknown = true;
+                    ++byteCopyUnknownTarget_;
+                }
+    if (unknown)
     {
         // Points-to analysis can still name candidate bases when Box lost an
         // address facet. If it also has an unknown target, weaken all cells.
