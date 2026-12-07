@@ -478,6 +478,7 @@ protected:
     virtual void handleSVFStatement(const SVFStmt* stmt);
 
     void updateStateOnAddr(const AddrStmt* addr);
+    static bool allocationSizeStateEnabled();
     void recordAllocationSize(const AddrStmt* addr);
 
     void updateStateOnBinary(const BinaryOPStmt* binary);

@@ -234,6 +234,10 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
         if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(statement))
             for (const auto& offset : gep->getOffsetVarAndGepTypePairVec())
                 copyValue(offset.first);
+        if (allocationSizeStateEnabled())
+            if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement))
+                for (const auto* factor : address->getArrSize())
+                    copyValue(factor);
     }
 }
 

@@ -371,6 +371,11 @@ static const Option<bool> AllocationSizeState(
     "Carry allocation extents in the current Box state for memory access checks",
     true);
 
+bool AbstractInterpretation::allocationSizeStateEnabled()
+{
+    return AllocationSizeState();
+}
+
 void AbstractInterpretation::recordAllocationSize(const AddrStmt* address)
 {
     if (!AllocationSizeState())
@@ -421,7 +426,7 @@ AbstractInterpretation::getAllocationSizeAt(
                 allocation = addr;
     if (!AllocationSizeState())
         return allocation ? std::optional{getAllocaInstByteSize(allocation)} : std::nullopt;
-    const auto* size = state(access).allocationSize(base.getId());
+    const auto* size = hasAbsState(access) ? state(access).allocationSize(base.getId()) : nullptr;
     if (!size)
         return std::nullopt;
     const auto clamp = [](const Bound& endpoint)
