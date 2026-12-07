@@ -39,6 +39,12 @@
 namespace SVF
 {
 
+static const Option<bool> SparseRoutesOption(
+    "ae-sparse-routes",
+    "Let a memory route pass a conditional branch that cannot refine its object; "
+    "a definition that passed one counts at its target only through a live arm",
+    false);
+
 SemiSparseAbstractInterpretation::SemiSparseAbstractInterpretation()
 {
     preAnalysis->initCycleValVars();
@@ -243,7 +249,33 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     builder.buildFullSVFG(preAnalysis->getPointerAnalysis());
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
-                     *svfir);
+                     *svfir, SparseRoutesOption());
+}
+
+bool FullSparseAbstractInterpretation::isArmLive(const ICFGNode* from,
+        const ICFGNode* to)
+{
+    if (!hasAbsState(from))
+        return false;
+    for (const ICFGEdge* edge : from->getOutEdges())
+    {
+        if (edge->getDstNode() != to)
+            continue;
+        const auto* intra = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
+        if (!intra)
+            continue;
+        if (!intra->getCondition())
+            return !state(from).isBottom();
+        // The same test as the base merge: a feasible edge whose refined
+        // incoming state is not bottom.
+        if (!isBranchEdgeFeasibleAt(intra, from))
+            continue;
+        State incoming = state(from);
+        collectBranchRefinement(intra, incoming);
+        if (!incoming.isBottom())
+            return true;
+    }
+    return false;
 }
 
 FullSparseAbstractInterpretation::~FullSparseAbstractInterpretation() = default;
@@ -337,6 +369,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     std::vector<std::uint32_t> boundIds;
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
+    Map<const ICFGNode*, bool> armLive;
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
@@ -357,6 +390,27 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 continue;
             values = &*refined;
         }
+        // J1: a base that reached this node only by passing a branch counts
+        // only if an ICFG arm it arrived through is live.
+        NodeBS dropped;
+        if (const auto* arrivals = objRoutes_->getArrivals(edge))
+        {
+            NodeBS live;
+            for (const auto& [from, bases] : arrivals->passed)
+            {
+                NodeBS pending = bases;
+                pending.intersectWithComplement(arrivals->direct);
+                if (pending.empty())
+                    continue;
+                dropped |= pending;
+                auto known = armLive.find(from);
+                if (known == armLive.end())
+                    known = armLive.emplace(from, isArmLive(from, node)).first;
+                if (known->second)
+                    live |= pending;
+            }
+            dropped.intersectWithComplement(live);
+        }
         const auto& support =
             source == node ? previousSupport : memoryDefinitionSupport_[source];
         const bool sourceAllLive = values->lifetimes().isBottom();
@@ -372,6 +426,8 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         };
         for (NodeID base : edge->getBases())
         {
+            if (dropped.test(base))
+                continue;
             const auto& fields = svfir->getAllFieldsObjVars(svfir->getBaseObject(base));
             const bool batch = canImportFresh && fields.count() >= 16;
             for (NodeID id : fields)
