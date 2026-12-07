@@ -1218,10 +1218,122 @@ NodeBS AbstractInterpretation::overlappingStoreCells(
     // There is no byte-span index for these field IDs. Include the whole base
     // when the starting cell cannot contain the write.
     const BaseObjVar* base = staticMemoryCell(object).base;
+    s1Walk(base, nullptr, "store-range");
     NodeBS fields = svfir->getAllFieldsObjVars(base);
     fields.set(base->getId());
     fields.set(object.getId());
     return fields;
+}
+
+void AbstractInterpretation::s1Walk(const BaseObjVar* base, const ICFGNode* node, const char* kind) const
+{
+    if (!base)
+        return;
+    std::lock_guard<std::mutex> guard(s1Mutex_);
+    ++s1Walks_;
+    const auto found = s1Marks_.find(base->getId());
+    if (found != s1Marks_.end())
+    {
+        // A caller without a node (overlappingStoreCells) marks first; the
+        // store that called it names the site.
+        if (!found->second.node && node)
+        {
+            found->second.node = node;
+            found->second.kind = kind;
+        }
+        return;
+    }
+    S1Mark mark;
+    mark.fields = svfir->getAllFieldsObjVars(base);
+    mark.fields.set(base->getId());
+    mark.node = node;
+    mark.kind = kind;
+    s1Marks_.emplace(base->getId(), std::move(mark));
+}
+
+void AbstractInterpretation::s1WalkAll(const ICFGNode* node, const char* kind) const
+{
+    std::lock_guard<std::mutex> guard(s1Mutex_);
+    ++s1Walks_;
+    if (s1AllMark_)
+    {
+        if (!s1AllMark_->node && node)
+        {
+            s1AllMark_->node = node;
+            s1AllMark_->kind = kind;
+        }
+        return;
+    }
+    S1Mark mark;
+    for (const auto& item : *svfir)
+        if (SVFUtil::isa<GepObjVar>(item.second))
+            mark.fields.set(item.first);
+    mark.node = node;
+    mark.kind = kind;
+    s1AllMark_ = std::move(mark);
+}
+
+void AbstractInterpretation::s1Report() const
+{
+    std::lock_guard<std::mutex> guard(s1Mutex_);
+    struct Late
+    {
+        NodeID field;
+        const GepObjVar* object;
+        const S1Mark* mark;
+        bool all;
+    };
+    std::vector<Late> late;
+    Set<NodeID> lateBases;
+    std::map<std::string, std::uint64_t> byKind;
+    for (const auto& item : *svfir)
+    {
+        const auto* field = SVFUtil::dyn_cast<GepObjVar>(item.second);
+        if (!field)
+            continue;
+        const auto found = s1Marks_.find(field->getBaseNode());
+        const bool afterBase = found != s1Marks_.end() && !found->second.fields.test(item.first);
+        const bool afterAll = s1AllMark_ && !s1AllMark_->fields.test(item.first);
+        if (!afterBase && !afterAll)
+            continue;
+        const S1Mark* mark = afterBase ? &found->second : &*s1AllMark_;
+        late.push_back(Late{item.first, field, mark, !afterBase});
+        lateBases.insert(field->getBaseNode());
+        ++byKind[std::string(afterBase ? "" : "all:") + (mark->kind ? mark->kind : "?")];
+    }
+    std::sort(late.begin(), late.end(), [](const Late& a, const Late& b) { return a.field < b.field; });
+    // Relational arms may run several passes; marks accumulate over the run,
+    // so the last line holds the run's count.
+    static unsigned passes = 0;
+    SVFUtil::outs() << "AE_S1_LATE_FIELDS pass=" << ++passes << " late_fields=" << late.size() << " late_bases=" << lateBases.size()
+                    << " walked_bases=" << s1Marks_.size() << " walks=" << s1Walks_
+                    << " all_cells_walk=" << (s1AllMark_ ? 1 : 0);
+    for (const auto& [kind, count] : byKind)
+        SVFUtil::outs() << " " << kind << "=" << count;
+    if (!late.empty())
+        SVFUtil::outs() << " FLAGGED: verdicts withheld (fields created on a base after a walk over it miss "
+                        "the walk's effect, S1)";
+    SVFUtil::outs() << '\n';
+    // The first instances: AE_S1_LATE_FIELDS_SHOW=<n> (default 10).
+    const char* showText = std::getenv("AE_S1_LATE_FIELDS_SHOW");
+    const std::size_t show = showText ? std::strtoul(showText, nullptr, 10) : 10;
+    for (std::size_t i = 0; i < late.size() && i < show; ++i)
+    {
+        const Late& entry = late[i];
+        const BaseObjVar* base = entry.object->getBaseObj();
+        const FunObjVar* fun = base->getFunction();
+        const ICFGNode* site = entry.mark->node;
+        const ICFGNode* allocation = base->getICFGNode();
+        const char* storage = base->isHeap() ? "heap" : base->isStack() ? "stack" : base->isGlobalObj() ? "global" : "other";
+        SVFUtil::outs() << "AE_S1_LATE field=" << entry.field << " base=" << base->getId() << " " << storage << " "
+                        << (fun ? fun->getName() + ":" : std::string()) << base->getName()
+                        << " alloc=" << (allocation ? allocation->getSourceLoc() : std::string("?"))
+                        << " offset=" << entry.object->getConstantFieldIdx()
+                        << " walk=" << (entry.all ? "all:" : "") << (entry.mark->kind ? entry.mark->kind : "?")
+                        << " node=" << (site ? std::to_string(site->getId()) : std::string("?"))
+                        << " fun=" << (site && site->getFun() ? site->getFun()->getName() : std::string("?"))
+                        << " loc=" << (site ? site->getSourceLoc() : std::string("?")) << '\n';
+    }
 }
 
 void AbstractInterpretation::weakenMemoryCell(
@@ -1260,6 +1372,7 @@ void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFG
     const bool boundedLayout = !base.isHeap() && !base.isFieldInsensitive() &&
                                fieldCount <= base.getMaxFieldOffsetLimit();
     State& state = ensureState(node);
+    s1Walk(&base, node, "zero");
     NodeBS fields = svfir->getAllFieldsObjVars(&base);
     fields.set(base.getId());
     for (NodeID id : fields)
@@ -1326,6 +1439,7 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
         {
             if (std::getenv("AE_BOX_WIDTH_CENSUS"))
                 SVFUtil::errs() << "AE_BOX_WIDTH_UNRESOLVED copy " << node->getId() << '\n';
+            s1WalkAll(node, "bytecopy-unknown");
             for (const auto& [location, content] : ensureState(node).memoryLayout().cells())
                 if (const auto* object = objectAt(location))
                     if (!svfir->isNullOrBlkObj(object->getId()))
@@ -1346,6 +1460,7 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
     for (NodeID id : destinations)
     {
         const BaseObjVar* base = svfir->getBaseObject(id);
+        s1Walk(base, node, "bytecopy");
         cells |= svfir->getAllFieldsObjVars(base);
         cells.set(base->getId());
         cells.set(id);
@@ -1395,6 +1510,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             // slots. Update each representative that may alias the write.
             const bool exact = SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType);
             const auto* base = cellInfo.base;
+            s1Walk(base, node, "heap-alias");
             NodeBS aliases = svfir->getAllFieldsObjVars(base);
             aliases.set(base->getId());
             for (NodeID id : aliases)
@@ -1414,6 +1530,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         const NodeBS overlapping = overlappingStoreCells(accessType, *object, cellType);
         if (!overlapping.empty())
         {
+            s1Walk(cellInfo.base, node, "store-range");
             for (NodeID id : overlapping)
                 if (weakened.test_and_set(id))
                     if (const auto* affected = svfir->getObjVar(id))
@@ -1428,6 +1545,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         {
             // Both modeled IDs denote the first member of this allocation.
             const BaseObjVar* base = cellInfo.base;
+            s1Walk(base, node, "first-field");
             NodeBS aliases = svfir->getAllFieldsObjVars(base);
             aliases.set(base->getId());
             for (NodeID id : aliases)
@@ -1472,6 +1590,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             if (points.empty() || pta->containBlackHoleNode(points))
                 SVFUtil::errs() << "AE_BOX_WIDTH_UNRESOLVED store " << node->getId() << '\n';
         }
+        s1WalkAll(node, "store-unknown");
         for (const auto& [location, content] :
                 denseState.memoryLayout().cells())
         {

@@ -467,6 +467,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         copyAbstractState(globalNode, funEntry);
         handleFunction(funEntry, nullptr);
     }
+    s1Report();
 }
 
 /// Given a cmp operand, walk its SSA def edge to find the LoadStmt that
