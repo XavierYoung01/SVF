@@ -142,6 +142,62 @@ void SemiSparseAbstractInterpretation::copyAbstractState(const ICFGNode* source,
     updateFlowState(destination, std::move(incoming));
 }
 
+void SemiSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads,
+                                                   NodeBS& writes)
+{
+    Base::preNodeSets(node, reads, writes);
+    // A value lives at its definition node; updateValue writes at the raw
+    // definition node and reads use getICFGNode, so both are named.
+    const auto add = [&](const SVFVar* operand, bool write)
+    {
+        const auto* var = operand ? SVFUtil::dyn_cast<ValVar>(operand) : nullptr;
+        if (!var)
+            return;
+        const ICFGNode* mapped = getICFGNode(var);
+        const ICFGNode* raw = var->getICFGNode() ? var->getICFGNode() : node;
+        reads.set(mapped->getId());
+        reads.set(raw->getId());
+        if (write)
+            writes.set(raw->getId());
+    };
+    for (const SVFStmt* statement : node->getSVFStmts())
+    {
+        if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
+            add(branch->getCondition(), false);
+        else if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(statement))
+            for (u32_t index = 0; index < multi->getOpVarNum(); ++index)
+                add(multi->getOpVar(index), false);
+        else
+            add(statement->getSrcNode(), false);
+        add(statement->getDstNode(), !SVFUtil::isa<StoreStmt>(statement));
+        if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(statement))
+            for (const auto& offset : gep->getOffsetVarAndGepTypePairVec())
+                add(offset.first, false);
+    }
+    if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+    {
+        for (const SVFVar* argument : call->getActualParms())
+            add(argument, false);
+        if (call->getRetICFGNode()->getActualRet())
+            add(call->getRetICFGNode()->getActualRet(), true);
+    }
+    else if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+    {
+        if (ret->getActualRet())
+            add(ret->getActualRet(), true);
+    }
+    else if (const auto* entry = SVFUtil::dyn_cast<FunEntryICFGNode>(node))
+    {
+        for (const SVFVar* parameter : entry->getFormalParms())
+            add(parameter, true);
+    }
+    else if (const auto* exit = SVFUtil::dyn_cast<FunExitICFGNode>(node))
+    {
+        if (exit->getFormalRet())
+            add(exit->getFormalRet(), false);
+    }
+}
+
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
     State merged = bottomState();
@@ -373,6 +429,23 @@ void FullSparseAbstractInterpretation::installComponentInput(const ICFGNode* nod
     Base::installComponentInput(node, std::move(input));
 }
 
+void FullSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads,
+                                                   NodeBS& writes)
+{
+    Base::preNodeSets(node, reads, writes);
+    // Memory reaches the node along its routes; J1 reads each passed branch.
+    for (const auto* edge : objRoutes_->getInputs(node))
+    {
+        reads.set(edge->getSrcNode()->getICFGNode()->getId());
+        if (const auto* arrivals = objRoutes_->getArrivals(edge))
+            for (const auto& [passed, bases] : arrivals->passed)
+            {
+                (void)bases;
+                reads.set(passed->getSrcNode()->getId());
+            }
+    }
+}
+
 bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
@@ -436,8 +509,11 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             }
             dropped.intersectWithComplement(live);
         }
-        const auto& support =
-            source == node ? previousSupport : memoryDefinitionSupport_[source];
+        static const NodeBS noSupport;
+        const auto sourceSupport = std::as_const(memoryDefinitionSupport_).find(source);
+        const NodeBS& support = source == node ? previousSupport
+                                : sourceSupport != memoryDefinitionSupport_.end() ? sourceSupport->second
+                                : noSupport;
         const bool sourceAllLive = values->lifetimes().isBottom();
         bool canImportFresh = merged.canImportFreshBoxFrom(*values);
         const bool reuseGuards = canImportFresh && values == input &&

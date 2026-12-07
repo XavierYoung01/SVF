@@ -26,6 +26,7 @@
 //      Author: Xiao Cheng, Jiawei Wang
 //
 
+#include <mutex>
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/RelationalOptions.h"
 #include "AE/Svfexe/AbsExtAPI.h"
@@ -318,6 +319,11 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     // handle Global ICFGNode of SVFModule
     handleGlobalNode();
     const ICFGNode* globalNode = icfg->getGlobalICFGNode();
+    if (pre::threads() > 0)
+    {
+        preparePreSchedule();
+        pre::beginPhase();
+    }
     while (!entryFunctions.empty())
     {
         const FunObjVar* entryFun = entryFunctions.pop();
@@ -344,6 +350,11 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         }
         copyAbstractState(globalNode, funEntry);
         handleFunction(funEntry, nullptr);
+    }
+    if (pre::threads() > 0)
+    {
+        pre::endPhase();
+        pre::printStats();
     }
 }
 
@@ -829,8 +840,8 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 
     beginAbstractState(node);
 
-    stat->getBlockTrace()++;
-    stat->getICFGNodeTrace()++;
+    __atomic_fetch_add(&stat->getBlockTrace(), 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&stat->getICFGNodeTrace(), 1, __ATOMIC_RELAXED);
 
     for (const SVFStmt* stmt : node->getSVFStmts())
         handleSVFStatement(stmt);
@@ -858,7 +869,7 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
  */
 void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller)
 {
-    activeCallContext_.push_back(caller);
+    callContext().push_back(caller);
     const FunObjVar* fun = funEntry->getFun();
     summary::Cache& cache = componentMemo_.activations;
     // A called activation whose recorded inputs all equal the current cells
@@ -868,16 +879,21 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     std::shared_ptr<const summary::Entry> matched;
     std::uint64_t generation = 0;
     std::optional<summary::Cache::Key> key;
+    if (cache.enabled() && caller && pre::inPhase())
+    {
+        SVFUtil::errs() << "AE_PRE_THREADS: the summary cache is not supported under the pre-scheduled runtime\n";
+        std::abort();
+    }
     if (cache.enabled() && caller)
     {
         generation = summaryGeneration();
-        key.emplace(funEntry, activeCallContext_);
+        key.emplace(funEntry, callContext());
         const auto requests = cache.request(*key);
         const auto entry = cache.lookup(*key, generation);
         if (entry && !cache.verifying())
         {
             cache.replay(*entry, fun);
-            activeCallContext_.pop_back();
+            callContext().pop_back();
             return;
         }
         matched = entry;
@@ -891,13 +907,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
 
-    // Push all top-level WTO components into the worklist in WTO order
-    FIFOWorkList<const ICFGWTOComp*> worklist(it->second->getWTOComponents());
-
-    while (!worklist.empty())
+    const auto runComponent = [&](const ICFGWTOComp* comp)
     {
-        const ICFGWTOComp* comp = worklist.pop();
-
         bool inputInstalled = false;
         if (!isInputCoveredByPreIteration(comp, inputInstalled))
         {
@@ -905,10 +916,29 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
             const ICFGNode* head = singleton ? singleton->getICFGNode()
                                    : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
-            componentMemo_.lastContexts.insert_or_assign(head, activeCallContext_);
+            componentMemo_.lastContexts.insert_or_assign(head, callContext());
         }
         else
             componentCovered(comp);
+    };
+    if (pre::inPhase())
+    {
+        // The body's task DAG: each component after every earlier one whose
+        // read or write set meets its own.
+        const PreList& list = preList(fun);
+        const ComponentContext base = callContext();
+        pre::run(list.dag, [&](std::uint32_t index)
+        {
+            ContextScope scope(base);
+            runComponent(list.comps[index]);
+        });
+    }
+    else
+    {
+        // Push all top-level WTO components into the worklist in WTO order
+        FIFOWorkList<const ICFGWTOComp*> worklist(it->second->getWTOComponents());
+        while (!worklist.empty())
+            runComponent(worklist.pop());
     }
     if (record)
     {
@@ -927,7 +957,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                 cache.store(*key, std::move(entry));
         }
     }
-    activeCallContext_.pop_back();
+    callContext().pop_back();
 }
 
 std::optional<AbstractInterpretation::ComponentInput>
@@ -1011,12 +1041,12 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                 collectComponentScalarInputs(node, input->state);
         }
     }
-    const summary::Cache::Key key{head, activeCallContext_};
+    const summary::Cache::Key key{head, callContext()};
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
     if (previous != componentMemo_.inputs.end() &&
             lastContexts.find(head) != lastContexts.end() &&
-            lastContexts.at(head) == activeCallContext_ &&
+            lastContexts.at(head) == callContext() &&
             input->hasDefinedValues == previous->second.hasDefinedValues &&
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
@@ -1195,14 +1225,15 @@ bool AbstractInterpretation::mergeStatesFromPredecessors(
             continue;
 
         merged.joinWith(source);
-        defined |= definedValues_[predecessor];
+        if (const auto d = std::as_const(definedValues_).find(predecessor); d != definedValues_.end())
+            defined |= d->second;
         hasFeasiblePredecessor = true;
     }
 
     if (!hasFeasiblePredecessor)
         return false;
     abstractTrace_.insert_or_assign(node, std::move(merged));
-    definedValues_[node] = std::move(defined);
+    definedValues_.insert_or_assign(node, std::move(defined));
     return true;
 }
 

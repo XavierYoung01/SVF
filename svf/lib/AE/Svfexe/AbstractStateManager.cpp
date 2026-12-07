@@ -29,6 +29,7 @@
 // SVFG-backed overrides live in SparseAbstractInterpretation.cpp.
 //
 
+#include <shared_mutex>
 #include "AE/Svfexe/AbstractInterpretation.h"
 
 #include "Graphs/PAG.h"
@@ -493,7 +494,9 @@ void AbstractInterpretation::copyAbstractState(const ICFGNode* source,
         const ICFGNode* destination)
 {
     abstractTrace_.insert_or_assign(destination, state(source));
-    definedValues_[destination] = definedValues_[source];
+    const auto defined = std::as_const(definedValues_).find(source);
+    definedValues_.insert_or_assign(destination,
+                                    defined == definedValues_.end() ? NodeBS() : defined->second);
 }
 
 std::unique_ptr<SVF::AbstractDomain> AbstractInterpretation::
@@ -591,6 +594,38 @@ SVF::Interval AbstractInterpretation::getInterval(const ValVar* var,
     return result;
 }
 
+/// A read of a value that its definition node does not hold installs the
+/// default (Top, or the black hole for a pointer) there once. Under the
+/// pre-scheduled runtime the reader may not own that node, so the fill runs
+/// exclusively; it is idempotent, so the order of fills does not matter.
+void AbstractInterpretation::fillUndefinedValue(const ValVar* var, const SVF::Variable& variable,
+        const ICFGNode* node)
+{
+    const auto missing = [&]
+    {
+        const auto found = std::as_const(abstractTrace_).find(node);
+        if (found != abstractTrace_.end() && found->second.hasValue(variable))
+            return false;
+        const auto defined = std::as_const(definedValues_).find(node);
+        return defined == definedValues_.end() || !defined->second.test(var->getId());
+    };
+    if (!missing())
+        return;
+    const auto fill = [&]
+    {
+        if (!missing())
+            return;
+        assignValue(ensureState(node), variable,
+                    var->isPointer() ? SVF::Interval::bottom() : SVF::Interval::top(),
+                    var->isPointer() ? blackHoleAddressSet() : SVF::AddressSet::bottom());
+        definedValues_[node].set(var->getId());
+    };
+    if (pre::inPhase())
+        pre::exclusive(fill);
+    else
+        fill();
+}
+
 SVF::Interval AbstractInterpretation::getDefinedInterval(const ValVar* var,
         const ICFGNode* node)
 {
@@ -605,15 +640,9 @@ SVF::Interval AbstractInterpretation::getDefinedInterval(const ValVar* var,
     if (!adapter_.contains(*var))
         return SVF::Interval::top();
 
-    State& denseState = ensureState(node);
     const SVF::Variable variable = adapter_.variable(*var);
-    if (!denseState.hasValue(variable) && !definedValues_[node].test(var->getId()))
-    {
-        assignValue(denseState, variable,
-                    var->isPointer() ? SVF::Interval::bottom() : SVF::Interval::top(),
-                    var->isPointer() ? blackHoleAddressSet() : SVF::AddressSet::bottom());
-        definedValues_[node].set(var->getId());
-    }
+    fillUndefinedValue(var, variable, node);
+    State& denseState = ensureState(node);
     // Global initializers can refer to a function/global before its AddrStmt.
     // This is an unresolved symbolic value, not an uninitialized memory load.
     if ((SVFUtil::isa<FunValVar>(var) || SVFUtil::isa<GlobalValVar>(var)) &&
@@ -652,15 +681,9 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ValVar* var,
         return blackHoleAddressSet();
     if (!adapter_.contains(*var))
         return SVF::AddressSet::bottom();
-    State& denseState = ensureState(node);
     const SVF::Variable variable = adapter_.variable(*var);
-    if (!denseState.hasValue(variable) && !definedValues_[node].test(var->getId()))
-    {
-        assignValue(denseState, variable,
-                    var->isPointer() ? SVF::Interval::bottom() : SVF::Interval::top(),
-                    var->isPointer() ? blackHoleAddressSet() : SVF::AddressSet::bottom());
-        definedValues_[node].set(var->getId());
-    }
+    fillUndefinedValue(var, variable, node);
+    State& denseState = ensureState(node);
     return denseState.addressSet(variable);
 }
 
@@ -1070,10 +1093,20 @@ void AbstractInterpretation::inferHeapCellTypes()
 AbstractInterpretation::StaticMemoryCell&
 AbstractInterpretation::staticMemoryCell(const ObjVar& object) const
 {
-    auto entry = staticMemoryCells_.find(&object);
-    if (entry != staticMemoryCells_.end())
+    // Filled lazily; under the pre-scheduled runtime a missing cell is added
+    // exclusively (pre::exclusive), so lookups need no lock.
+    if (auto entry = staticMemoryCells_.find(&object); entry != staticMemoryCells_.end())
         return entry->second;
+    StaticMemoryCell* created = nullptr;
+    pre::exclusive([&] { created = &createStaticMemoryCell(object); });
+    return *created;
+}
 
+AbstractInterpretation::StaticMemoryCell&
+AbstractInterpretation::createStaticMemoryCell(const ObjVar& object) const
+{
+    if (auto entry = staticMemoryCells_.find(&object); entry != staticMemoryCells_.end())
+        return entry->second;
     const BaseObjVar* base = svfir->getBaseObject(object.getId());
     const auto heap = heapCellTypes_.find(base->getId());
     const auto layout = heapRecordLayouts_.find(base->getId());
@@ -1108,12 +1141,20 @@ const SVFType* AbstractInterpretation::accessCellType(const ObjVar& object,
         const SVFType* access, u64_t alignment) const
 {
     auto& cell = staticMemoryCell(object);
+    // An aligned heap slot can use the inferred stored type.
+    const auto compute = [&]
+    {
+        return !cell.heapType ? cell.boxType :
+               (access && alignment >= access->getByteSize() &&
+                (!access->isPointerTy() || access == cell.heapType) ? cell.heapType : nullptr);
+    };
+    // The one-entry cache is shared by every task; under the runtime it is
+    // bypassed.
+    if (pre::inPhase())
+        return compute();
     if (!cell.hasAccess || cell.access != access || cell.alignment != alignment)
     {
-        // An aligned heap slot can use the inferred stored type.
-        cell.accessType = !cell.heapType ? cell.boxType :
-            (access && alignment >= access->getByteSize() &&
-             (!access->isPointerTy() || access == cell.heapType) ? cell.heapType : nullptr);
+        cell.accessType = compute();
         cell.access = access;
         cell.alignment = alignment;
         cell.hasAccess = true;

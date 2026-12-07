@@ -285,7 +285,18 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             previous = cloneCycleHeadState(cycle);
         }
 
-        for (const ICFGWTOComp* comp : cycle->getWTOComponents())
-            handleWTOComponent(comp, caller);
+        if (pre::inPhase())
+        {
+            const PreList& list = preList(cycle);
+            const ComponentContext base = callContext();
+            pre::run(list.dag, [&](std::uint32_t index)
+            {
+                ContextScope scope(base);
+                handleWTOComponent(list.comps[index], caller);
+            });
+        }
+        else
+            for (const ICFGWTOComp* comp : cycle->getWTOComponents())
+                handleWTOComponent(comp, caller);
     }
 }

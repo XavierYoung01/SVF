@@ -26,6 +26,7 @@
 //      Author: Xiao Cheng, Jiawei Wang, Mingxiu Wang
 //
 #pragma once
+#include <mutex>
 #include <optional>
 #include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/SummaryCache.h"
@@ -38,6 +39,13 @@
 
 namespace SVF
 {
+/// Bug reports and ledger alarms from tasks of the pre-scheduled runtime.
+inline std::recursive_mutex& detectorReportMutex()
+{
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
 
 class AbstractInterpretation;
 
@@ -258,6 +266,7 @@ public:
     {
         if (observer_ || !reportFindings_)
             return;
+        std::lock_guard<std::recursive_mutex> reportLock(detectorReportMutex());
         // A summary-cache effect; the ledger alarm below is part of it.
         summary::Journal::effect([this, node, info, stmt]
         {
@@ -401,6 +410,7 @@ public:
     {
         if (!reportFindings_)
             return;
+        std::lock_guard<std::recursive_mutex> reportLock(detectorReportMutex());
         summary::Journal::effect([this, node, stmt]
         {
             addBugToReporter(node, stmt);

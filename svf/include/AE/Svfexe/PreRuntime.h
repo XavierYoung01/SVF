@@ -1,0 +1,63 @@
+//===- PreRuntime.h -- Pre-scheduled parallel runtime for the AE engine ---===//
+//
+// Each list of WTO components (a function body or one iteration of a loop
+// body) runs as a task DAG whose edges are fixed before the fixpoint
+// (parallel-dep-20261207, Room #1577). A task starts when every predecessor
+// has finished; a finishing task runs one ready successor itself and queues
+// the rest (path-based chaining, after Pikos). A thread that waits for a
+// nested DAG runs queued tasks meanwhile. There is no speculation, no
+// journaling and no commit: correctness rests on the DAG ordering every pair
+// of components whose read and write sets meet.
+//
+// Engine growth (new PAG fields, memory-layout cells) runs exclusively: every
+// running task holds the engine lock shared and a growth takes it exclusively.
+//
+//===----------------------------------------------------------------------===//
+
+#ifndef SVF_AE_PRE_RUNTIME_H
+#define SVF_AE_PRE_RUNTIME_H
+
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+namespace SVF
+{
+namespace pre
+{
+
+/// Worker count from AE_PRE_THREADS (0 or unset: the runtime is off).
+unsigned threads();
+/// True while the parallel phase runs (on every thread).
+bool inPhase();
+
+/// A DAG over tasks 0..n-1; every edge goes from a lower to a higher index.
+struct Dag
+{
+    std::uint32_t n = 0;
+    std::vector<std::vector<std::uint32_t>> succ;
+    std::vector<std::uint32_t> indeg;
+    std::uint64_t edges = 0;
+};
+
+/// Start the worker pool and enter the phase; the calling thread is one of
+/// the threads.
+void beginPhase();
+void endPhase();
+
+/// Run every task of dag, each exactly once, after its predecessors.
+/// Returns when all have finished; the calling thread runs tasks meanwhile.
+void run(const Dag& dag, const std::function<void(std::uint32_t)>& body);
+
+/// Engine growth: run fn with every other task stopped at a task boundary.
+/// Outside the phase fn runs directly.
+void exclusive(const std::function<void()>& fn);
+/// True when the current thread holds the engine lock exclusively.
+bool inExclusive();
+
+void printStats();
+
+} // namespace pre
+} // namespace SVF
+
+#endif

@@ -446,6 +446,12 @@ Interval BufOverflowDetector::getAccessOffset(SVF::NodeID objId, const SVF::GepS
  * @param objAddrs The addresses of the base objects.
  * @param offset The interval value of the offset.
  */
+namespace
+{
+// Scratch of updateGepObjOffsetFromBase, one per thread.
+thread_local std::vector<const GepObjVar*> tlsGepTargets;
+} // namespace
+
 void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         const SVF::AddressSet& gepAddrs,
         const SVF::AddressSet& objAddrs,
@@ -456,12 +462,12 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         return;
 
     auto& ae = analysis();
-    gepTargets_.clear();
+    tlsGepTargets.clear();
     for (const auto location : gepAddrs)
         if (const auto* object = ae.objectAt(location))
             if (const auto* target = SVFUtil::dyn_cast<GepObjVar>(object))
-                gepTargets_.push_back(target);
-    if (gepTargets_.empty())
+                tlsGepTargets.push_back(target);
+    if (tlsGepTargets.empty())
         return;
 
     bool filled = false;
@@ -475,7 +481,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         {
             // Base sources overwrite every destination with the same offset.
             if (!assignedBaseOffset)
-                for (const auto* target : gepTargets_)
+                for (const auto* target : tlsGepTargets)
                     addToGepObjOffsetFromBase(target, offset);
             filled = true;
             assignedBaseOffset = true;
@@ -500,7 +506,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
                 // The first known GEP source seeds only unset destinations.
                 // Once they exist, subsequent GEP sources leave them alone.
                 const Interval combined = SVF::add(found->second, offset);
-                for (const auto* target : gepTargets_)
+                for (const auto* target : tlsGepTargets)
                     gepObjOffsetFromBase.try_emplace(target, combined);
                 filled = true;
             }

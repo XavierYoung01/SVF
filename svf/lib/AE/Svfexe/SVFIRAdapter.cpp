@@ -24,6 +24,7 @@
 #include <cassert>
 #include <cstdlib>
 #include "AE/Svfexe/SVFIRAdapter.h"
+#include "AE/Svfexe/PreRuntime.h"
 
 #include "Graphs/PAG.h"
 #include "SVFValues/SVFType.h"
@@ -148,7 +149,11 @@ void SVFIRAdapter::registerObject(const ObjVar& object) const
 {
     const Location key = location(object);
     if (!memoryLayout_.contains(key))
-        memoryLayout_.extend(key, contentVariable(object));
+        pre::exclusive([&]
+        {
+            if (!memoryLayout_.contains(key))
+                memoryLayout_.extend(key, contentVariable(object));
+        });
 }
 
 bool SVFIRAdapter::contains(const ValVar& value) const

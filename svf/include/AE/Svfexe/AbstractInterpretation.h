@@ -40,6 +40,8 @@
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "AE/Svfexe/SummaryCache.h"
+#include "AE/Svfexe/PreRuntime.h"
+#include "AE/Svfexe/NodeSlots.h"
 #include "Graphs/CallGraph.h"
 #include "Graphs/SCC.h"
 #include "Graphs/PAG.h"
@@ -272,7 +274,7 @@ public:
     /// unresolved call): its machine type range for integers, else Top.
     SVF::Interval unknownInterval(const SVFVar* var) const;
 
-    const Set<const ICFGNode*>& getAnalyzedNodes() const
+    const NodeSlotSet<ICFGNode>& getAnalyzedNodes() const
     {
         return allAnalyzedNodes.raw();
     }
@@ -488,7 +490,7 @@ protected:
     const FunObjVar* getCallee(const CallICFGNode* callNode);
 
     /// All nodes ever analyzed (across all entry points)
-    summary::JournaledSet<Set<const ICFGNode*>> allAnalyzedNodes{"analyzed", 90};
+    summary::JournaledSet<NodeSlotSet<ICFGNode>> allAnalyzedNodes{"analyzed", 90};
 
     std::vector<std::unique_ptr<AEDetector>> detectors;
     const AddrStmt* hostedArgvAllocation(const ObjVar* object) const;
@@ -552,6 +554,7 @@ protected:
         bool hasAccess = false;
     };
     StaticMemoryCell& staticMemoryCell(const ObjVar& object) const;
+    StaticMemoryCell& createStaticMemoryCell(const ObjVar& object) const;
     mutable Map<const ObjVar*, StaticMemoryCell> staticMemoryCells_;
     Map<NodeID, const SVFType*> heapCellTypes_;
     Map<NodeID, const SVFType*> heapRecordLayouts_;
@@ -559,7 +562,7 @@ protected:
     AddressSetStorage addressStorage_ = AddressSetStorage::OneWithSharedOverflow;
     bool equivalentValues(const State& left, const State& right) const;
 
-    summary::JournaledMap<Map<const ICFGNode*, State>, StateEqual> abstractTrace_{"trace", 60};
+    summary::JournaledMap<NodeSlotMap<ICFGNode, State>, StateEqual> abstractTrace_{"trace", 60};
     using ComponentContext = summary::Cache::Context;
     struct ComponentMemo
     {
@@ -568,10 +571,39 @@ protected:
         summary::Cache activations;
         summary::JournaledMap<Map<summary::Cache::Key, ComponentInput>,
                 ComponentInputEqual> inputs{"memo-inputs", 40};
-        summary::JournaledMap<Map<const ICFGNode*, ComponentContext>> lastContexts{"memo-contexts", 10};
+        summary::JournaledMap<NodeSlotMap<ICFGNode, ComponentContext>> lastContexts{"memo-contexts", 10};
     } componentMemo_;
     ComponentContext activeCallContext_;
-    summary::JournaledMap<Map<const ICFGNode*, NodeBS>> definedValues_{"defined", 20};
+    /// The running task's call context under the pre-scheduled runtime,
+    /// else activeCallContext_.
+    ComponentContext& callContext();
+    struct ContextScope
+    {
+        ComponentContext local;
+        ComponentContext* saved;
+        explicit ContextScope(const ComponentContext& base);
+        ~ContextScope();
+        ContextScope(const ContextScope&) = delete;
+        ContextScope& operator=(const ContextScope&) = delete;
+    };
+
+    // Pre-scheduled runtime (parallel-dep-20261207, Room #1577): one task DAG
+    // per function body and per loop body, fixed before the fixpoint.
+    struct PreList
+    {
+        std::vector<const ICFGWTOComp*> comps;
+        pre::Dag dag;
+    };
+    /// Nodes a node's handling may read and write (ICFG node ids), the
+    /// callees it may activate excluded.
+    virtual void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes);
+    /// Size the node-slot tables for node ids below slots (before the phase).
+    virtual void preReserve(std::size_t slots);
+    void preparePreSchedule();
+    void fillUndefinedValue(const ValVar* var, const SVF::Variable& variable, const ICFGNode* node);
+    const PreList& preList(const void* owner) const;
+    Map<const void*, PreList> preLists_;
+    summary::JournaledMap<NodeSlotMap<ICFGNode, NodeBS>> definedValues_{"defined", 20};
 
     bool shouldApplyNarrowing(const FunObjVar* fun);
 };
