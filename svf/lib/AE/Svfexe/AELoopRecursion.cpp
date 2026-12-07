@@ -333,6 +333,8 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         ~RestoreGrowth() { current = saved; }
     } restore{loopAddressGrowth_, loopAddressGrowth_};
     loopAddressGrowth_ = &growth;
+    // A relational body may consume pack state outside the head snapshot.
+    const bool skipRepeat = Options::LoopSkipRepeat() && !RelationalOptions::Enabled();
     std::unique_ptr<SVF::AbstractDomain> previous;
     for (u32_t iteration = 0;; ++iteration)
     {
@@ -349,14 +351,14 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         {
             // Widening may consume current's pack snapshot.
             std::unique_ptr<SVF::AbstractDomain> merged;
-            if (Options::LoopSkipRepeat())
+            if (skipRepeat)
                 merged = cloneCycleHeadState(cycle);
             if (widenCycleState(*previous, *current, cycle))
             {
                 increasing = false;
                 // The previous body pass ran with the same widened head.
                 // Use its back-edge merge for the first narrowing step.
-                if (Options::LoopSkipRepeat())
+                if (skipRepeat)
                 {
                     previous = cloneCycleHeadState(cycle);
                     if (narrowCycleState(*previous, *merged, cycle))
