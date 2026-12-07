@@ -1218,8 +1218,9 @@ NodeBS AbstractInterpretation::overlappingStoreCells(
         return {};
     // There is no byte-span index for these field IDs. Include the whole base
     // when the starting cell cannot contain the write.
+    // storeValue marks the walk (S1 census); the relational pack-SSA setup
+    // also calls this, before any walk runs.
     const BaseObjVar* base = staticMemoryCell(object).base;
-    s1Walk(base, nullptr, "store-range");
     NodeBS fields = svfir->getAllFieldsObjVars(base);
     fields.set(base->getId());
     fields.set(object.getId());
@@ -1235,8 +1236,7 @@ void AbstractInterpretation::s1Walk(const BaseObjVar* base, const ICFGNode* node
     const auto found = s1Marks_.find(base->getId());
     if (found != s1Marks_.end())
     {
-        // A caller without a node (overlappingStoreCells) marks first; the
-        // store that called it names the site.
+        // A mark without a site (interiorAddresses) takes the first walk's.
         if (!found->second.node && node)
         {
             found->second.node = node;
