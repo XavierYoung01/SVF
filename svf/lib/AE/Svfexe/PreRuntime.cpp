@@ -2,7 +2,9 @@
 
 #include "AE/Svfexe/PreRuntime.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +25,28 @@ struct GraphRun
     const std::function<void(std::uint32_t)>* body = nullptr;
     std::unique_ptr<std::atomic<std::uint32_t>[]> pending;
     std::atomic<std::uint32_t> remaining{0};
+    std::vector<double> span; // AE_PRE_SPAN: each task's span (seconds)
 };
+
+// AE_PRE_SPAN (meaningful at one thread): a task's span is its own time
+// outside nested DAGs plus the spans of the nested DAGs it ran; a DAG's span
+// is its longest path weighted by task spans.
+struct SpanFrame
+{
+    double nestedWall = 0;
+    double nestedSpan = 0;
+};
+thread_local SpanFrame* tlsSpanFrame = nullptr;
+bool spanOn()
+{
+    static const bool on = std::getenv("AE_PRE_SPAN") != nullptr;
+    return on;
+}
+double now()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+double rootWall = 0, rootSpan = 0;
 
 struct Item
 {
@@ -121,7 +144,19 @@ void execute(GraphRun* graph, std::uint32_t index)
     for (;;)
     {
         acquireShared();
-        (*graph->body)(index);
+        if (spanOn())
+        {
+            SpanFrame frame;
+            SpanFrame* saved = tlsSpanFrame;
+            tlsSpanFrame = &frame;
+            const double start = now();
+            (*graph->body)(index);
+            const double wall = now() - start;
+            tlsSpanFrame = saved;
+            graph->span[index] = wall - frame.nestedWall + frame.nestedSpan;
+        }
+        else
+            (*graph->body)(index);
         releaseShared();
         r.tasks.fetch_add(1, std::memory_order_relaxed);
         std::uint32_t next = UINT32_MAX;
@@ -223,6 +258,9 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
     for (std::uint32_t i = 0; i < dag.n; ++i)
         graph.pending[i].store(dag.indeg[i], std::memory_order_relaxed);
     graph.remaining.store(dag.n, std::memory_order_relaxed);
+    const double runStart = spanOn() ? now() : 0;
+    if (spanOn())
+        graph.span.assign(dag.n, 0);
 
     const int held = tlsShared;
     for (int i = 0; i < held; ++i)
@@ -249,6 +287,29 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
         r.cv.wait(lock, [&] {
             return !r.ready.empty() || graph.remaining.load(std::memory_order_acquire) == 0;
         });
+    }
+    if (spanOn())
+    {
+        std::vector<double> finish(dag.n, 0);
+        double longest = 0;
+        for (std::uint32_t i = 0; i < dag.n; ++i)
+        {
+            finish[i] += graph.span[i];
+            longest = std::max(longest, finish[i]);
+            for (std::uint32_t j : dag.succ[i])
+                finish[j] = std::max(finish[j], finish[i]);
+        }
+        const double wall = now() - runStart;
+        if (tlsSpanFrame)
+        {
+            tlsSpanFrame->nestedWall += wall;
+            tlsSpanFrame->nestedSpan += longest;
+        }
+        else
+        {
+            rootWall += wall;
+            rootSpan += longest;
+        }
     }
     for (int i = 0; i < held; ++i)
         acquireShared();
@@ -292,6 +353,9 @@ void printStats()
                  r.threads, (unsigned long long)r.tasks.load(), (unsigned long long)r.dags.load(),
                  (unsigned long long)r.edges.load(), (unsigned long long)r.growths.load(),
                  (unsigned long long)r.steals.load(), (unsigned long long)r.pushes.load());
+    if (spanOn())
+        std::fprintf(stderr, "AE_PRE_SPAN work=%.3f span=%.3f parallelism=%.2f (root DAGs only; one thread)\n",
+                     rootWall, rootSpan, rootSpan > 0 ? rootWall / rootSpan : 0.0);
 }
 
 } // namespace pre
