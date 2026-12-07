@@ -1931,6 +1931,21 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
         }
         value.joinWith(interiorAddresses(current));
     }
+    // Keep the slot's addresses at the call as well. Re-running the call's
+    // component installs the call state at this return node (resumeCall), so
+    // the return state must cover it: a strong store of the interior alone
+    // made memo-check replays grow the state (Room #2278 V1, consolcalculator).
+    {
+        const AddressSet slots = getAddressSet(slot, call);
+        if (slots.isFinite() && !slots.hasUnknownObject() && hasAbsState(call))
+        {
+            State& before = ensureState(call);
+            for (Location location : slots)
+                if (const ObjVar* object = location.isNull() ? nullptr : objectAt(location))
+                    if (before.memoryLayout().contains(adapter_.location(*object)))
+                        value.joinWith(before.addressSet(memoryVariable(*object, before)));
+        }
+    }
     if (flags & ExternalArgWrite::MayBeNew)
         value.joinWith(blackHoleAddressSet());
     if (flags & ExternalArgWrite::MayBeNull)
