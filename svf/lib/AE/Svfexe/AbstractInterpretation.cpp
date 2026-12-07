@@ -1393,10 +1393,14 @@ void AbstractInterpretation::updateStateOnCall(const CallPE* callPE)
 void AbstractInterpretation::updateStateOnRet(const RetPE* retPE)
 {
     const ICFGNode* node = retPE->getICFGNode();
+    AddressSet addresses = getAddressSet(retPE->getRHSVar(), node);
+    const FunObjVar* callee = retPE->getFunExitICFGNode()->getFun();
+    if (retPE->getLHSVar()->isPointer() &&
+            ExtAPI::getExtAPI()->hasExtFuncAnnotation(callee, "OVERWRITE_EXTAPI_BODY"))
+        utils->includeNullableReturn(callee, addresses);
     updateValue(retPE->getLHSVar(),
                 getInterval(retPE->getRHSVar(), node),
-                getAddressSet(retPE->getRHSVar(), node), node);
-    return;
+                addresses, node);
 }
 
 void AbstractInterpretation::updateStateOnAddr(const AddrStmt* addr)
