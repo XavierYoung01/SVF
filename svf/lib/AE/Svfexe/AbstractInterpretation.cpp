@@ -49,6 +49,14 @@ static const Option<bool> ComponentMemoCheckOption(
     "ae-component-memo-check",
     "Reexecute component memo hits and count changed states and query outcomes",
     false);
+static const Option<bool> ComponentMemoRoutesOption(
+    "ae-component-memo-routes",
+    "Include external sources of routes into a loop body in its component memo key",
+    true);
+static const Option<bool> ComponentMemoSkipSharedCalls(
+    "ae-component-memo-skip-shared-calls",
+    "Recompute components containing a call to a function also called outside the component",
+    false);
 
 SVF::AddressSet AbstractInterpretation::blackHoleAddressSet() const
 {
@@ -289,18 +297,20 @@ void AbstractInterpretation::analyse()
     analyzeFromAllProgEntries();
     if (ComponentMemoCheckOption())
     {
-        std::size_t hits = 0, states = 0, outcomes = 0, inventory = 0;
+        std::size_t hits = 0, narrower = 0, uncovered = 0, outcomes = 0, inventory = 0;
         for (const auto& [head, check] : componentMemoChecks_)
         {
             hits += check.hits;
-            states += check.states;
+            narrower += check.narrower;
+            uncovered += check.uncovered;
             outcomes += check.outcomes;
             inventory += check.inventory;
-            if (!check.states && !check.outcomes && !check.inventory)
+            if (!check.narrower && !check.uncovered && !check.outcomes && !check.inventory)
                 continue;
             SVFUtil::outs() << "AE_COMPONENT_MEMO_HEAD pass=" << label
                             << " head=" << head->getId() << " function=" << head->getFun()->getName()
-                            << " hits=" << check.hits << " states=" << check.states
+                            << " hits=" << check.hits << " narrower=" << check.narrower
+                            << " uncovered=" << check.uncovered
                             << " outcomes=" << check.outcomes << " inventory=" << check.inventory;
             for (const auto& [table, count] : check.changedCells)
                 SVFUtil::outs() << ' ' << table << '=' << count;
@@ -308,7 +318,8 @@ void AbstractInterpretation::analyse()
         }
         SVFUtil::outs() << "AE_COMPONENT_MEMO_CHECK pass=" << label
                         << " heads=" << componentMemoChecks_.size() << " hits=" << hits
-                        << " states=" << states << " outcomes=" << outcomes
+                        << " narrower=" << narrower << " uncovered=" << uncovered
+                        << " outcomes=" << outcomes
                         << " inventory=" << inventory << '\n';
     }
     componentMemo_.activations.endPass(label.c_str());
@@ -1036,15 +1047,16 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             {
                 auto& counts = componentMemoChecks_[head];
                 ++counts.hits;
-                bool stateChanged = false;
-                for (const auto& [table, count] : journal.changedCells())
+                bool stateChanged = false, stateGrew = false;
+                for (const auto& [table, count, grew] : journal.changedCells())
                 {
                     const std::string name = table;
                     counts.changedCells[name] += count;
-                    stateChanged |= name == "trace" || name == "memory-support" ||
-                                    name == "defined" || name == "pack-values";
+                    stateChanged |= name == "trace" || name == "pack-values";
+                    stateGrew |= grew != 0;
                 }
-                counts.states += stateChanged;
+                counts.narrower += stateChanged && !stateGrew;
+                counts.uncovered += stateGrew;
                 counts.outcomes += journal.outcomeChanged();
                 counts.inventory += generation != summaryGeneration();
                 journal.pop(false);
@@ -1116,6 +1128,44 @@ void AbstractInterpretation::installComponentInput(const ICFGNode* node, Compone
         definedValues_.erase(node);
 }
 
+bool AbstractInterpretation::ComponentInput::coversRoutes(const ComponentInput& current) const
+{
+    if (routes.size() != current.routes.size())
+        return false;
+    auto previous = routes.begin();
+    for (const auto& [id, input] : current.routes)
+    {
+        if (id != previous->first || input.support != previous->second.support ||
+                input.state.isSubsetOf(previous->second.state) != CheckResult::True)
+            return false;
+        ++previous;
+    }
+    return true;
+}
+
+bool AbstractInterpretation::hasOutsideCalleeCaller(
+    const ICFGNode* node, const Set<const ICFGNode*>& inside) const
+{
+    const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+    if (!call || SVFUtil::isExtCall(call->getCalledFunction()))
+        return false;
+    const auto sharedEntry = [&](const FunObjVar* fun)
+    {
+        const auto* entry = icfg->getFunEntryICFGNode(fun);
+        for (const auto* edge : entry->getInEdges())
+            if (SVFUtil::isa<CallCFGEdge>(edge) && !inside.count(edge->getSrcNode()))
+                return true;
+        return false;
+    };
+    if (const auto* callee = call->getCalledFunction())
+        return sharedEntry(callee);
+    if (callGraph->hasIndCSCallees(call))
+        for (const auto* callee : callGraph->getIndCSCallees(call))
+            if (!callee->isDeclaration() && sharedEntry(callee))
+                return true;
+    return false;
+}
+
 bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* comp,
                                                          bool& inputInstalled)
 {
@@ -1131,9 +1181,9 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     if (Options::AESparsity() == AESparsity::Sparse)
         mergedState = input->state;
     collectComponentScalarInputs(head, input->state);
+    Set<const ICFGNode*> visited{head};
     if (!singleton)
     {
-        Set<const ICFGNode*> visited{head};
         std::vector<const ICFGWTOComp*> pending{comp};
         while (!pending.empty())
         {
@@ -1153,7 +1203,15 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             if (visited.insert(node).second)
                 collectComponentScalarInputs(node, input->state);
         }
+        if (ComponentMemoRoutesOption())
+            for (const auto* node : visited)
+                if (node != head)
+                    collectComponentRouteInputs(node, visited, input->routes);
     }
+    if (ComponentMemoSkipSharedCalls())
+        for (const auto* node : visited)
+            if (hasOutsideCalleeCaller(node, visited))
+                return false;
     const summary::Cache::Key key{head, activeCallContext_};
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
@@ -1163,7 +1221,8 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
             input->hasDefinedValues == previous->second.hasDefinedValues &&
             input->definedValues == previous->second.definedValues &&
             input->memorySupport == previous->second.memorySupport &&
-            input->state.isSubsetOf(previous->second.state) == CheckResult::True;
+            input->state.isSubsetOf(previous->second.state) == CheckResult::True &&
+            previous->second.coversRoutes(*input);
     if (covered)
         return true;
     if (mergedState)

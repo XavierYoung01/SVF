@@ -397,12 +397,25 @@ protected:
     bool isInputCoveredByPreIteration(const ICFGWTOComp* comp, bool& inputInstalled);
     /// A top-level component skipped because its input is covered.
     virtual void componentCovered(const ICFGWTOComp*) {}
+    struct ComponentRouteInput
+    {
+        State state;
+        NodeBS support;
+
+        bool operator==(const ComponentRouteInput& other) const
+        {
+            return support == other.support && state.isIdenticalTo(other.state);
+        }
+    };
+    using ComponentRoutes = std::map<NodeID, ComponentRouteInput>;
     struct ComponentInput
     {
         State state;
         NodeBS definedValues;
         NodeBS memorySupport;
         bool hasDefinedValues;
+        ComponentRoutes routes{};
+        bool coversRoutes(const ComponentInput& current) const;
     };
     /// Exact equality for summary-cache inputs: every facet of the state,
     /// including lifetimes and initialization guards.
@@ -411,6 +424,10 @@ protected:
         bool operator()(const State& left, const State& right) const
         {
             return left.isIdenticalTo(right);
+        }
+        static bool covers(const State& before, const State& after)
+        {
+            return after.isSubsetOf(before) == CheckResult::True;
         }
         static std::size_t retentionCost(const State&)
         {
@@ -424,11 +441,15 @@ protected:
             return left.hasDefinedValues == right.hasDefinedValues &&
                    left.definedValues == right.definedValues &&
                    left.memorySupport == right.memorySupport &&
-                   left.state.isIdenticalTo(right.state);
+                   left.state.isIdenticalTo(right.state) && left.routes == right.routes;
         }
         static std::size_t retentionCost(const ComponentInput& value)
         {
-            return sizeof(ComponentInput) - sizeof(State) + StateEqual::retentionCost(value.state);
+            std::size_t bytes = sizeof(ComponentInput) - sizeof(State) +
+                                StateEqual::retentionCost(value.state);
+            for (const auto& [id, route] : value.routes)
+                bytes += sizeof(id) + sizeof(route.support) + StateEqual::retentionCost(route.state);
+            return bytes;
         }
     };
     /// Changes when the PAG or the memory layout grows; summaries recorded
@@ -437,6 +458,9 @@ protected:
     virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node);
     virtual void installComponentInput(const ICFGNode* node, ComponentInput input);
     virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}
+    virtual void collectComponentRouteInputs(const ICFGNode*,
+            const Set<const ICFGNode*>&, ComponentRoutes&) {}
+    bool hasOutsideCalleeCaller(const ICFGNode*, const Set<const ICFGNode*>&) const;
 
     /// Handle a function body via worklist-driven WTO traversal starting from
     /// funEntry
@@ -579,7 +603,8 @@ protected:
     {
         std::size_t hits = 0;
         std::size_t outcomes = 0;
-        std::size_t states = 0;
+        std::size_t narrower = 0;
+        std::size_t uncovered = 0;
         std::size_t inventory = 0;
         std::map<std::string, std::size_t> changedCells;
     };

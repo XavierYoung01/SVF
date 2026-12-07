@@ -62,6 +62,13 @@ class TableBase;
 class PartBase;
 struct Entry;
 
+struct CellChanges
+{
+    const char* table;
+    std::size_t changed = 0;
+    std::size_t grew = 0;
+};
+
 /// One replayable side effect outside the journaled tables.
 struct Effect
 {
@@ -124,7 +131,7 @@ public:
     }
     /// Pop the top frame. With capture, return its inputs, outputs and effects.
     std::unique_ptr<Entry> pop(bool capture);
-    std::vector<std::pair<const char*, std::size_t>> changedCells() const;
+    std::vector<CellChanges> changedCells() const;
     bool outcomeChanged() const { return frames_.back().newOutcome; }
     static void noteOutcomeChange()
     {
@@ -243,7 +250,7 @@ public:
         return priority_;
     }
     virtual std::unique_ptr<PartBase> capture(std::size_t level) const = 0;
-    virtual std::size_t changedCells(std::size_t level) const = 0;
+    virtual CellChanges changedCells(std::size_t level) const = 0;
     /// Move the log at level into level - 1 (or drop it at level 0).
     virtual void mergeDown(std::size_t level) const = 0;
 
@@ -270,6 +277,26 @@ struct DefaultEqual
     bool operator()(const T& left, const T& right) const
     {
         return left == right;
+    }
+};
+
+template <typename Policy, typename Value, typename = void>
+struct MemoCoverage
+{
+    // Bookkeeping changes are reported separately from abstract values.
+    static bool covers(const std::optional<Value>&, const std::optional<Value>&)
+    {
+        return true;
+    }
+};
+
+template <typename Policy, typename Value>
+struct MemoCoverage<Policy, Value, std::void_t<decltype(Policy::covers(
+    std::declval<const Value&>(), std::declval<const Value&>()))>>
+{
+    static bool covers(const std::optional<Value>& before, const std::optional<Value>& after)
+    {
+        return !after || (before ? Policy::covers(*before, *after) : after->isBottom());
     }
 };
 
@@ -566,15 +593,20 @@ public:
         levels_[level].frame = 0;
     }
 
-    std::size_t changedCells(std::size_t level) const override
+    CellChanges changedCells(std::size_t level) const override
     {
+        CellChanges changes{name()};
         if (!existingLog(level))
-            return 0;
-        std::size_t changed = 0;
+            return changes;
         for (const auto& [key, before] : levels_[level].beforeCheck)
-            if (!Part::equal(before, self().current(key)))
-                ++changed;
-        return changed;
+        {
+            const auto after = self().current(key);
+            if (Part::equal(before, after))
+                continue;
+            ++changes.changed;
+            changes.grew += !MemoCoverage<Equal, Value>::covers(before, after);
+        }
+        return changes;
     }
 
 private:

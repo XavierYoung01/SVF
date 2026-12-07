@@ -59,14 +59,14 @@ std::unique_ptr<Entry> Journal::pop(bool capture)
     return entry;
 }
 
-std::vector<std::pair<const char*, std::size_t>> Journal::changedCells() const
+std::vector<CellChanges> Journal::changedCells() const
 {
-    std::vector<std::pair<const char*, std::size_t>> changes;
+    std::vector<CellChanges> changes;
     for (const auto* table : frames_.back().touched)
     {
-        const auto count = table->changedCells(level());
-        if (count)
-            changes.emplace_back(table->name(), count);
+        const auto change = table->changedCells(level());
+        if (change.changed)
+            changes.push_back(change);
     }
     return changes;
 }

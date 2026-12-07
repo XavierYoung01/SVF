@@ -383,6 +383,22 @@ void FullSparseAbstractInterpretation::installComponentInput(const ICFGNode* nod
     Base::installComponentInput(node, std::move(input));
 }
 
+void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNode* node,
+        const Set<const ICFGNode*>& inside, ComponentRoutes& inputs)
+{
+    for (const auto* edge : objRoutes_->getInputs(node))
+    {
+        const auto* source = edge->getSrcNode()->getICFGNode();
+        if (inside.count(source) || inputs.count(source->getId()) || !hasAbsState(source))
+            continue;
+        auto sourceState = state(source);
+        collectComponentScalarInputs(source, sourceState);
+        const auto support = std::as_const(memoryDefinitionSupport_).find(source);
+        inputs.emplace(source->getId(), ComponentRouteInput{std::move(sourceState),
+                       support == memoryDefinitionSupport_.end() ? NodeBS{} : support->second});
+    }
+}
+
 bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
