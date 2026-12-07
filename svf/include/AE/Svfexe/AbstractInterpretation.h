@@ -627,6 +627,70 @@ protected:
     /// sequential run as well (Room #1726).
     static bool preCountScatter();
     void preparePreCycles();
+    /// AE_ACT_CENSUS (Room #1751, #1754), sequential only: reads of a node
+    /// state or value that this activation of the function did not compute,
+    /// classified at the activation's end.
+    enum class CensusRead : std::uint8_t { Flow, Route, Arm, Value, Key };
+    /// Value reads made by the detectors.
+    struct CensusDetector
+    {
+        bool saved;
+        CensusDetector();
+        ~CensusDetector();
+        CensusDetector(const CensusDetector&) = delete;
+        CensusDetector& operator=(const CensusDetector&) = delete;
+    };
+    /// Value reads made while collecting a component-memo key.
+    struct CensusKey
+    {
+        bool saved;
+        CensusKey();
+        ~CensusKey();
+        CensusKey(const CensusKey&) = delete;
+        CensusKey& operator=(const CensusKey&) = delete;
+    };
+    static bool preCensusOn();
+    void preCensusPrepare();
+    void preCensusReport() const;
+    void preCensusRead(const ICFGNode* reader, const ICFGNode* source, CensusRead kind) const;
+    void preCensusValue(const ValVar* var, const ICFGNode* reader, const ICFGNode* source) const;
+    static void preCensusWrite(const ValVar* var, const ICFGNode* node);
+    static void preCensusCarry(const ICFGNode* node, const std::vector<NodeID>& vars);
+    static void preCensusComputed(const ICFGNode* node);
+    static void preCensusCovered(const ICFGWTOComp* comp);
+    struct CensusScope
+    {
+        bool active;
+        const ICFGNode* savedAt;
+        CensusScope(const FunObjVar* fun, bool recursive,
+                    const std::vector<const CallICFGNode*>& context);
+        ~CensusScope();
+        CensusScope(const CensusScope&) = delete;
+        CensusScope& operator=(const CensusScope&) = delete;
+    };
+    /// The node whose merge or transfer is reading (restored on exit).
+    struct CensusAt
+    {
+        const ICFGNode* saved;
+        explicit CensusAt(const ICFGNode* node);
+        ~CensusAt();
+        CensusAt(const CensusAt&) = delete;
+        CensusAt& operator=(const CensusAt&) = delete;
+    };
+    /// AE_PRE_DIGEST (Reviewer E6): a hash of the final node states and
+    /// tables with field objects named by (base, offset), printed and, with
+    /// AE_PRE_DIGEST_FILE, written per node.
+    void preDigest();
+    /// Canonical name of a PAG object: field objects by (base, offset).
+    std::string preObjectName(NodeID id) const;
+    /// Canonical name of a PAG variable or ICFG node: its function and its
+    /// rank inside it, since SVF numbers linked library bodies in an order
+    /// that changes between processes.
+    std::string preVarName(NodeID id) const;
+    Map<NodeID, std::string> preVarNames_;
+    Map<NodeID, std::string> preNodeNames_;
+    /// Extra per-node lines of the digest (subclass tables).
+    virtual void preDigestNode(const ICFGNode* node, std::vector<std::string>& lines) const;
     Map<const ICFGNode*, NodeBS> preCycleNodes_;
     struct KeyScope
     {

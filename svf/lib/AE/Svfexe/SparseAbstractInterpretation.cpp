@@ -59,34 +59,40 @@ const ICFGNode* SemiSparseAbstractInterpretation::getICFGNode(const ValVar* var)
     return var->getICFGNode();
 }
 
-SVF::Interval SemiSparseAbstractInterpretation::getInterval(const ValVar* var, const ICFGNode*)
+SVF::Interval SemiSparseAbstractInterpretation::getInterval(const ValVar* var, const ICFGNode* reader)
 {
+    preCensusValue(var, reader, getICFGNode(var));
     return Base::getInterval(var, getICFGNode(var));
 }
 
-SVF::Interval SemiSparseAbstractInterpretation::getDefinedInterval(const ValVar* var, const ICFGNode*)
+SVF::Interval SemiSparseAbstractInterpretation::getDefinedInterval(const ValVar* var, const ICFGNode* reader)
 {
+    preCensusValue(var, reader, getICFGNode(var));
     return Base::getDefinedInterval(var, getICFGNode(var));
 }
 
-SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* var, const ICFGNode*)
+SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* var, const ICFGNode* reader)
 {
+    preCensusValue(var, reader, getICFGNode(var));
     return Base::getAddressSet(var, getICFGNode(var));
 }
 
-bool SemiSparseAbstractInterpretation::hasAbsValue(const ValVar* var, const ICFGNode*) const
+bool SemiSparseAbstractInterpretation::hasAbsValue(const ValVar* var, const ICFGNode* reader) const
 {
+    preCensusValue(var, reader, getICFGNode(var));
     return Base::hasAbsValue(var, getICFGNode(var));
 }
 
-bool SemiSparseAbstractInterpretation::numericalValueMayBeUninitialized(const ValVar* var, const ICFGNode*) const
+bool SemiSparseAbstractInterpretation::numericalValueMayBeUninitialized(const ValVar* var, const ICFGNode* reader) const
 {
+    preCensusValue(var, reader, getICFGNode(var));
     return Base::numericalValueMayBeUninitialized(var, getICFGNode(var));
 }
 
 void SemiSparseAbstractInterpretation::updateValue(const ValVar* var,
         const SVF::Interval& interval, const SVF::AddressSet& addresses, const ICFGNode* node)
 {
+    preCensusWrite(var, var->getICFGNode() ? var->getICFGNode() : node);
     Base::updateValue(var, interval, addresses, var->getICFGNode() ? var->getICFGNode() : node);
 }
 
@@ -130,8 +136,16 @@ void SemiSparseAbstractInterpretation::updateFlowState(const ICFGNode* node, Sta
     // SSA values remain at their definition sites when memory is replaced.
     const auto old = std::as_const(abstractTrace_).find(node);
     if (old != abstractTrace_.end())
+    {
+        std::vector<NodeID> carried;
         for (SVF::Variable var : scalarVariables(old->second))
+        {
             incoming.assignValueFrom(var, old->second, var);
+            if (preCensusOn())
+                carried.push_back(var.id());
+        }
+        preCensusCarry(node, carried);
+    }
     abstractTrace_.insert_or_assign(node, std::move(incoming));
 }
 
@@ -200,6 +214,7 @@ void SemiSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
 
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
+    CensusAt censusAt(node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
     for (const ICFGEdge* edge : node->getInEdges())
@@ -208,8 +223,11 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
         if (!hasAbsState(predecessor)) continue;
         const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
         if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
+        if (SVFUtil::isa<RetCFGEdge>(edge))
+            preCensusRead(node, SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode(), CensusRead::Flow);
         if (SVFUtil::isa<RetCFGEdge>(edge) && Options::HandleRecur() != TOP &&
                 !hasAbsState(SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode())) continue;
+        preCensusRead(node, predecessor, CensusRead::Flow);
         if (branch && branch->getCondition())
         {
             if (!isBranchEdgeFeasibleAt(branch, predecessor)) continue;
@@ -258,6 +276,7 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
 std::unique_ptr<SVF::AbstractDomain>
 SemiSparseAbstractInterpretation::cloneCycleHeadState(const ICFGCycleWTO* cycle)
 {
+    CensusAt censusAt(cycle->head()->getICFGNode());
     State snapshot = state(cycle->head()->getICFGNode());
     forgetScalarValues(snapshot);
     for (const ValVar* var : preAnalysis->getCycleValVars(cycle))
@@ -487,10 +506,13 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
     Map<const IntraCFGEdge*, bool> armLive;
+    CensusAt censusAt(node);
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
         const ICFGNode* source = sourceNode->getICFGNode();
+        if (source != node || previous)
+            preCensusRead(node, source, CensusRead::Route);
         const State* input =
             source == node ? (previous ? &*previous : nullptr)
             : (hasAbsState(source) ? &state(source) : nullptr);
@@ -522,7 +544,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 dropped |= pending;
                 auto known = armLive.find(passed);
                 if (known == armLive.end())
+                {
+                    preCensusRead(node, passed->getSrcNode(), CensusRead::Arm);
                     known = armLive.emplace(passed, isArmLive(passed)).first;
+                }
                 if (known->second)
                     live |= pending;
             }
@@ -633,3 +658,20 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
 }
 
 } // namespace SVF
+
+void SVF::FullSparseAbstractInterpretation::preDigestNode(const ICFGNode* node,
+        std::vector<std::string>& lines) const
+{
+    Base::preDigestNode(node, lines);
+    const auto found = std::as_const(memoryDefinitionSupport_).find(node);
+    if (found == memoryDefinitionSupport_.end())
+        return;
+    std::vector<std::string> names;
+    for (NodeID id : found->second)
+        names.push_back(preObjectName(id));
+    std::sort(names.begin(), names.end());
+    std::string line = "M";
+    for (const std::string& name : names)
+        line += " " + name;
+    lines.push_back(line);
+}

@@ -326,6 +326,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     }
     else if (preCountScatter())
         preparePreCycles();
+    preCensusPrepare();
     while (!entryFunctions.empty())
     {
         const FunObjVar* entryFun = entryFunctions.pop();
@@ -361,6 +362,8 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     }
     else if (preCountScatter())
         preReportKeys();
+    preCensusReport();
+    preDigest();
 }
 
 /// Given a cmp operand, walk its SSA def edge to find the LoadStmt that
@@ -843,8 +846,10 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
         }
     }
 
+    CensusAt censusAt(node);
     beginAbstractState(node);
     preNoteNode(node);
+    preCensusComputed(node);
 
     __atomic_fetch_add(&stat->getBlockTrace(), 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&stat->getICFGNodeTrace(), 1, __ATOMIC_RELAXED);
@@ -859,8 +864,11 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     }
 
     // Run detectors
-    for (auto& detector : detectors)
-        detector->detect(node);
+    {
+        CensusDetector censusDetector;
+        for (auto& detector : detectors)
+            detector->detect(node);
+    }
 
     // Track this node as analyzed (for coverage statistics across all entry
     // points)
@@ -907,6 +915,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         matched = entry;
         record = entry || requests >= 3;
     }
+    CensusScope censusScope(fun, preCensusOn() && isRecursiveFun(fun), callContext());
     if (summary::Journal::recording())
         summary::Journal::get().noteActivation(fun);
     if (record)
@@ -927,7 +936,10 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             componentMemo_.lastContexts.insert_or_assign(head, callContext());
         }
         else
+        {
+            preCensusCovered(comp);
             componentCovered(comp);
+        }
     };
     if (pre::inPhase())
     {
@@ -1026,7 +1038,11 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     std::optional<State> mergedState;
     if (Options::AESparsity() == AESparsity::Sparse)
         mergedState = input->state;
-    collectComponentScalarInputs(head, input->state);
+    CensusKey censusKey;
+    {
+        CensusAt censusAt(head);
+        collectComponentScalarInputs(head, input->state);
+    }
     if (!singleton)
     {
         Set<const ICFGNode*> visited{head};
@@ -1047,7 +1063,10 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                     pending.push_back(child);
             }
             if (visited.insert(node).second)
+            {
+                CensusAt censusAt(node);
                 collectComponentScalarInputs(node, input->state);
+            }
         }
     }
     const summary::Cache::Key key{head, callContext()};

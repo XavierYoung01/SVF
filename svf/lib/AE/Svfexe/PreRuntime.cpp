@@ -11,6 +11,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <thread>
 
 namespace SVF
@@ -150,6 +151,14 @@ void execute(GraphRun* graph, std::uint32_t index)
     Runtime& r = rt();
     for (;;)
     {
+        // AE_PRE_STRESS=<max µs>: a random delay before each task (E6).
+        static const long stress = std::getenv("AE_PRE_STRESS") ? std::atol(std::getenv("AE_PRE_STRESS")) : 0;
+        if (stress > 0)
+        {
+            thread_local std::minstd_rand random(static_cast<unsigned>(
+                std::chrono::steady_clock::now().time_since_epoch().count()) ^ tlsIndex);
+            std::this_thread::sleep_for(std::chrono::microseconds(random() % (stress + 1)));
+        }
         acquireShared();
         if (spanOn())
         {

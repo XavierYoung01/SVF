@@ -98,6 +98,7 @@ protected:
         Base::preReserve(slots);
         memoryDefinitionSupport_.reserveNodes(slots);
     }
+    void preDigestNode(const ICFGNode* node, std::vector<std::string>& lines) const override;
     /// Memory-definition support per node (integrated reuse moves it aside).
     using MemorySupport = summary::JournaledMap<NodeSlotMap<ICFGNode, NodeBS>>;
     MemorySupport& memorySupport()

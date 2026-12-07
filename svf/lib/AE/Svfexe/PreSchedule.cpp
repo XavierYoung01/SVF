@@ -22,7 +22,14 @@
 #include "Util/SVFUtil.h"
 
 #include <algorithm>
+#include <unordered_map>
+#include <set>
+#include <map>
 #include <atomic>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <tuple>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
@@ -197,6 +204,425 @@ void AbstractInterpretation::preparePreCycles()
             for (const ICFGNode* member : inside)
                 members.set(member->getId());
         }
+    }
+}
+
+namespace census
+{
+// Sequential only (AE_PRE_THREADS unset): one stack of activations.
+bool on = false;
+std::vector<std::uint64_t> computedBy, coveredBy; // by ICFG node id
+std::vector<NodeID> topCycle;                     // head id + 1, 0 outside cycles
+std::uint64_t nextId = 0, activations = 0, recursiveActivations = 0, maxDepth = 0;
+const ICFGNode* current = nullptr;
+bool key = false;
+bool detector = false;
+struct Act
+{
+    std::uint64_t id;
+    const FunObjVar* fun;
+    bool recursive;
+    std::vector<std::uint64_t> children;
+    std::map<std::tuple<NodeID, NodeID, int>, std::uint64_t> pending;
+    std::uint64_t context;
+    std::vector<std::pair<NodeID, bool>> retOlder; // ret node, exit from the same context
+};
+std::vector<std::uint64_t> actContext; // by activation id
+std::uint64_t retSameRecomputed = 0, retSameKept = 0, retForeignRecomputed = 0,
+              retForeignKept = 0;
+std::uint64_t mix(std::uint64_t hash, std::uint64_t value)
+{
+    return (hash ^ (value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2))) * 1099511628211ULL;
+}
+std::vector<Act> stack;
+std::unordered_map<NodeID, std::pair<std::uint64_t, std::set<NodeID>>> carried;
+// Values written into another function's node (a caller's actuals, the
+// root's arguments) belong to that function's next activation.
+std::unordered_map<NodeID, std::set<NodeID>> crossWritten;
+enum Same { Memo, I, II, III, Nested, SameClasses };
+enum Out { Entry, Ret, FlowOther, Route, Arm, Value, Detector, Key, Global, OutKinds };
+enum OutClass { Child, Deeper, Ancestor, Older, Never, Memo_, OutClasses };
+std::uint64_t same[5][SameClasses] = {}, sameDistinct[5][SameClasses] = {};
+std::uint64_t out[OutKinds][OutClasses] = {};
+std::uint64_t retOlderCallCovered = 0, retOlderCallComputed = 0, retOlderOther = 0;
+std::uint64_t recursiveReads = 0, carryReads = 0, carryMerges = 0, readerMismatch = 0, fresh = 0;
+std::set<std::pair<NodeID, NodeID>> carryDistinct;
+std::uint64_t examples = 0;
+const char* kindName[] = {"flow", "route", "arm", "value", "key"};
+const char* outName[] = {"entry", "ret", "flow_other", "route", "arm", "value", "detector", "key", "global"};
+const char* outClassName[] = {"child", "deeper", "ancestor", "older", "never", "memo"};
+
+std::uint64_t& slot(std::vector<std::uint64_t>& table, NodeID id)
+{
+    if (table.size() <= id)
+        table.resize(id + 1, 0);
+    return table[id];
+}
+ICFG* graph = nullptr;
+const FunObjVar* icfgNodeFun(NodeID id)
+{
+    return graph->getICFGNode(id)->getFun();
+}
+NodeID top(NodeID id)
+{
+    return id < topCycle.size() ? topCycle[id] : 0;
+}
+} // namespace census
+
+bool AbstractInterpretation::preCensusOn()
+{
+    return census::on;
+}
+
+void AbstractInterpretation::preCensusPrepare()
+{
+    if (!std::getenv("AE_ACT_CENSUS"))
+        return;
+    if (std::getenv("AE_PRE_THREADS"))
+    {
+        SVFUtil::errs() << "AE_ACT_CENSUS: sequential runs only (unset AE_PRE_THREADS)\n";
+        std::abort();
+    }
+    census::on = true;
+    census::graph = icfg;
+    census::topCycle.assign(icfg->getTotalNodeNum() + 1, 0);
+    for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+    {
+        (void)fun;
+        for (const ICFGWTOComp* comp : wto->getWTOComponents())
+            if (const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
+            {
+                std::vector<const ICFGNode*> inside;
+                collectNodes(cycle, inside);
+                for (const ICFGNode* member : inside)
+                {
+                    if (census::topCycle.size() <= member->getId())
+                        census::topCycle.resize(member->getId() + 1, 0);
+                    census::topCycle[member->getId()] = cycle->head()->getICFGNode()->getId() + 1;
+                }
+            }
+    }
+}
+
+AbstractInterpretation::CensusDetector::CensusDetector() : saved(census::detector)
+{
+    census::detector = true;
+}
+
+AbstractInterpretation::CensusDetector::~CensusDetector()
+{
+    census::detector = saved;
+}
+
+AbstractInterpretation::CensusKey::CensusKey() : saved(census::key)
+{
+    census::key = true;
+}
+
+AbstractInterpretation::CensusKey::~CensusKey()
+{
+    census::key = saved;
+}
+
+AbstractInterpretation::CensusScope::CensusScope(const FunObjVar* fun, bool recursive,
+        const std::vector<const CallICFGNode*>& context)
+    : active(census::on), savedAt(census::current)
+{
+    if (!active)
+        return;
+    census::current = nullptr;
+    const std::uint64_t id = ++census::nextId;
+    if (!census::stack.empty())
+        census::stack.back().children.push_back(id);
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const CallICFGNode* call : context)
+        hash = census::mix(hash, call ? call->getId() + 1 : 0);
+    if (census::actContext.size() <= id)
+        census::actContext.resize(id + 1, 0);
+    census::actContext[id] = hash;
+    census::stack.push_back(census::Act{id, fun, recursive, {}, {}, hash, {}});
+    ++census::activations;
+    census::recursiveActivations += recursive;
+    census::maxDepth = std::max<std::uint64_t>(census::maxDepth, census::stack.size());
+}
+
+AbstractInterpretation::CensusScope::~CensusScope()
+{
+    if (!active)
+        return;
+    census::Act& act = census::stack.back();
+    for (const auto& [key, count] : act.pending)
+    {
+        const auto [source, reader, kind] = key;
+        int cls = census::I;
+        if (source < census::computedBy.size() && census::computedBy[source] == act.id)
+            cls = census::top(source) && census::top(source) == census::top(reader)
+                  ? census::II : census::III;
+        census::same[kind][cls] += count;
+        ++census::sameDistinct[kind][cls];
+        if (cls == census::III && census::examples < 40 && std::getenv("AE_ACT_CENSUS_VERBOSE"))
+        {
+            ++census::examples;
+            std::fprintf(stderr, "AE_ACT_CENSUS_III fun=%s kind=%s reader=%u source=%u count=%llu\n",
+                         act.fun->getName().c_str(), census::kindName[kind], reader, source,
+                         (unsigned long long)count);
+        }
+    }
+    for (const auto& [ret, same] : act.retOlder)
+    {
+        const bool recomputed = ret < census::computedBy.size() && census::computedBy[ret] == act.id;
+        (same ? (recomputed ? census::retSameRecomputed : census::retSameKept)
+         : (recomputed ? census::retForeignRecomputed : census::retForeignKept))++;
+    }
+    for (auto it = census::carried.begin(); it != census::carried.end();)
+        it = it->second.first == act.id ? census::carried.erase(it) : std::next(it);
+    for (auto it = census::crossWritten.begin(); it != census::crossWritten.end();)
+        it = census::icfgNodeFun(it->first) == act.fun ? census::crossWritten.erase(it) : std::next(it);
+    census::stack.pop_back();
+    census::current = savedAt;
+}
+
+AbstractInterpretation::CensusAt::CensusAt(const ICFGNode* node) : saved(census::current)
+{
+    census::current = node;
+}
+
+AbstractInterpretation::CensusAt::~CensusAt()
+{
+    census::current = saved;
+}
+
+void AbstractInterpretation::preCensusComputed(const ICFGNode* node)
+{
+    if (census::on && !census::stack.empty())
+        census::slot(census::computedBy, node->getId()) = census::stack.back().id;
+}
+
+void AbstractInterpretation::preCensusCovered(const ICFGWTOComp* comp)
+{
+    if (!census::on || census::stack.empty())
+        return;
+    std::vector<const ICFGNode*> nodes;
+    collectNodes(comp, nodes);
+    for (const ICFGNode* node : nodes)
+        census::slot(census::coveredBy, node->getId()) = census::stack.back().id;
+}
+
+void AbstractInterpretation::preCensusCarry(const ICFGNode* node, const std::vector<NodeID>& vars)
+{
+    if (!census::on || census::stack.empty() || vars.empty())
+        return;
+    const std::uint64_t act = census::stack.back().id;
+    if (node->getId() < census::computedBy.size() && census::computedBy[node->getId()] == act)
+        return;
+    auto& entry = census::carried[node->getId()];
+    entry.first = act;
+    entry.second = std::set<NodeID>(vars.begin(), vars.end());
+    const auto cross = census::crossWritten.find(node->getId());
+    if (cross != census::crossWritten.end())
+        for (NodeID var : cross->second)
+            entry.second.erase(var);
+    census::carryMerges += !entry.second.empty();
+}
+
+void AbstractInterpretation::preCensusWrite(const ValVar* var, const ICFGNode* node)
+{
+    if (!census::on)
+        return;
+    if (census::stack.empty() || census::stack.back().fun != node->getFun())
+    {
+        census::crossWritten[node->getId()].insert(var->getId());
+        return;
+    }
+    const auto found = census::carried.find(node->getId());
+    if (found != census::carried.end() && found->second.first == census::stack.back().id)
+        found->second.second.erase(var->getId());
+}
+
+void AbstractInterpretation::preCensusValue(const ValVar* var, const ICFGNode* reader,
+                                           const ICFGNode* source) const
+{
+    if (!census::on || census::stack.empty() || !hasAbsState(source))
+        return;
+    const auto found = census::carried.find(source->getId());
+    const std::uint64_t act = census::stack.back().id;
+    if (found != census::carried.end() && found->second.first == act &&
+            source->getId() < census::computedBy.size() &&
+            census::computedBy[source->getId()] == act && found->second.second.count(var->getId()))
+    {
+        ++census::carryReads;
+        if (census::carryDistinct.emplace(source->getId(), var->getId()).second &&
+                census::carryDistinct.size() <= 30 && std::getenv("AE_ACT_CENSUS_VERBOSE"))
+        {
+            std::string info = source->toString();
+            std::replace(info.begin(), info.end(), '\n', ' ');
+            std::fprintf(stderr, "AE_ACT_CENSUS_CARRY var=%u (%s) at %s\n", var->getId(),
+                         var->toString().substr(0, 80).c_str(), info.substr(0, 140).c_str());
+        }
+    }
+    preCensusRead(reader, source, census::key ? CensusRead::Key : CensusRead::Value);
+}
+
+void AbstractInterpretation::preCensusRead(const ICFGNode* reader, const ICFGNode* source,
+                                          CensusRead kind) const
+{
+    if (!census::on || census::stack.empty() || !hasAbsState(source))
+        return;
+    if (census::current)
+        reader = census::current;
+    census::Act& act = census::stack.back();
+    if (act.recursive)
+    {
+        ++census::recursiveReads;
+        return;
+    }
+    if (reader->getFun() != act.fun)
+        ++census::readerMismatch;
+    const NodeID id = source->getId();
+    const std::uint64_t by = id < census::computedBy.size() ? census::computedBy[id] : 0;
+    const int k = static_cast<int>(kind);
+    if (source->getFun() == act.fun)
+    {
+        if (by == act.id)
+        {
+            ++census::fresh;
+            return;
+        }
+        if (id < census::coveredBy.size() && census::coveredBy[id] == act.id)
+        {
+            ++census::same[k][census::Memo];
+            ++census::sameDistinct[k][census::Memo];
+            return;
+        }
+        if (by > act.id)
+        {
+            ++census::same[k][census::Nested];
+            return;
+        }
+        ++act.pending[{id, reader->getId(), k}];
+        return;
+    }
+    int o = census::Global;
+    if (source->getFun())
+        o = kind == CensusRead::Flow
+            ? (SVFUtil::isa<FunEntryICFGNode>(reader) ? census::Entry
+               : SVFUtil::isa<RetICFGNode>(reader) ? census::Ret : census::FlowOther)
+            : kind == CensusRead::Route ? census::Route
+            : kind == CensusRead::Arm ? census::Arm
+            : kind == CensusRead::Key ? census::Key
+            : census::detector ? census::Detector : census::Value;
+    int c = census::Never;
+    const std::uint64_t covered = id < census::coveredBy.size() ? census::coveredBy[id] : 0;
+    if (covered > by && covered > act.id)
+        c = census::Memo_;
+    else if (by > act.id)
+        c = std::find(act.children.begin(), act.children.end(), by) != act.children.end()
+            ? census::Child : census::Deeper;
+    else if (by)
+        c = std::any_of(census::stack.begin(), census::stack.end(),
+                        [&](const census::Act& a) { return a.id == by; })
+            ? census::Ancestor : census::Older;
+    ++census::out[o][c];
+    if (o == census::Ret && c == census::Older)
+    {
+        const NodeID call = SVFUtil::cast<RetICFGNode>(reader)->getCallICFGNode()->getId();
+        if (call < census::coveredBy.size() && census::coveredBy[call] == act.id)
+        {
+            ++census::retOlderCallCovered;
+            const bool same = by < census::actContext.size() &&
+                              census::actContext[by] == census::mix(act.context, call + 1);
+            act.retOlder.emplace_back(reader->getId(), same);
+        }
+        else if (call < census::computedBy.size() && census::computedBy[call] == act.id)
+        {
+            ++census::retOlderCallComputed;
+            if (census::retOlderCallComputed <= 6 && std::getenv("AE_ACT_CENSUS_VERBOSE"))
+            {
+                std::string info = source->toString();
+                std::replace(info.begin(), info.end(), '\n', ' ');
+                std::fprintf(stderr, "AE_ACT_CENSUS_RET fun=%s ret=%u call=%u children=%zu exit=[%s] by=%llu act=%llu\n",
+                             act.fun->getName().c_str(), reader->getId(), call, act.children.size(),
+                             info.substr(0, 120).c_str(), (unsigned long long)by,
+                             (unsigned long long)act.id);
+            }
+        }
+        else
+            ++census::retOlderOther;
+    }
+    static std::uint64_t shown[census::OutKinds][census::OutClasses] = {};
+    if ((c == census::Older || c == census::Deeper) && shown[o][c] < 4 &&
+            std::getenv("AE_ACT_CENSUS_VERBOSE"))
+    {
+        ++shown[o][c];
+        const auto brief = [](const ICFGNode* n)
+        {
+            std::string info = n->toString();
+            std::replace(info.begin(), info.end(), '\n', ' ');
+            return info.substr(0, 150);
+        };
+        std::fprintf(stderr, "AE_ACT_CENSUS_OUT kind=%s class=%s fun=%s reader=[%s] source=[%s]\n",
+                     census::outName[o], census::outClassName[c], act.fun->getName().c_str(),
+                     brief(reader).c_str(), brief(source).c_str());
+    }
+}
+
+void AbstractInterpretation::preCensusReport() const
+{
+    if (!census::on)
+        return;
+    std::fprintf(stderr, "AE_ACT_CENSUS activations=%llu recursive=%llu max_depth=%llu fresh=%llu "
+                 "recursive_reads=%llu reader_mismatch=%llu\n",
+                 (unsigned long long)census::activations,
+                 (unsigned long long)census::recursiveActivations,
+                 (unsigned long long)census::maxDepth, (unsigned long long)census::fresh,
+                 (unsigned long long)census::recursiveReads,
+                 (unsigned long long)census::readerMismatch);
+    std::uint64_t total[census::SameClasses] = {}, distinct[census::SameClasses] = {};
+    for (int k = 0; k < 5; ++k)
+    {
+        std::fprintf(stderr, "AE_ACT_CENSUS same kind=%s memo=%llu i=%llu ii=%llu iii=%llu nested=%llu "
+                     "(distinct memo=%llu i=%llu ii=%llu iii=%llu)\n", census::kindName[k],
+                     (unsigned long long)census::same[k][census::Memo],
+                     (unsigned long long)census::same[k][census::I],
+                     (unsigned long long)census::same[k][census::II],
+                     (unsigned long long)census::same[k][census::III],
+                     (unsigned long long)census::same[k][census::Nested],
+                     (unsigned long long)census::sameDistinct[k][census::Memo],
+                     (unsigned long long)census::sameDistinct[k][census::I],
+                     (unsigned long long)census::sameDistinct[k][census::II],
+                     (unsigned long long)census::sameDistinct[k][census::III]);
+        for (int c = 0; c < census::SameClasses; ++c)
+        {
+            total[c] += census::same[k][c];
+            distinct[c] += census::sameDistinct[k][c];
+        }
+    }
+    std::fprintf(stderr, "AE_ACT_CENSUS same total memo=%llu i=%llu ii=%llu iii=%llu nested=%llu "
+                 "(distinct memo=%llu i=%llu ii=%llu iii=%llu) carry_merges=%llu carry_reads=%llu "
+                 "carry_distinct=%zu\n",
+                 (unsigned long long)total[census::Memo], (unsigned long long)total[census::I],
+                 (unsigned long long)total[census::II], (unsigned long long)total[census::III],
+                 (unsigned long long)total[census::Nested],
+                 (unsigned long long)distinct[census::Memo], (unsigned long long)distinct[census::I],
+                 (unsigned long long)distinct[census::II], (unsigned long long)distinct[census::III],
+                 (unsigned long long)census::carryMerges, (unsigned long long)census::carryReads,
+                 census::carryDistinct.size());
+    std::fprintf(stderr, "AE_ACT_CENSUS ret_older call_covered=%llu call_computed=%llu other=%llu "
+                 "same_context(ret recomputed=%llu kept=%llu) other_context(ret recomputed=%llu kept=%llu)\n",
+                 (unsigned long long)census::retOlderCallCovered,
+                 (unsigned long long)census::retOlderCallComputed,
+                 (unsigned long long)census::retOlderOther,
+                 (unsigned long long)census::retSameRecomputed,
+                 (unsigned long long)census::retSameKept,
+                 (unsigned long long)census::retForeignRecomputed,
+                 (unsigned long long)census::retForeignKept);
+    for (int o = 0; o < census::OutKinds; ++o)
+    {
+        std::string line = std::string("AE_ACT_CENSUS outside kind=") + census::outName[o];
+        for (int c = 0; c < census::OutClasses; ++c)
+            line += std::string(" ") + census::outClassName[c] + "=" +
+                    std::to_string(census::out[o][c]);
+        std::fprintf(stderr, "%s\n", line.c_str());
     }
 }
 
@@ -792,4 +1218,149 @@ void AbstractInterpretation::preparePreSchedule()
     std::fprintf(stderr, "AE_PRE_SCHEDULE lists=%llu components=%llu edges=%llu longest_sum=%llu seconds=%.3f\n",
                  (unsigned long long)lists, (unsigned long long)components,
                  (unsigned long long)edges, (unsigned long long)depth, seconds);
+}
+
+std::string AbstractInterpretation::preVarName(NodeID id) const
+{
+    const auto found = preVarNames_.find(id);
+    return found != preVarNames_.end() ? found->second : std::to_string(id);
+}
+
+std::string AbstractInterpretation::preObjectName(NodeID id) const
+{
+    if (const auto* field = SVFUtil::dyn_cast<GepObjVar>(svfir->getSVFVar(id)))
+        return "f" + preVarName(field->getBaseNode()) + "." +
+               std::to_string(field->getConstantFieldIdx());
+    return "o" + preVarName(id);
+}
+
+void AbstractInterpretation::preDigestNode(const ICFGNode*, std::vector<std::string>&) const {}
+
+void AbstractInterpretation::preDigest()
+{
+    if (!std::getenv("AE_PRE_DIGEST"))
+        return;
+    const auto fnv = [](std::uint64_t hash, const std::string& text)
+    {
+        for (unsigned char c : text)
+            hash = (hash ^ c) * 1099511628211ULL;
+        return (hash ^ 0xff) * 1099511628211ULL;
+    };
+    const auto addresses = [&](const SVF::AddressSet& set)
+    {
+        if (set.isBottom())
+            return std::string("A_bot");
+        if (set.isTop())
+            return std::string("A_top");
+        std::vector<std::string> names;
+        for (SVF::Location location : set)
+            names.push_back(location.isNull() ? "null" : preObjectName(location.id()));
+        std::sort(names.begin(), names.end());
+        std::string out = set.isObjectTop() ? "A_objtop" : set.isRawTop() ? "A_rawtop" : "A";
+        out += set.hasUnknownObject() ? "?" : "";
+        for (const std::string& name : names)
+            out += " " + name;
+        return out;
+    };
+    // Rank variables and nodes inside their function; field objects are
+    // named through their base, and functions by name.
+    {
+        Map<std::string, std::uint32_t> varRank, nodeRank;
+        std::vector<NodeID> varIds;
+        for (const auto& [id, var] : *svfir)
+            if (!SVFUtil::isa<GepObjVar>(var))
+                varIds.push_back(id);
+        std::sort(varIds.begin(), varIds.end());
+        for (NodeID id : varIds)
+        {
+            const SVFVar* var = svfir->getSVFVar(id);
+            if (const auto* function = SVFUtil::dyn_cast<FunObjVar>(var))
+                preVarNames_[id] = "F" + function->getName();
+            else if (const FunObjVar* function = var->getFunction())
+                preVarNames_[id] = function->getName() + "#" +
+                                   std::to_string(varRank[function->getName()]++);
+        }
+        std::vector<NodeID> nodeIds;
+        for (const auto& [id, node] : *icfg)
+            nodeIds.push_back(id);
+        std::sort(nodeIds.begin(), nodeIds.end());
+        for (NodeID id : nodeIds)
+        {
+            const ICFGNode* node = icfg->getICFGNode(id);
+            preNodeNames_[id] = node->getFun()
+                                ? node->getFun()->getName() + "#" +
+                                std::to_string(nodeRank[node->getFun()->getName()]++)
+                                : std::to_string(id);
+        }
+    }
+    std::unique_ptr<std::ofstream> file;
+    if (const char* path = std::getenv("AE_PRE_DIGEST_FILE"))
+        file = std::make_unique<std::ofstream>(path);
+    std::uint64_t total = 1469598103934665603ULL;
+    std::size_t nodes = 0, entries = 0;
+    std::vector<std::tuple<std::string, std::uint64_t, std::string>> records;
+    for (const auto& [id, node] : *icfg)
+    {
+        std::vector<std::string> lines;
+        const auto found = std::as_const(abstractTrace_).find(node);
+        if (found != abstractTrace_.end())
+        {
+            const State& state = found->second;
+            if (state.isBottomDomain())
+                lines.push_back("S_bottom");
+            else
+                for (SVF::Variable variable : state.initializedVariables())
+                {
+                    const std::string name = variable.role() == SVF::Variable::Role::ObjectContent
+                                             ? "c" + preObjectName(variable.id())
+                                             : "v" + preVarName(variable.id());
+                    const auto facets = state.coordinateInitialization(variable);
+                    lines.push_back(name + " " + state.interval(variable).toString() + " " +
+                                    addresses(state.addressSet(variable)) + " i" +
+                                    std::to_string(static_cast<int>(facets.numeric)) +
+                                    std::to_string(static_cast<int>(facets.address)));
+                }
+        }
+        const auto defined = std::as_const(definedValues_).find(node);
+        if (defined != definedValues_.end())
+        {
+            std::ostringstream out;
+            out << "D";
+            std::vector<std::string> names;
+            for (NodeID var : defined->second)
+                names.push_back(preVarName(var));
+            std::sort(names.begin(), names.end());
+            for (const std::string& name : names)
+                out << " " << name;
+            lines.push_back(out.str());
+        }
+        preDigestNode(node, lines);
+        if (lines.empty())
+            continue;
+        std::sort(lines.begin(), lines.end());
+        std::uint64_t hash = 1469598103934665603ULL;
+        for (const std::string& line : lines)
+            hash = fnv(hash, line);
+        ++nodes;
+        entries += lines.size();
+        std::string text;
+        if (file && std::getenv("AE_PRE_DIGEST_LINES"))
+        {
+            std::string info = node->toString();
+            std::replace(info.begin(), info.end(), '\n', ' ');
+            text += "  N " + std::to_string(id) + " " + info.substr(0, 160) + "\n";
+            for (const std::string& line : lines)
+                text += "  " + line + "\n";
+        }
+        records.emplace_back(preNodeNames_.at(id), hash, std::move(text));
+    }
+    std::sort(records.begin(), records.end());
+    for (const auto& [name, hash, text] : records)
+    {
+        total = fnv(total, name + ":" + std::to_string(hash));
+        if (file)
+            *file << name << " " << std::hex << hash << std::dec << "\n" << text;
+    }
+    std::fprintf(stderr, "AE_PRE_DIGEST total=%016llx nodes=%zu entries=%zu\n",
+                 (unsigned long long)total, nodes, entries);
 }
