@@ -642,6 +642,10 @@ std::uint64_t activations = 0, skippedRecursive = 0, retired = 0, memoPut = 0,
 std::uint64_t outsidePut = 0, outsideLive = 0, outsideNoState = 0, outsideNoRetired = 0,
               outsideMismatch = 0, outsideRetSite = 0;
 std::uint64_t sizeFallback = 0; // K exception: size reads from a retired table
+std::uint64_t hitRefused = 0;   // P1: hits turned into misses
+std::uint64_t refusedAfterEmptyRun = 0, emptyRuns = 0;
+std::uint64_t hitCandidates = 0, forcedRefusals = 0; // AE_ACT_EMPTY_REFUSE_EVERY
+std::unordered_map<NodeID, bool> lastRunEmpty; // the last run never reached the head
 } // namespace act
 
 bool AbstractInterpretation::actEmptyOn()
@@ -738,7 +742,61 @@ void AbstractInterpretation::actHandled(const ICFGNode* node)
 void AbstractInterpretation::actRan(const ICFGNode* head)
 {
     if (act::on && !act::stack.empty())
+    {
         act::lastRun[head->getId()] = act::stack.back();
+        const bool empty = head->getId() >= act::handledBy.size() ||
+                           act::handledBy[head->getId()] != act::stack.back();
+        act::lastRunEmpty[head->getId()] = empty;
+        act::emptyRuns += empty;
+    }
+}
+
+bool AbstractInterpretation::actHitUsable(const ICFGWTOComp* comp, const ICFGNode* head)
+{
+    if (!act::on || act::stack.empty())
+        return true;
+    const auto run = act::lastRun.find(head->getId());
+    const std::uint64_t memoRun = run == act::lastRun.end() ? 0 : run->second;
+    std::vector<const ICFGNode*> nodes;
+    collectNodes(comp, nodes);
+    // AE_ACT_EMPTY_REFUSE_EVERY=<n> (test): refuse every n-th hit, so fixtures
+    // exercise the refusal path. A natural refusal needs a run that misses
+    // without reaching a node an earlier run reached, which small programs
+    // rarely produce because a callee's entry joins every live call site.
+    static const unsigned long refuseEvery = []
+    {
+        const char* text = std::getenv("AE_ACT_EMPTY_REFUSE_EVERY");
+        return text ? std::strtoul(text, nullptr, 10) : 0UL;
+    }();
+    if (refuseEvery && ++act::hitCandidates % refuseEvery == 0)
+    {
+        ++act::hitRefused;
+        ++act::forcedRefusals;
+        return false;
+    }
+    for (const ICFGNode* node : nodes)
+    {
+        if (hasAbsState(node))
+            continue;
+        const auto found = actRetired_.find(node);
+        // Only top-level components of a body are memoized, so every table of
+        // a component node comes from a run of that component, and a producer
+        // other than the memo run is an earlier run: the memo run never
+        // reached the node. Put-back cannot reproduce that, so recompute.
+        if (found != actRetired_.end() && found->second.producer != memoRun)
+        {
+            ++act::hitRefused;
+            const bool afterEmpty = act::lastRunEmpty[head->getId()];
+            act::refusedAfterEmptyRun += afterEmpty;
+            if (act::hitRefused <= 10 && std::getenv("AE_ACT_EMPTY_VERBOSE"))
+                std::fprintf(stderr, "AE_ACT_EMPTY_REFUSED head=%u node=%u producer=%llu memo_run=%llu act=%llu last_run_empty=%d fun=%s\n",
+                             head->getId(), node->getId(), (unsigned long long)found->second.producer,
+                             (unsigned long long)memoRun, (unsigned long long)act::stack.back(), afterEmpty ? 1 : 0,
+                             head->getFun() ? head->getFun()->getName().c_str() : "?");
+            return false;
+        }
+    }
+    return true;
 }
 
 void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
@@ -764,15 +822,14 @@ void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
         if (found == actRetired_.end())
             continue;
         // P1 (Room #1763): only states of the run the memo entry describes.
+        // actHitUsable turned every other hit into a miss (Room #1893).
         if (found->second.producer != memoRun)
         {
             ++act::memoMismatch;
-            if (act::memoMismatch <= 10 && std::getenv("AE_ACT_EMPTY_VERBOSE"))
-                std::fprintf(stderr, "AE_ACT_EMPTY_MISMATCH head=%u node=%u producer=%llu memo_run=%llu\n",
-                             head->getId(), node->getId(),
-                             (unsigned long long)found->second.producer,
-                             (unsigned long long)memoRun);
-            continue;
+            std::fprintf(stderr, "AE_ACT_EMPTY: refused put-back on a hit (head=%u node=%u producer=%llu memo_run=%llu)\n",
+                         head->getId(), node->getId(), (unsigned long long)found->second.producer,
+                         (unsigned long long)memoRun);
+            std::abort();
         }
         actPut(node, found->second);
         actRetired_.erase(found);
@@ -882,6 +939,10 @@ void AbstractInterpretation::actFinish()
         }
     actRetired_.clear();
     std::fprintf(stderr, "AE_ACT_EMPTY_SIZE retired_reads=%llu\n", (unsigned long long)act::sizeFallback);
+    std::fprintf(stderr, "AE_ACT_EMPTY_P1 hits_refused=%llu forced=%llu after_empty_run=%llu empty_runs=%llu covered_refusals=%llu\n",
+                 (unsigned long long)act::hitRefused, (unsigned long long)act::forcedRefusals,
+                 (unsigned long long)act::refusedAfterEmptyRun, (unsigned long long)act::emptyRuns,
+                 (unsigned long long)act::memoMismatch);
     std::fprintf(stderr, "AE_ACT_EMPTY_OUTSIDE put=%llu live=%llu no_state=%llu no_retired=%llu "
                  "no_value=%llu call_ret_site_outside=%llu\n",
                  (unsigned long long)act::outsidePut, (unsigned long long)act::outsideLive,

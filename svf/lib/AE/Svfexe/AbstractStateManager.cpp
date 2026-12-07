@@ -353,9 +353,13 @@ AbstractInterpretation::getAllocaInstByteSize(const AddrStmt* address)
     };
     for (const SVFVar* value : address->getArrSize())
     {
-        SVF::Interval size = getInterval(value, node);
+        // K exception: the retired value is read before getInterval, whose
+        // default fill would install Top at the definition node.
+        SVF::Interval size;
         if (actRetiredInterval(value, size))
             actNoteSizeFallback();
+        else
+            size = getInterval(value, node);
         const u64_t lb = size.isBottom() ? 0 : static_cast<u64_t>(std::clamp<s64_t>(
                 finiteEndpoint(size.lower(), 0), 0, Options::MaxFieldLimit()));
         const u64_t ub = size.isBottom() ? Options::MaxFieldLimit() :

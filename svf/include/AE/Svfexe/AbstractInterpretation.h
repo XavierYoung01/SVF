@@ -663,6 +663,9 @@ protected:
     static void actHandled(const ICFGNode* node);
     static void actRan(const ICFGNode* head);
     void actCovered(const ICFGWTOComp* comp);
+    /// P1 (Room #1763, #1882): a hit is usable only if every node it would
+    /// put back holds the run the memo entry describes; otherwise it is a miss.
+    bool actHitUsable(const ICFGWTOComp* comp, const ICFGNode* head);
     /// Values a node writes at another node's table (a ret writes the call
     /// result at its call node): the part of the W set outside the node.
     static void actOutsideWrites(const ICFGNode* node,
