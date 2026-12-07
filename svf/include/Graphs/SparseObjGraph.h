@@ -91,14 +91,16 @@ public:
 
     /// For a route edge whose bases may have passed a conditional branch
     /// without stopping: the bases that also arrive on a path with no passed
-    /// branch (direct), and, per ICFG predecessor of the edge's target, the
-    /// bases that arrive through it after passing one. A passed base counts at
-    /// the target only if it is direct or one of its arrival predecessors is
-    /// live there, which is what v2.2's stop at the branch gave (review.md J1).
+    /// branch (direct), and, per branch edge passed, the bases that arrive
+    /// after passing it. A segment passes at most one branch; a walk that
+    /// passed one stops every base at the next branch, as v2.2 does. A passed
+    /// base counts at the target only if it is direct or one of its passed
+    /// edges is feasible at its branch, which is the test v2.2 applies to the
+    /// route leaving that branch (review.md J1).
     struct Arrivals
     {
         NodeBS direct;
-        Map<const ICFGNode*, NodeBS> passed;
+        Map<const IntraCFGEdge*, NodeBS> passed;
     };
     /// nullptr when no base of the edge passed a branch.
     const Arrivals* getArrivals(const Edge* edge) const;
@@ -136,7 +138,7 @@ private:
     /// through predecessor `from`, after passing a branch iff `passed`.
     void noteArrival(const NodeBS& bases, const ICFGNode* source,
                      const ICFGNode* target, const IntraCFGEdge* branch,
-                     const ICFGNode* from, bool passed);
+                     const IntraCFGEdge* passedEdge);
     /// Record that `bases` travel from source (via branch, if non-null) to
     /// target. Labels accumulate in routeLabels and become edges in finalize.
     void addRoute(const NodeBS& bases, const ICFGNode* source,

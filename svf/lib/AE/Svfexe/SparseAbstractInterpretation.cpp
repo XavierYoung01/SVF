@@ -252,30 +252,18 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
                      *svfir, SparseRoutesOption());
 }
 
-bool FullSparseAbstractInterpretation::isArmLive(const ICFGNode* from,
-        const ICFGNode* to)
+bool FullSparseAbstractInterpretation::isArmLive(const IntraCFGEdge* passed)
 {
-    if (!hasAbsState(from))
+    // The test the merge applies to a route leaving this branch on this edge.
+    const ICFGNode* branch = passed->getSrcNode();
+    if (!hasAbsState(branch))
         return false;
-    for (const ICFGEdge* edge : from->getOutEdges())
-    {
-        if (edge->getDstNode() != to)
-            continue;
-        const auto* intra = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
-        if (!intra)
-            continue;
-        if (!intra->getCondition())
-            return !state(from).isBottom();
-        // The same test as the base merge: a feasible edge whose refined
-        // incoming state is not bottom.
-        if (!isBranchEdgeFeasibleAt(intra, from))
-            continue;
-        State incoming = state(from);
-        collectBranchRefinement(intra, incoming);
-        if (!incoming.isBottom())
-            return true;
-    }
-    return false;
+    if (!passed->getCondition())
+        return !state(branch).isBottom();
+    if (!isBranchEdgeFeasibleAt(passed, branch))
+        return false;
+    State refined = state(branch);
+    return collectBranchRefinement(passed, refined);
 }
 
 FullSparseAbstractInterpretation::~FullSparseAbstractInterpretation() = default;
@@ -369,7 +357,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     std::vector<std::uint32_t> boundIds;
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
-    Map<const ICFGNode*, bool> armLive;
+    Map<const IntraCFGEdge*, bool> armLive;
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
@@ -391,21 +379,21 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             values = &*refined;
         }
         // J1: a base that reached this node only by passing a branch counts
-        // only if an ICFG arm it arrived through is live.
+        // only if one of the branch edges it passed is feasible there.
         NodeBS dropped;
         if (const auto* arrivals = objRoutes_->getArrivals(edge))
         {
             NodeBS live;
-            for (const auto& [from, bases] : arrivals->passed)
+            for (const auto& [passed, bases] : arrivals->passed)
             {
                 NodeBS pending = bases;
                 pending.intersectWithComplement(arrivals->direct);
                 if (pending.empty())
                     continue;
                 dropped |= pending;
-                auto known = armLive.find(from);
+                auto known = armLive.find(passed);
                 if (known == armLive.end())
-                    known = armLive.emplace(from, isArmLive(from, node)).first;
+                    known = armLive.emplace(passed, isArmLive(passed)).first;
                 if (known->second)
                     live |= pending;
             }

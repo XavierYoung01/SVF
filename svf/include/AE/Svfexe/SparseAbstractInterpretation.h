@@ -81,9 +81,9 @@ public:
     ~FullSparseAbstractInterpretation() override;
 protected:
     bool mergeStatesFromPredecessors(const ICFGNode* node) override;
-    /// -ae-sparse-routes (J1): whether the ICFG arm from `from` into `to` is
-    /// live, i.e. `from` has a state and the edge's flow is not bottom.
-    bool isArmLive(const ICFGNode* from, const ICFGNode* to);
+    /// -ae-sparse-routes (J1): whether a route leaving the passed edge's
+    /// branch on that edge would count, by the merge's own branch test.
+    bool isArmLive(const IntraCFGEdge* passed);
     std::optional<ComponentInput> probeComponentInput(const ICFGNode*) override;
     void installComponentInput(const ICFGNode*, ComponentInput) override;
     State propagatedState(const State& source) const override;
