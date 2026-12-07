@@ -451,8 +451,8 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         const SVF::AddressSet& objAddrs,
         const SVF::Interval& offset)
 {
-    (void)node;
-    if (!gepAddrs.isFinite() || !objAddrs.isFinite() || objAddrs.isBottom())
+    if (!gepAddrs.isFinite() || (!RelationalOptions::JoinGepOffsets() &&
+                                (!objAddrs.isFinite() || objAddrs.isBottom())))
         return;
 
     auto& ae = analysis();
@@ -463,6 +463,12 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
                 gepTargets_.push_back(target);
     if (gepTargets_.empty())
         return;
+
+    if (RelationalOptions::JoinGepOffsets())
+    {
+        joinGepOffsets(node, objAddrs, offset);
+        return;
+    }
 
     bool filled = false;
     bool assignedBaseOffset = false;
@@ -505,6 +511,88 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
                 filled = true;
             }
         }
+    }
+}
+
+Interval BufOverflowDetector::getGepObjOffsetFromBase(const GepObjVar* obj) const
+{
+    const auto offset = gepObjOffsetFromBase.find(obj);
+    if (offset != gepObjOffsetFromBase.end())
+        return offset->second;
+    if (RelationalOptions::JoinGepOffsets())
+        return Interval::top();
+    assert(false && "GepObjVar not found in gepObjOffsetFromBase");
+    abort();
+}
+
+void BufOverflowDetector::joinGepOffsets(const ICFGNode* node,
+        const SVF::AddressSet& sources, const Interval& offset)
+{
+    // A field object identifies an allocation base and a summarized field.
+    // Several actual offsets for that base can map to the same field.
+    Map<const BaseObjVar*, Interval> contributions;
+    Set<const GepObjVar*> sourceFields;
+    bool unknownSource = !sources.isFinite() || sources.isBottom() || offset.isBottom();
+    if (!unknownSource)
+        for (Location location : sources)
+        {
+            const auto* object = analysis().objectAt(location);
+            if (!object)
+            {
+                unknownSource = true;
+                continue;
+            }
+            if (const auto* field = SVFUtil::dyn_cast<GepObjVar>(object))
+            {
+                sourceFields.insert(field);
+                auto entry = contributions.try_emplace(field->getBaseObj(), Interval::bottom()).first;
+                entry->second.joinWith(add(getGepObjOffsetFromBase(field), offset));
+            }
+            else if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(object);
+                     base && !base->isBlackHoleObj())
+            {
+                auto entry = contributions.try_emplace(base, Interval::bottom()).first;
+                entry->second.joinWith(offset);
+            }
+            else
+                unknownSource = true;
+        }
+
+    // Read every source before writing any target. A summary slot can be
+    // both an input and an output of the same GEP.
+    for (const auto* target : gepTargets_)
+    {
+        const auto contribution = contributions.find(target->getBaseObj());
+        const Interval next = unknownSource || contribution == contributions.end()
+                              ? Interval::top() : contribution->second;
+        const auto& oldOffsets = std::as_const(gepObjOffsetFromBase);
+        const auto entry = oldOffsets.find(target);
+        if (entry == oldOffsets.end())
+        {
+            gepObjOffsetFromBase.try_emplace(target, next);
+            continue;
+        }
+        if (next.isSubsetOf(entry->second))
+            continue;
+
+        Interval joined = entry->second;
+        joined.joinWith(next);
+        auto& growth = gepOffsetGrowth[target];
+        const bool selfFeeding = sourceFields.count(target) != 0;
+        if (selfFeeding || growth >= Options::WidenDelay())
+        {
+            Interval widened = entry->second;
+            widened.widenWith(joined);
+            joined = std::move(widened);
+        }
+        else
+            ++growth;
+        if (std::getenv("AE_GEP_OFFSET_TRACE"))
+            SVFUtil::errs() << "AE_GEP_OFFSET_JOIN\t" << node->getId() << '\t'
+                            << target->getId() << '\t' << selfFeeding << '\t'
+                            << entry->second.toString() << '\t' << next.toString() << '\t'
+                            << joined.toString() << '\n';
+        gepObjOffsetFromBase.insert_or_assign(target, std::move(joined));
     }
 }
 

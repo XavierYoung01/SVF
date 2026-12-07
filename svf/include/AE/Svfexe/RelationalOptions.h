@@ -31,6 +31,7 @@ struct RelationalOptions
     static const Option<bool> LibcValueModels;
     static const Option<bool> NullableExternalReturns;
     static const Option<bool> SearchInteriorReturns;
+    static const Option<bool> JoinGepOffsets;
     static const Option<bool> HostedArgv;
     static const Option<bool> GetoptBounds;
     /// Check every strlen read, then apply the capacity bound on proved reads.

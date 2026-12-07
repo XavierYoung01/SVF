@@ -34,6 +34,8 @@ const Option<bool> RelationalOptions::NullableExternalReturns(
 const Option<bool> RelationalOptions::SearchInteriorReturns(
     "ae-search-interior-returns",
     "Allow unknown interior addresses in library search and tokenizer returns", true);
+const Option<bool> RelationalOptions::JoinGepOffsets(
+    "ae-join-gep-offsets", "Join detector offsets for each GEP field object", true);
 const Option<bool> RelationalOptions::HostedArgv(
     "ae-hosted-argv", "Model the hosted main argument vector and its extent", false);
 const Option<bool> RelationalOptions::GetoptBounds(
