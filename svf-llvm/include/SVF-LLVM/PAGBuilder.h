@@ -54,6 +54,7 @@ private:
     PAG* pag;
     const SVFBasicBlock* curBB;	///< Current basic block during PAG construction when visiting the module
     const Value* curVal;	///< Current Value during PAG construction when visiting the module
+    bool storeAtReturn = false; ///< place the next statement at the call's return node
 
 
     /// Zero-based indices through nested structs, arrays or fixed vector lanes.

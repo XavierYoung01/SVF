@@ -51,6 +51,7 @@ struct ExternalArgWrite
         Whole,            ///< every cell of the objects the argument points to
         Bounded,          ///< bytes [offset, offset + size * count) of those objects
         Nested,           ///< every object reachable from the argument (Andersen closure)
+        AliasOut,         ///< a pointer slot set to the interior of argument `size`
         ExemptAnnotation, ///< an ExtAPI annotation models the write
         ExemptReadOnly,   ///< LLVM readonly/readnone/byval parameter
         ExemptList,       ///< reviewed read-only or separately modelled function
@@ -58,7 +59,16 @@ struct ExternalArgWrite
     u32_t arg = 0;
     Rule rule = Whole;
     s32_t size = -1;  ///< argument holding the byte size (Bounded)
-    s32_t count = -1; ///< argument holding an element count (fread)
+    s32_t count = -1; ///< argument holding an element count (fread); AliasOut flags
+    enum AliasFlags : s32_t { MayBeNew = 1, MayBeNull = 2, Self = 4, WritesSource = 8 };
+    s32_t aliasFlags() const
+    {
+        return rule == AliasOut && count > 0 ? count : 0;
+    }
+    bool writesSlotPointees() const
+    {
+        return (aliasFlags() & WritesSource) && (aliasFlags() & Self);
+    }
 };
 
 class ExtAPI
@@ -146,6 +156,8 @@ public:
         readOnlyArgs[call] = mask;
     }
     static std::string externalBaseName(const std::string& name);
+    /// The pointer return may be a new object unknown to the program (realpath).
+    bool returnsUnknownObject(const FunObjVar* callee);
 
 private:
     // Set the annotation of (F)

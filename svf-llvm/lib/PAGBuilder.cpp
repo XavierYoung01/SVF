@@ -1370,6 +1370,25 @@ void PAGBuilder::visitCallSite(CallBase* cs)
             readOnlyArgs |= u64_t(1) << i;
     if (readOnlyArgs)
         ExtAPI::getExtAPI()->setReadOnlyArgs(callBlockNode, readOnlyArgs);
+    // An external that sets a pointer slot inside its source argument
+    // (strtol's endptr, Room #2297/#2300): *slot = source, at the return node,
+    // so Andersen and the memory SSA see the alias. The AE widens the slot to
+    // the source's interior there.
+    if (Options::ExtUnmodelledWrites() && callBlockNode->getCalledFunction() &&
+            ExtAPI::getExtAPI()->externalWriteKind(callBlockNode->getCalledFunction()) !=
+            ExtAPI::NoExternalWrite)
+        for (const ExternalArgWrite& write : ExtAPI::getExtAPI()->externalArgWrites(callBlockNode))
+            if (write.rule == ExternalArgWrite::AliasOut && write.size >= 0)
+            {
+                const NodeID source = getValueNode(cs->getArgOperand(write.size));
+                const NodeID slot = getValueNode(cs->getArgOperand(write.arg));
+                if (StoreStmt* edge = pag->addStoreStmt(source, slot, retBlockNode))
+                {
+                    storeAtReturn = true;
+                    setCurrentBBAndValueForPAGEdge(edge);
+                    storeAtReturn = false;
+                }
+            }
 
     if (const auto* call = SVFUtil::dyn_cast<CallInst>(cs))
         addAggregateCallFields(call);
@@ -2508,7 +2527,7 @@ void PAGBuilder::setCurrentBBAndValueForPAGEdge(PAGEdge* edge)
             /// CallPE is placed at FunEntryICFGNode (phi-like merging of actual params)
             icfgNode = const_cast<FunEntryICFGNode*>(callPE->getFunEntryICFGNode());
         }
-        else if(SVFUtil::isa<RetPE>(edge))
+        else if(SVFUtil::isa<RetPE>(edge) || storeAtReturn)
         {
             icfgNode = llvmMS->getRetICFGNode(SVFUtil::cast<Instruction>(curInst));
         }

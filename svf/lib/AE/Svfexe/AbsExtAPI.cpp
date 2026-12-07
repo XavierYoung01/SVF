@@ -621,12 +621,39 @@ void AbsExtAPI::applyExternalWrites(const CallICFGNode* call)
         case ExternalArgWrite::Nested:
             ae->weakenReachableMemory(arg, call);
             break;
+        case ExternalArgWrite::AliasOut:
+            // The slot itself is set at the return node; getline and strsep
+            // also write the string the slot points to.
+            if (write.writesSlotPointees())
+                ae->weakenSlotPointees(arg, call);
+            break;
         default:
             break;
         }
     }
     for (const std::string& global : ExtAPI::getExtAPI()->externalGlobalWrites(call->getCalledFunction()))
         ae->weakenGlobalObject(global, call);
+}
+
+void AbsExtAPI::applyExternalAliasOutputs(const RetICFGNode* ret)
+{
+    if (!Options::ExtUnmodelledWrites())
+        return;
+    const CallICFGNode* call = ret->getCallICFGNode();
+    const FunObjVar* callee = call->getCalledFunction();
+    ExtAPI* extapi = ExtAPI::getExtAPI();
+    if (!callee || extapi->externalWriteKind(callee) == ExtAPI::NoExternalWrite)
+        return;
+    for (const ExternalArgWrite& write : extapi->externalArgWrites(call))
+        if (write.rule == ExternalArgWrite::AliasOut)
+            ae->storeExternalAlias(call, write.arg, write.size, write.aliasFlags(), ret);
+    const SVFVar* result = ret->getActualRet();
+    if (result && result->isPointer() && extapi->returnsUnknownObject(callee))
+    {
+        AddressSet addresses = ae->getAddressSet(result, ret);
+        addresses.joinWith(ae->blackHoleAddressSet());
+        ae->updateAddressSet(result, addresses, ret);
+    }
 }
 
 void AbsExtAPI::refinePointerReturn(const FunObjVar* fun, AddressSet& addresses) const

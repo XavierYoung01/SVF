@@ -679,9 +679,12 @@ const NodeBS& MRGenerator::externalWriteTargets(const CallICFGNode* cs)
     for (const ExternalArgWrite& write : ExtAPI::getExtAPI()->externalArgWrites(cs))
     {
         if (write.rule != ExternalArgWrite::Whole && write.rule != ExternalArgWrite::Bounded &&
-                write.rule != ExternalArgWrite::Nested)
+                write.rule != ExternalArgWrite::Nested && write.rule != ExternalArgWrite::AliasOut)
             continue;
         const NodeID arg = cs->getArgument(write.arg)->getId();
+        // getline and strsep also write the string their slot points to.
+        const bool nested = write.rule == ExternalArgWrite::Nested ||
+                            write.writesSlotPointees();
         if (pta->containBlackHoleNode(pta->getPts(arg)))
         {
             // The AE writes every cell for an unknown target (Room #2280 R1).
@@ -691,9 +694,11 @@ const NodeBS& MRGenerator::externalWriteTargets(const CallICFGNode* cs)
         for (NodeID id : pta->getPts(arg))
         {
             addObject(id);
-            if (write.rule == ExternalArgWrite::Nested && !pag->isNullOrBlkObj(id))
+            if (nested && !pag->isNullOrBlkObj(id))
             {
                 const NodeBS chain = CollectPtsChain(id);
+                if (chain.test(pag->getBlackHoleNode()))
+                    addAllObjects();
                 for (NodeID reached : chain)
                     addObject(reached);
             }
