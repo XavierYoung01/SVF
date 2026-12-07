@@ -1280,6 +1280,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     if (Options::AESparsity() == AESparsity::Sparse)
         mergedState = input->state;
     CensusKey censusKey;
+    cKeyBegin(comp);
     {
         CensusAt censusAt(head);
         collectComponentScalarInputs(head, input->state);
@@ -1309,6 +1310,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                 collectComponentScalarInputs(node, input->state);
             }
         }
+        cKeyInside_.clear();
         if (ComponentMemoRoutesOption())
             for (const auto* node : visited)
                 if (node != head)

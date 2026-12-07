@@ -537,15 +537,22 @@ void AbstractInterpretation::preCensusRead(const ICFGNode* reader, const ICFGNod
             : census::detector ? census::Detector : census::Value;
     int c = census::Never;
     const std::uint64_t covered = id < census::coveredBy.size() ? census::coveredBy[id] : 0;
+    const auto onStack = [&](std::uint64_t which)
+    {
+        return std::any_of(census::stack.begin(), census::stack.end(),
+                           [&](const census::Act& a) { return a.id == which; });
+    };
     if (covered > by && covered > act.id)
         c = census::Memo_;
+    // A memo hit of an activation on the stack put the node back: its state
+    // belongs to that activation.
+    else if (covered > by && onStack(covered))
+        c = census::Ancestor;
     else if (by > act.id)
         c = std::find(act.children.begin(), act.children.end(), by) != act.children.end()
             ? census::Child : census::Deeper;
     else if (by)
-        c = std::any_of(census::stack.begin(), census::stack.end(),
-                        [&](const census::Act& a) { return a.id == by; })
-            ? census::Ancestor : census::Older;
+        c = onStack(by) ? census::Ancestor : census::Older;
     ++census::out[o][c];
     const ICFGNode* site = census::via;
     if (!site && (kind == CensusRead::Flow || kind == CensusRead::Route) &&
@@ -565,7 +572,8 @@ void AbstractInterpretation::preCensusRead(const ICFGNode* reader, const ICFGNod
     // A return site's state and routes come from the callee activation that
     // this call site ran; anything else in the caller's body from another
     // function is a direct route past the callee entry.
-    if ((o == census::Ret || o == census::Route) && SVFUtil::isa<RetICFGNode>(reader))
+    if ((o == census::Ret || o == census::Route || o == census::Value || o == census::Key) &&
+            SVFUtil::isa<RetICFGNode>(reader))
     {
         const NodeID call = SVFUtil::cast<RetICFGNode>(reader)->getCallICFGNode()->getId();
         const bool same = by && by < census::actContext.size() &&
@@ -980,6 +988,22 @@ bool AbstractInterpretation::entryJoins(const ICFGNode* entry, const ICFGNode* c
     if (context.empty() || !context.back() || isRecursiveFun(entry->getFun()))
         return true;
     return callSite == context.back();
+}
+
+void AbstractInterpretation::cKeyBegin(const ICFGWTOComp* comp)
+{
+    cKeyInside_.clear();
+    if (!entryCallerOnly() || SVFUtil::isa<ICFGSingletonWTO>(comp))
+        return;
+    std::vector<const ICFGNode*> nodes;
+    collectNodes(comp, nodes);
+    cKeyInside_.insert(nodes.begin(), nodes.end());
+}
+
+bool AbstractInterpretation::cKeySkipsCalleeOutput(const ICFGNode* node) const
+{
+    const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node);
+    return ret && cKeyInside_.count(ret->getCallICFGNode());
 }
 
 bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const ICFGNode* head)

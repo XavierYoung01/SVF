@@ -327,6 +327,8 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
         else if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(statement))
             for (u32_t index = 0; index < multi->getOpVarNum(); ++index)
                 copyValue(multi->getOpVar(index));
+        else if (SVFUtil::isa<RetPE>(statement) && cKeySkipsCalleeOutput(node))
+            ; // C: produced by the component's own call
         else
             copyValue(statement->getSrcNode());
 
@@ -590,6 +592,12 @@ void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNod
         const auto* source = edge->getSrcNode()->getICFGNode();
         if (inside.count(source) || inputs.count(source->getId()) || !hasAbsState(source))
             continue;
+        // C: a callee output at a return site whose call is in the component
+        // comes from the component's own run.
+        if (entryCallerOnly() && source->getFun() != node->getFun())
+            if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+                if (inside.count(ret->getCallICFGNode()))
+                    continue;
         auto sourceState = state(source);
         collectComponentScalarInputs(source, sourceState);
         const auto support = std::as_const(memoryDefinitionSupport_).find(source);

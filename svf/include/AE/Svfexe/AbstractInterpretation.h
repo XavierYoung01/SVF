@@ -624,6 +624,12 @@ protected:
     ComponentContext& callContext();
     /// Option C: each function's last activation context (sequential runs).
     Map<const FunObjVar*, ComponentContext> lastActivationContext_;
+    /// Option C: the nodes of the component whose memo key is being collected.
+    /// A return site whose call is among them reads the callee output that the
+    /// component's own run produces, so its key leaves that output out.
+    Set<const ICFGNode*> cKeyInside_;
+    void cKeyBegin(const ICFGWTOComp* comp);
+    bool cKeySkipsCalleeOutput(const ICFGNode* node) const;
     struct ContextScope
     {
         ComponentContext local;
