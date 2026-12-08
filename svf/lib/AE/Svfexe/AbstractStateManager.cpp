@@ -833,8 +833,31 @@ bool AbstractInterpretation::observeUnroutedRead(const ObjVar& object, bool addr
     return RelationalOptions::UnroutedLoads();
 }
 
+bool AbstractInterpretation::externalGlobalObject(const ObjVar& object) const
+{
+    const BaseObjVar* base = svfir->getBaseObject(object.getId());
+    return base && ExtAPI::getExtAPI()->isExternalGlobal(base->getId());
+}
+
+bool AbstractInterpretation::observeExternalGlobalRead(const ObjVar& object, bool addressFacet,
+        const ICFGNode* node)
+{
+    if (!externalGlobalObject(object))
+        return false;
+    auto& reads = addressFacet ? externalGlobalPointerReads_ : externalGlobalIntegerReads_;
+    reads.emplace(node->getId(), object.getId());
+    return RelationalOptions::ExternalGlobals();
+}
+
 void AbstractInterpretation::reportUnroutedReads() const
 {
+    const auto& globals = ExtAPI::getExtAPI()->externalGlobals();
+    SVFUtil::outs() << "AE_EXTERNAL_GLOBALS flag=" << (RelationalOptions::ExternalGlobals() ? "on" : "off")
+                    << " objects=" << globals.size()
+                    << " integer_reads=" << externalGlobalIntegerReads_.size()
+                    << " pointer_reads=" << externalGlobalPointerReads_.size() << '\n';
+    for (const auto& [object, name] : globals)
+        SVFUtil::outs() << "AE_EXTERNAL_GLOBAL object=" << object << " name=" << name << '\n';
     SVFUtil::outs() << "AE_UNROUTED_LOADS flag=" << (RelationalOptions::UnroutedLoads() ? "on" : "off")
                     << " integer=" << unroutedIntegerReads_.size()
                     << " pointer=" << unroutedPointerReads_.size() << '\n';
@@ -867,6 +890,13 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
     if (reachable && interval.isBottom() &&
             observeUnroutedRead(*var, false, node, denseState))
         return unroutedInterval(boxMemoryCellType(*var));
+    // Room #2773: the library may have rewritten a declaration-only global.
+    if (reachable && observeExternalGlobalRead(*var, false, node))
+    {
+        Interval joined = interval;
+        joined.joinWith(unroutedInterval(boxMemoryCellType(*var)));
+        return joined;
+    }
     return interval;
 }
 
@@ -918,6 +948,8 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
         contents.joinWith(hostedArgvStartupContents());
     if (reachable && contents.isBottom() &&
             observeUnroutedRead(*var, true, node, denseState))
+        return AddressSet::top();
+    if (reachable && observeExternalGlobalRead(*var, true, node))
         return AddressSet::top();
     return contents;
 }
@@ -1196,6 +1228,14 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         const bool hasSlot = denseState.memoryLayout().contains(location);
         if (hasSlot)
             materializeWalkValue(*object, denseState);
+        // Room #2773: join the full value; the slot's own value still joins below.
+        if (observeExternalGlobalRead(*object, pointerResult, node))
+        {
+            if (pointerResult)
+                addresses.joinWith(AddressSet::top());
+            else
+                interval.joinWith(unroutedInterval(accessType));
+        }
         if ((!pointerResult || !hostedArgvAllocation(object)) &&
                 observeUnroutedRead(*object, pointerResult, node, denseState))
         {

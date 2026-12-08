@@ -164,7 +164,7 @@ SVF::Interval RelationalAbstractInterpretation::getInterval(const ValVar* var, c
 SVF::Interval RelationalAbstractInterpretation::getInterval(const ObjVar* var, const ICFGNode* node)
 {
     const SVF::Interval native = Base::getInterval(var, node);
-    if (!var || var->isPointer())
+    if (!var || var->isPointer() || (RelationalOptions::ExternalGlobals() && externalGlobalObject(*var)))
         return native;
     return reduced(adapter_.contentVariable(*var), native, node);
 }
@@ -295,7 +295,8 @@ void RelationalAbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
                     {
                         ++count;
                         only = objectAt(location);
-                        incompatibleLoad |= !only || !SVFIRAdapter::isCompatibleIntegerAccess(*target, *only);
+                        incompatibleLoad |= !only || !SVFIRAdapter::isCompatibleIntegerAccess(*target, *only) ||
+                                            (RelationalOptions::ExternalGlobals() && externalGlobalObject(*only));
                     }
                 if (count == 1 && only && !incompatibleLoad)
                 {

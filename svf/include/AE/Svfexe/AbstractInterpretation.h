@@ -616,6 +616,12 @@ protected:
     }
     bool observeUnroutedRead(const ObjVar&, bool addressFacet, const ICFGNode*, const State&);
     void reportUnroutedReads() const;
+    /// A declaration-only global (library-owned, Room #2773).
+    bool externalGlobalObject(const ObjVar&) const;
+    /// Census of the read; true if the flag joins the full value into it.
+    bool observeExternalGlobalRead(const ObjVar&, bool addressFacet, const ICFGNode*);
+    std::set<std::pair<NodeID, NodeID>> externalGlobalIntegerReads_;
+    std::set<std::pair<NodeID, NodeID>> externalGlobalPointerReads_;
     std::set<std::pair<NodeID, NodeID>> unroutedIntegerReads_;
     std::set<std::pair<NodeID, NodeID>> unroutedPointerReads_;
     bool needsWalkValue(const ObjVar& object, const State& state) const;
