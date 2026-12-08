@@ -409,6 +409,24 @@ bool RelationalAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     return true;
 }
 
+bool RelationalAbstractInterpretation::entryOutputSame(const ICFGNode* entry)
+{
+    bool same = Base::entryOutputSame(entry);
+    std::optional<PackState> now;
+    if (const auto it = packTrace_.find(entry); it != packTrace_.end())
+        now = it->second;
+    auto& snapshot = entryPacks_[entry];
+    bool packsSame = now.has_value() == snapshot.has_value() && (!now || now->size() == snapshot->size());
+    for (std::size_t p = 0; packsSame && now && p < now->size(); ++p)
+        packsSame = (*now)[p].isEquivalentTo((*snapshot)[p]) == CheckResult::True;
+    if (!packsSame)
+    {
+        same = false;
+        snapshot = std::move(now);
+    }
+    return same;
+}
+
 std::optional<AbstractInterpretation::ComponentInput>
 RelationalAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool exact)
 {

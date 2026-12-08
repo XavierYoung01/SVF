@@ -517,6 +517,22 @@ FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool
     return input;
 }
 
+bool FullSparseAbstractInterpretation::entryOutputSame(const ICFGNode* entry)
+{
+    bool same = Base::entryOutputSame(entry);
+    const auto current = std::as_const(memoryDefinitionSupport_).find(entry);
+    std::optional<NodeBS> now;
+    if (current != memoryDefinitionSupport_.end())
+        now = current->second;
+    auto& snapshot = entrySupport_[entry];
+    if (now != snapshot)
+    {
+        same = false;
+        snapshot = std::move(now);
+    }
+    return same;
+}
+
 void FullSparseAbstractInterpretation::installComponentInput(const ICFGNode* node,
                                                             ComponentInput input)
 {

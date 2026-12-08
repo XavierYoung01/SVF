@@ -53,6 +53,13 @@ protected:
     /// probe must not leave pack versions changed.
     std::optional<ComponentInput> probeComponentInput(const ICFGNode* node, bool exact) override;
     void installComponentInput(const ICFGNode* node, ComponentInput input) override;
+    /// The call rule also compares the entry's pack versions; the direct
+    /// probe is not used (it keeps the pack memo inputs).
+    bool entryOutputSame(const ICFGNode* entry) override;
+    bool memoEntryProbeSafe() const override
+    {
+        return false;
+    }
     void skipRecursionWithTop(const CallICFGNode* call) override;
 
 private:
@@ -138,6 +145,8 @@ private:
     std::vector<PackSSA::VersionID> mergeVersions(const ICFGNode* node) const;
     /// Pack inputs of a component head at its last executed visit.
     summary::JournaledMap<std::map<const ICFGNode*, Values>, ValuesEqual> componentPackInputs_{"pack-memo-inputs", 45};
+    /// The call rule's entry snapshots of the pack versions (entryOutputSame).
+    std::map<const ICFGNode*, Values> entryPacks_;
     /// Pack versions a node of a WTO component (by head) reads from another
     /// node, inside the component or outside it; memoization must compare them
     /// as well as the head's own inputs.
