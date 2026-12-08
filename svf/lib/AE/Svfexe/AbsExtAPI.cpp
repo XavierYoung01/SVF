@@ -450,6 +450,21 @@ std::optional<SVF::AddressSet> AbsExtAPI::hostedArgvContents(const LoadStmt* loa
 {
     if (!RelationalOptions::HostedArgv() || !load->getLHSVar()->isPointer())
         return std::nullopt;
+    // Without a hosted argv allocation (one with argc as its array size) no
+    // base can be the argv vector, so the result is nullopt whatever the
+    // base's addresses are. Stop before reading them: the memo key's read list
+    // (NodeScalarReads.h, ModelInput) holds this model's inputs only when that
+    // allocation exists (Room #3289, nlkain).
+    static const bool hasHostedArgv = [this]
+    {
+        for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Addr))
+            if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement);
+                    address && address->isHostedArgv() && !address->getArrSize().empty())
+                return true;
+        return false;
+    }();
+    if (!hasHostedArgv)
+        return std::nullopt;
     const auto* pointer = load->getRHSVar();
     const auto* gep = pointer->getInEdges().size() == 1 ?
                       SVFUtil::dyn_cast<GepStmt>(*pointer->getInEdges().begin()) : nullptr;
