@@ -75,6 +75,9 @@ protected:
     void updateFlowState(const ICFGNode*, State state);
     void collectComponentScalarInputs(const ICFGNode*, State&) override;
     void scatterCycleValues(const State&, const ICFGNode*);
+    /// AE_READ_CHECK: report a read of var that the node's NodeScalarReads
+    /// list (the memo key's source) lacks.
+    void readCheck(const ValVar* var, const ICFGNode* reader) const;
 
 private:
     Map<const ValVar*, std::vector<std::pair<const SVFBasicBlock*, bool>>> nullGuards_;
