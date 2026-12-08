@@ -9,6 +9,12 @@
 // phis of their target block. Function entries and returns also carry every
 // pack as an interface input (PackSSA formal-in/actual-out).
 #include "AE/Svfexe/FullSparseRelationalAbstractInterpretation.h"
+#include "AE/Svfexe/NodeScalarReads.h"
+#include "AE/Svfexe/ReadCheck.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <mutex>
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/DuetPacking.h"
 #include "AE/Svfexe/PublishedPacking.h"
@@ -51,6 +57,16 @@ SVF::OctagonDomain emptyPack()
 }
 
 using namespace SVF;
+
+namespace
+{
+// AE_READ_CHECK for pack versions (Room #3115/#3132/#3135; ReadCheck.h).
+readcheck::Tally packTally("AE_PACK_READ_CHECK");
+struct PackCheckReport
+{
+    ~PackCheckReport() { packTally.print(); }
+} packCheckReport;
+} // namespace
 
 static bool isErrorCall(const CallICFGNode* call)
 {
@@ -880,6 +896,8 @@ void FullSparseRelationalAbstractInterpretation::resetEagerBoxState()
 void FullSparseRelationalAbstractInterpretation::runOnModule()
 {
     const auto start = std::chrono::steady_clock::now();
+    if (readcheck::on())
+        packTally.ran(); // every relational run prints its pack line, with no packs too
     const bool impact = RelationalOptions::usesPublishedPacking() &&
                         RelationalOptions::Packing() == RelationalPackingPolicy::Impact;
     if (RelationalOptions::Integrated())
@@ -1094,6 +1112,8 @@ void FullSparseRelationalAbstractInterpretation::runOnModule()
 
 const OctagonDomain* FullSparseRelationalAbstractInterpretation::value(PackSSA::VersionID version) const
 {
+    if (readcheck::on())
+        packReadCheck(version);
     const auto it = values_.find(version);
     return it == values_.end() ? nullptr : &it->second;
 }
@@ -1235,6 +1255,7 @@ bool FullSparseRelationalAbstractInterpretation::isBranchEdgeFeasibleAt(
 
 bool FullSparseRelationalAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
+    readcheck::MergeScope merging(node);
     if (!Base::mergeStatesFromPredecessors(node))
         return false;
     mergePacks(node);
@@ -1258,6 +1279,7 @@ std::vector<PackSSA::VersionID> FullSparseRelationalAbstractInterpretation::merg
 std::optional<AbstractInterpretation::ComponentInput>
 FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool exact)
 {
+    readcheck::Mute mute; // a probe: its merge result is the key
     // The native probe merges (through mergeStatesFromPredecessors) and then
     // restores its own state; restore the pack versions the merge wrote too.
     Values saved;
@@ -1422,68 +1444,176 @@ bool FullSparseRelationalAbstractInterpretation::componentDefines(const ICFGNode
     return it == componentDefines_.end() || it->second;
 }
 
+std::vector<PackSSA::VersionID>
+FullSparseRelationalAbstractInterpretation::packReadsOf(const std::set<const ICFGNode*>& nodes) const
+{
+    const auto& versions = ssa_->versions();
+
+    auto inside = [&](PackSSA::VersionID v)
+    {
+        const auto& d = versions.at(v);
+        const ICFGNode* at = d.edge ? d.edge->getDstNode() : d.node;
+        return at && nodes.count(at);
+    };
+    std::set<PackSSA::VersionID> reads;
+    auto add = [&](PackSSA::VersionID v)
+    {
+        if (v != PackSSA::InvalidVersion && !inside(v))
+            reads.insert(v);
+    };
+    for (const ICFGNode* n : nodes)
+    {
+        for (const auto& [pack, v] : ssa_->before(n))
+            add(v);
+        for (const ICFGEdge* incoming : n->getInEdges())
+            if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming))
+            {
+                const auto& after = ssa_->after(edge->getSrcNode());
+                for (const auto& [pack, v] : ssa_->edgeDefinitions(edge))
+                {
+                    (void)v;
+                    const auto it = after.find(pack);
+                    if (it != after.end())
+                        add(it->second);
+                }
+            }
+        for (const auto& [pack, v] : ssa_->inputDefinitions(n))
+        {
+            for (const auto& operand : versions.at(v).operands)
+                add(operand.version);
+            const auto sources = interface_.find(v);
+            if (sources != interface_.end())
+                for (const auto& [source, from] : sources->second)
+                    add(source);
+            if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(n))
+            {
+                const auto& after = ssa_->after(ret->getCallICFGNode());
+                const auto it = after.find(pack);
+                if (it != after.end())
+                    add(it->second);
+            }
+            if (SVFUtil::isa<FunEntryICFGNode>(n))
+            {
+                const auto& global = ssa_->after(icfg->getGlobalICFGNode());
+                const auto it = global.find(pack);
+                if (it != global.end())
+                    add(it->second);
+            }
+        }
+    }
+    // A scalar read at another node (getInterval(var, at)) meets var with its
+    // packs there (reduced: readPack reads at's output while at is current_,
+    // else the version before at). A phi reads each operand at its
+    // predecessor, an entry each actual at its call site, and refining a
+    // conditional in-edge or a branch edge a memory route into the node
+    // starts from or passes (collectBranchRefinement) reads the compare's
+    // operands at the branch. Testing a route's branch edge also reads the
+    // edge's guard packs after its branch (the relational
+    // isBranchEdgeFeasibleAt), as an in-edge's does.
+    const auto packsAt = [&](const SVFVar* read, const ICFGNode* at)
+    {
+        const auto* var = SVFUtil::dyn_cast<ValVar>(read);
+        if (!var || !at || var->isPointer() || !adapter_.contains(*var))
+            return;
+        const auto& before = ssa_->before(at);
+        const auto& output = ssa_->outputDefinitions(at);
+        for (const auto pack : rules_.packsOf(adapter_.variable(*var)))
+        {
+            if (const auto it = before.find(pack); it != before.end())
+                add(it->second);
+            if (const auto it = output.find(pack); it != output.end())
+                add(it->second);
+        }
+    };
+    const auto branchReads = [&](const IntraCFGEdge* edge)
+    {
+        forEachBranchEdgeRead(edge, readHooks(), ScalarRead::EdgeCondition,
+                              [&](const SVFVar* read, ScalarRead, const ICFGNode*)
+        {
+            packsAt(read, edge->getSrcNode());
+        });
+    };
+    for (const ICFGNode* n : nodes)
+        for (const SVFStmt* statement : n->getSVFStmts())
+        {
+            if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
+                for (u32_t index = 0; index < phi->getOpVarNum(); ++index)
+                    packsAt(phi->getOpVar(index), phi->getOpICFGNode(index));
+            else if (const auto* callPE = SVFUtil::dyn_cast<CallPE>(statement))
+                for (u32_t index = 0; index < callPE->getOpVarNum(); ++index)
+                    packsAt(callPE->getOpVar(index), callPE->getOpCallICFGNode(index));
+        }
+    for (const ICFGNode* n : nodes)
+    {
+        for (const ICFGEdge* incoming : n->getInEdges())
+            if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming); edge && edge->getCondition())
+                branchReads(edge);
+        std::vector<const IntraCFGEdge*> routeEdges;
+        routeBranchEdges(n, routeEdges);
+        for (const IntraCFGEdge* edge : routeEdges)
+        {
+            branchReads(edge);
+            const auto guards = edgeAssumptions_.find(edge);
+            if (guards == edgeAssumptions_.end())
+                continue;
+            const auto& after = ssa_->after(edge->getSrcNode());
+            for (const auto& [pack, constraint] : guards->second)
+            {
+                (void)constraint;
+                const auto it = after.find(pack);
+                if (it != after.end())
+                    add(it->second);
+            }
+        }
+    }
+    return std::vector<PackSSA::VersionID>(reads.begin(), reads.end());
+}
+
+void FullSparseRelationalAbstractInterpretation::packReadCheck(PackSSA::VersionID version) const
+{
+    if (readcheck::muted > 0 || version == PackSSA::InvalidVersion)
+        return;
+    const ICFGNode* merging = readcheck::mergeNode;
+    const ICFGNode* node = readcheck::readerNode(transferNode());
+    if (!node)
+        return;
+    packTally.read();
+    // The node's own definitions (its outputs, its input phis and interface
+    // versions) and versions a node that already ran in this memo task wrote.
+    const auto& definition = ssa_->versions().at(version);
+    const ICFGNode* at = definition.edge ? definition.edge->getDstNode() : definition.node;
+    if (at == node || readcheck::ranInTask(at))
+        return;
+    static std::mutex listMutex;
+    {
+        std::lock_guard<std::mutex> lock(listMutex);
+        auto allowed = packReadsAt_.find(node);
+        if (allowed == packReadsAt_.end())
+            allowed = packReadsAt_.emplace(node, packReadsOf({node})).first;
+        if (std::binary_search(allowed->second.begin(), allowed->second.end(), version))
+            return;
+    }
+    const bool refused = readcheck::taskRefused();
+    if (!packTally.miss(node->getId(), version, refused))
+        return;
+    const std::string edge = definition.edge ? std::to_string(definition.edge->getSrcNode()->getId()) + "->" +
+                             std::to_string(definition.edge->getDstNode()->getId()) : "-";
+    std::fprintf(stderr, "AE_PACK_READ_MISS node=%u fun=%s merge=%d head=%d version=%u kind=%d def_node=%u "
+                 "def_edge=%s def_fun=%s task=%u refused=%d\n",
+                 node->getId(), node->getFun() ? node->getFun()->getName().c_str() : "-", merging != nullptr,
+                 !merging && readcheck::headNode != nullptr,
+                 static_cast<unsigned>(version), static_cast<int>(definition.kind), at ? at->getId() : 0,
+                 edge.c_str(), at && at->getFun() ? at->getFun()->getName().c_str() : "-",
+                 readcheck::tasks.empty() ? 0 : readcheck::tasks.back().head->getId(), refused ? 1 : 0);
+    readcheck::printPath("AE_PACK_READ_MISS");
+}
+
 const std::vector<PackSSA::VersionID>& FullSparseRelationalAbstractInterpretation::componentReads(const ICFGNode* head)
 {
     const auto found = componentReads_.find(head);
     if (found != componentReads_.end())
         return found->second;
-    const auto& versions = ssa_->versions();
-    auto readsOf = [&](const std::set<const ICFGNode*>& nodes)
-    {
-        auto inside = [&](PackSSA::VersionID v)
-        {
-            const auto& d = versions.at(v);
-            const ICFGNode* at = d.edge ? d.edge->getDstNode() : d.node;
-            return at && nodes.count(at);
-        };
-        std::set<PackSSA::VersionID> reads;
-        auto add = [&](PackSSA::VersionID v)
-        {
-            if (v != PackSSA::InvalidVersion && !inside(v))
-                reads.insert(v);
-        };
-        for (const ICFGNode* n : nodes)
-        {
-            for (const auto& [pack, v] : ssa_->before(n))
-                add(v);
-            for (const ICFGEdge* incoming : n->getInEdges())
-                if (const auto* edge = SVFUtil::dyn_cast<IntraCFGEdge>(incoming))
-                {
-                    const auto& after = ssa_->after(edge->getSrcNode());
-                    for (const auto& [pack, v] : ssa_->edgeDefinitions(edge))
-                    {
-                        (void)v;
-                        const auto it = after.find(pack);
-                        if (it != after.end())
-                            add(it->second);
-                    }
-                }
-            for (const auto& [pack, v] : ssa_->inputDefinitions(n))
-            {
-                for (const auto& operand : versions.at(v).operands)
-                    add(operand.version);
-                const auto sources = interface_.find(v);
-                if (sources != interface_.end())
-                    for (const auto& [source, from] : sources->second)
-                        add(source);
-                if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(n))
-                {
-                    const auto& after = ssa_->after(ret->getCallICFGNode());
-                    const auto it = after.find(pack);
-                    if (it != after.end())
-                        add(it->second);
-                }
-                if (SVFUtil::isa<FunEntryICFGNode>(n))
-                {
-                    const auto& global = ssa_->after(icfg->getGlobalICFGNode());
-                    const auto it = global.find(pack);
-                    if (it != global.end())
-                        add(it->second);
-                }
-            }
-        }
-        return std::vector<PackSSA::VersionID>(reads.begin(), reads.end());
-    };
+    const auto readsOf = [&](const std::set<const ICFGNode*>& nodes) { return packReadsOf(nodes); };
     const auto wto = preAnalysis->getFuncToWTO().find(head->getFun());
     if (wto != preAnalysis->getFuncToWTO().end())
     {
@@ -1529,6 +1659,7 @@ const std::vector<PackSSA::VersionID>& FullSparseRelationalAbstractInterpretatio
 
 void FullSparseRelationalAbstractInterpretation::installComponentInput(const ICFGNode* node, ComponentInput input)
 {
+    readcheck::Mute mute; // an install: its merge result is the key
     Base::installComponentInput(node, std::move(input));
     mergePacks(node);
 }

@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AE/Svfexe/ReadCheck.h"
 #include "AE/Svfexe/PreRuntime.h"
 #include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/CallGraph.h"
@@ -2188,6 +2189,8 @@ void AbstractInterpretation::actCovered(const ICFGWTOComp* comp)
 
 void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const ICFGNode* head, void* current)
 {
+    // A put-back: its reads are not a transfer's (AE_READ_CHECK).
+    readcheck::Mute readCheckMute;
     auto* frame = static_cast<ovl::Frame*>(current);
     ovl::Frame* prev = frame->prev.get();
     if (!prev)

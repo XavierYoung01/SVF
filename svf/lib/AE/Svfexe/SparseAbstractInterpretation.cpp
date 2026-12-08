@@ -22,6 +22,7 @@
 
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
 #include "AE/Svfexe/NodeScalarReads.h"
+#include "AE/Svfexe/ReadCheck.h"
 #include "AE/Svfexe/RelationalOptions.h"
 
 #include "Graphs/SVFG.h"
@@ -46,30 +47,21 @@
 namespace SVF
 {
 
-// AE_READ_CHECK (diagnostic, Room #3045/#3049): each scalar a node's transfer
-// reads must be defined at the node or be on the node's NodeScalarReads list,
-// the list the memo key and preNodeSets are built from; a site actual counts
-// only for the site the entry joins. Reads made while merging predecessors,
-// probing or installing a memo input are not checked (the key holds the
-// merged head state). Prints AE_READ_MISS once per (node, variable) and
-// AE_READ_CHECK totals at exit. One thread.
+// AE_READ_CHECK (diagnostic, Room #3045/#3049; scopes, task rule and line
+// format in ReadCheck.h): each scalar a node's transfer or merge reads must be
+// defined at the node, written earlier in the current memo task, or be on the
+// node's NodeScalarReads list, the list the memo key and preNodeSets are built
+// from; a site actual counts only for the site the entry joins. Reads while
+// probing, collecting or installing a memo input are not checked. Prints
+// AE_READ_MISS once per (node, variable, refused) and the totals at exit,
+// with the misses by kind and the reads across functions (AE_READ_CROSS).
 namespace readcheck
 {
-static bool on()
-{
-    static const bool enabled = std::getenv("AE_READ_CHECK") != nullptr;
-    return enabled;
-}
-static thread_local int muted = 0;
-struct Mute
-{
-    Mute() { ++muted; }
-    ~Mute() { --muted; }
-};
 static std::mutex mutex;
-static std::set<std::pair<NodeID, NodeID>> seen;
+static Tally scalars("AE_READ_CHECK");
 static std::map<std::string, std::size_t> kinds;
-static std::atomic<std::uint64_t> reads{0}, misses{0};
+static std::set<std::pair<NodeID, NodeID>> crossSeen;
+static std::map<std::string, std::size_t> crossKinds;
 static const char* statementName(const SVFStmt* statement)
 {
     static const char* const names[] = {"addr", "copy", "store", "load", "callpe", "retpe", "gep", "phi",
@@ -92,29 +84,56 @@ struct Report
     {
         if (!on())
             return;
-        std::fprintf(stderr, "AE_READ_CHECK reads=%llu misses=%llu distinct=%zu\n",
-                     static_cast<unsigned long long>(reads.load()), static_cast<unsigned long long>(misses.load()),
-                     seen.size());
+        scalars.ran();
+        scalars.print();
         for (const auto& [kind, count] : kinds)
             std::fprintf(stderr, "AE_READ_CHECK_KIND %s distinct=%zu\n", kind.c_str(), count);
+        std::fprintf(stderr, "AE_READ_CROSS_TOTAL distinct=%zu\n", crossSeen.size());
+        for (const auto& [kind, count] : crossKinds)
+            std::fprintf(stderr, "AE_READ_CROSS_KIND %s distinct=%zu\n", kind.c_str(), count);
     }
 };
 static Report report;
 } // namespace readcheck
 
+const SVFVar* SemiSparseAbstractInterpretation::hostedArgvArgc() const
+{
+    if (!RelationalOptions::HostedArgv())
+        return nullptr;
+    static const SVFVar* const argc = [this]() -> const SVFVar*
+    {
+        for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Addr))
+            if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement);
+                    address && address->isHostedArgv() && !address->getArrSize().empty())
+                return address->getArrSize().front();
+        return nullptr;
+    }();
+    return argc;
+}
+
 void SemiSparseAbstractInterpretation::readCheck(const ValVar* var, const ICFGNode* reader) const
 {
     if (!readcheck::on() || readcheck::muted > 0 || !var)
         return;
-    const ICFGNode* node = transferNode();
+    const ICFGNode* merging = readcheck::mergeNode;
+    const ICFGNode* node = readcheck::readerNode(transferNode());
     if (!node)
         return;
-    readcheck::reads.fetch_add(1, std::memory_order_relaxed);
-    if (var->getICFGNode() == node || getICFGNode(var) == node || !adapter_.contains(*var))
+    readcheck::scalars.read();
+    const ICFGNode* stored = getICFGNode(var);
+    if (var->getICFGNode() == node || stored == node || !adapter_.contains(*var))
+        return;
+    // A statement of the node writes it (a RetPE's target is stored at its
+    // call node), or a node that already ran in this memo task stored it.
+    for (const SVFStmt* definition : var->getInEdges())
+        if (definition->getICFGNode() == node)
+            return;
+    if (readcheck::ranInTask(stored))
         return;
     auto* self = const_cast<SemiSparseAbstractInterpretation*>(this);
     bool listed = false;
-    forEachScalarRead(*icfg, node, &AbstractInterpretation::nullComparisonOperand,
+    ScalarRead listedKind = ScalarRead::Operand;
+    forEachScalarRead(*icfg, node, readHooks(),
                       [&](const SVFVar* read, ScalarRead kind, const ICFGNode* site)
     {
         if (listed || read != var)
@@ -124,24 +143,50 @@ void SemiSparseAbstractInterpretation::readCheck(const ValVar* var, const ICFGNo
         if (kind == ScalarRead::AllocationSize && !allocationSizeStateEnabled())
             return;
         listed = true;
+        listedKind = kind;
     });
+    // Reads of a value defined in another function, other than the entry's
+    // activating actuals and the return site's callee output (Writer #3139:
+    // which reads cross activations).
+    const FunObjVar* definedIn = stored->getFun();
+    if (listed && definedIn && node->getFun() && definedIn != node->getFun() &&
+            listedKind != ScalarRead::SiteActual && listedKind != ScalarRead::CalleeOutput)
+    {
+        static const char* const kindNames[] = {"operand", "edge", "site", "callee-output", "store-target",
+                                                "call-argument", "allocation-size", "exit-return", "route",
+                                                "model", "call-target"};
+        std::lock_guard<std::mutex> lock(readcheck::mutex);
+        if (readcheck::crossSeen.emplace(node->getId(), var->getId()).second)
+        {
+            ++readcheck::crossKinds[std::string(kindNames[static_cast<int>(listedKind)]) + " " +
+                                    readcheck::nodeShape(node) + " <- " + definedIn->getName()];
+            std::fprintf(stderr, "AE_READ_CROSS node=%u fun=%s kind=%s var=%u def_node=%u def_fun=%s\n",
+                         node->getId(), node->getFun()->getName().c_str(),
+                         kindNames[static_cast<int>(listedKind)], var->getId(), stored->getId(),
+                         definedIn->getName().c_str());
+        }
+    }
     if (listed)
         return;
-    readcheck::misses.fetch_add(1, std::memory_order_relaxed);
-    const SVFStmt* definition = var->getInEdges().empty() ? nullptr : *var->getInEdges().begin();
-    const std::string shape = readcheck::nodeShape(node);
-    const std::string kind = shape + " <- " + (definition ? readcheck::statementName(definition) : "none") +
-                             (reader == node ? "" : " (reader elsewhere)");
-    std::lock_guard<std::mutex> lock(readcheck::mutex);
-    if (!readcheck::seen.emplace(node->getId(), var->getId()).second)
+    const bool refused = readcheck::taskRefused();
+    if (!readcheck::scalars.miss(node->getId(), var->getId(), refused))
         return;
+    const SVFStmt* definition = var->getInEdges().empty() ? nullptr : *var->getInEdges().begin();
+    const std::string shape = std::string(merging ? "merge:" : readcheck::headNode ? "head:" : "") +
+                              readcheck::nodeShape(node);
+    const std::string kind = shape + " <- " + (definition ? readcheck::statementName(definition) : "none") +
+                             (reader == node ? "" : " (reader elsewhere)") + (refused ? " refused" : "");
+    std::lock_guard<std::mutex> lock(readcheck::mutex);
     ++readcheck::kinds[kind];
     const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
     const FunObjVar* callee = call ? call->getCalledFunction() : nullptr;
-    std::fprintf(stderr, "AE_READ_MISS node=%u fun=%s shape=%s callee=%s var=%u def_node=%u def=%s reader=%u\n",
+    std::fprintf(stderr, "AE_READ_MISS node=%u fun=%s shape=%s callee=%s var=%u def_node=%u def=%s reader=%u "
+                 "task=%u refused=%d\n",
                  node->getId(), node->getFun() ? node->getFun()->getName().c_str() : "-", shape.c_str(),
-                 callee ? callee->getName().c_str() : "-", var->getId(), getICFGNode(var)->getId(),
-                 definition ? readcheck::statementName(definition) : "none", reader ? reader->getId() : 0);
+                 callee ? callee->getName().c_str() : "-", var->getId(), stored->getId(),
+                 definition ? readcheck::statementName(definition) : "none", reader ? reader->getId() : 0,
+                 readcheck::tasks.empty() ? 0 : readcheck::tasks.back().head->getId(), refused ? 1 : 0);
+    readcheck::printPath("AE_READ_MISS");
 }
 
 static const Option<bool> SparseRoutesOption(
@@ -332,7 +377,7 @@ void SemiSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
             writes.set(raw->getId());
     };
     // Reads: the list the memo key is built from (NodeScalarReads.h).
-    forEachScalarRead(*icfg, node, &AbstractInterpretation::nullComparisonOperand,
+    forEachScalarRead(*icfg, node, readHooks(),
                       [&](const SVFVar* operand, ScalarRead kind, const ICFGNode*)
     {
         if (kind == ScalarRead::SiteActual && preEntryCallerSets_)
@@ -389,7 +434,7 @@ SemiSparseAbstractInterpretation::BranchMemory SemiSparseAbstractInterpretation:
 
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
-    readcheck::Mute mute;
+    readcheck::MergeScope merging(node);
     OvlAt ovlAt(node);
     CensusAt censusAt(node);
     State merged = bottomState();
@@ -448,7 +493,7 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
     // The key holds every scalar the node's transfer reads (NodeScalarReads.h,
     // the list preNodeSets also uses), filtered by kind.
     const bool includeTransferOperands = ComponentMemoTransferOperands();
-    forEachScalarRead(*icfg, node, &AbstractInterpretation::nullComparisonOperand,
+    forEachScalarRead(*icfg, node, readHooks(),
                       [&](const SVFVar* operand, ScalarRead kind, const ICFGNode* site)
     {
         switch (kind)
@@ -778,6 +823,21 @@ void FullSparseAbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, 
     }
 }
 
+void FullSparseAbstractInterpretation::routeBranchEdges(const ICFGNode* node,
+                                                        std::vector<const IntraCFGEdge*>& edges) const
+{
+    for (const auto* edge : objRoutes_->getInputs(node))
+    {
+        if (edge->getSrcNode()->branch)
+            edges.push_back(edge->getSrcNode()->branch);
+        if (const auto* arrivals = objRoutes_->getArrivals(edge))
+            for (const auto& passed : arrivals->passed)
+                edges.push_back(passed.first);
+    }
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+}
+
 void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNode* node,
         const Set<const ICFGNode*>& inside, ComponentRoutes& inputs)
 {
@@ -806,7 +866,7 @@ void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNod
 bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
-    readcheck::Mute mute;
+    readcheck::MergeScope merging(node);
     OvlAt ovlAt(node);
     std::optional<State> previous;
     NodeBS previousSupport;

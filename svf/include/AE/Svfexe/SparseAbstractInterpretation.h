@@ -78,6 +78,25 @@ protected:
     /// AE_READ_CHECK: report a read of var that the node's NodeScalarReads
     /// list (the memo key's source) lacks.
     void readCheck(const ValVar* var, const ICFGNode* reader) const;
+    /// The hosted argv allocation's argc while the hosted argv model is on.
+    const SVFVar* hostedArgvArgc() const;
+    /// Branch edges a memory route into node starts from or passes (sparse routes).
+    virtual void routeBranchEdges(const ICFGNode*, std::vector<const IntraCFGEdge*>&) const {}
+    /// The hooks NodeScalarReads.h's forEachScalarRead takes.
+    struct ReadHooks
+    {
+        const SemiSparseAbstractInterpretation& ai;
+        const SVFVar* nullCompared(const CmpStmt& cmp) const { return nullComparisonOperand(cmp); }
+        const SVFVar* hostedArgc() const { return ai.hostedArgvArgc(); }
+        template <typename Fn> void forEachRouteBranchEdge(const ICFGNode* node, Fn&& fn) const
+        {
+            std::vector<const IntraCFGEdge*> edges;
+            ai.routeBranchEdges(node, edges);
+            for (const IntraCFGEdge* edge : edges)
+                fn(edge);
+        }
+    };
+    ReadHooks readHooks() const { return ReadHooks{*this}; }
 
 private:
     Map<const ValVar*, std::vector<std::pair<const SVFBasicBlock*, bool>>> nullGuards_;
@@ -106,6 +125,7 @@ protected:
     void recordMemoryDefinition(const ObjVar& object, const ICFGNode* node) override;
     void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes) override;
     void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads) override;
+    void routeBranchEdges(const ICFGNode* node, std::vector<const IntraCFGEdge*>& edges) const override;
     void preReserve(std::size_t slots) override
     {
         Base::preReserve(slots);

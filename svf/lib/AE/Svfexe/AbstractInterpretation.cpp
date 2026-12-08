@@ -28,6 +28,7 @@
 
 #include <mutex>
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AE/Svfexe/ReadCheck.h"
 #include "AE/Svfexe/RelationalOptions.h"
 #include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/AbsExtAPI.h"
@@ -1234,6 +1235,8 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
         explicit TransferScope(const ICFGNode* node) : saved(transferNode()) { transferNode() = node; }
         ~TransferScope() { transferNode() = saved; }
     } transferScope(node);
+    if (readcheck::on())
+        readcheck::transferStarts(node);
     // Diagnostics (one thread): AE_TRACE_FIELD_BASE=<object id> names each node
     // whose handling created a field of that base; AE_TRACE_NODE=<node id>
     // logs every handling of that node, in order.
@@ -1392,6 +1395,31 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     allAnalyzedNodes.insert(node);
 }
 
+/// The component (its head, its nested cycles and their bodies) holds a call
+/// to a defined function. The skip-internal-calls guard refuses exactly these
+/// components, and the read check tags their misses refused by the same test.
+static bool componentHasInternalCall(const ICFGWTOComp* comp)
+{
+    std::vector<const ICFGWTOComp*> pending{comp};
+    while (!pending.empty())
+    {
+        const ICFGWTOComp* next = pending.back();
+        pending.pop_back();
+        if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(next))
+        {
+            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(single->getICFGNode());
+            if (call && !SVFUtil::isExtCall(call->getCalledFunction()))
+                return true;
+            continue;
+        }
+        const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(next);
+        pending.push_back(cycle->head());
+        for (const auto* child : cycle->getWTOComponents())
+            pending.push_back(child);
+    }
+    return false;
+}
+
 /**
  * Handle a function using worklist algorithm guided by WTO order.
  * All top-level WTO components are pushed into the worklist upfront,
@@ -1486,7 +1514,12 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             const auto expected = checking && actEmptyOn() ? actCheckSnapshot(comp) : ActCheckSnapshot{};
             if (checking)
                 journal.push(true);
-            handleWTOComponent(comp, caller, inputInstalled);
+            {
+                // AE_READ_CHECK: this run is one memo task (ReadCheck.h).
+                readcheck::TaskScope task(head, readcheck::on() && ComponentMemoSkipInternalCalls() &&
+                                                    componentHasInternalCall(comp));
+                handleWTOComponent(comp, caller, inputInstalled);
+            }
             componentMemo_.lastContexts.insert_or_assign(head, callContext());
             actRan(head);
             ovlShadowRan(head);
@@ -1682,10 +1715,8 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         for (const auto* node : visited)
             if (hasOutsideCalleeCaller(node, visited))
                 return false;
-    if (ComponentMemoSkipInternalCalls())
-        for (const auto* node : visited)
-            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node); call && !isExtCall(call))
-                return false;
+    if (ComponentMemoSkipInternalCalls() && componentHasInternalCall(comp))
+        return false;
     const bool exactInput = ComponentMemoExactLoadInputs() &&
         std::any_of(visited.begin(), visited.end(), [](const ICFGNode* node)
     {
