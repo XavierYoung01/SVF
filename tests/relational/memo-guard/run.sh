@@ -1,8 +1,10 @@
 #!/bin/bash
-# Room #3033/#3037/#3045: component memo key must include select conditions
-# and the guards of a phi's incoming edges. Usage: run.sh <ae> <extapi> <out>.
+# Room #3033/#3037/#3045/#3076: the component memo key must include a select's
+# condition and the reads of a node's conditional incoming edges
+# (NodeScalarReads.h). Usage: run.sh <ae> <extapi> <out>.
 # Expect buffer-overflow May at every buf[...] in main's loop, in all arms,
-# with -ae-component-memo-guard-inputs on; with it off, Box gives Safe.
+# with the memo on and off, and AE_READ_CHECK misses=0. Before the fix
+# (parent of 000ada68) Box and impact-sz gave Safe with the memo on.
 set -euo pipefail
 ae=$1 extapi=$2 out=$3
 here=$(cd "$(dirname "$0")" && pwd)
@@ -20,15 +22,16 @@ for case in select phi; do
                           -ae-relational-packing=legacy-duet-capped) ;;
             impact-sz) rel=(-ae-relational -ae-relational-post -ae-alloc-size -ae-relational-packing=impact) ;;
         esac
-        for guard in false true; do
-            stem=$out/$case.$arm.$guard
-            "$ae" -ae-sparsity=sparse -stat=false "-extapi=$extapi" -ae-libc-values -ae-hosted-argv \
+        for memo in true false; do
+            stem=$out/$case.$arm.memo-$memo
+            AE_READ_CHECK=1 "$ae" -ae-sparsity=sparse -stat=false "-extapi=$extapi" -ae-libc-values -ae-hosted-argv \
                 -ae-getopt-bounds -ae-strlen-bound -ae-summary-cache=false -ae-loop-address-growth=2 \
                 -ae-reach-error-queries -overflow=true -null-deref=true \
-                "-ae-component-memo-guard-inputs=$guard" ${rel[@]+"${rel[@]}"} \
+                "-ae-component-memo=$memo" ${rel[@]+"${rel[@]}"} \
                 "-ae-query-ledger=$stem.tsv" "$out/$case.bc" > "$stem.log" 2>&1
-            printf '%s %s guard=%s: %s\n' "$case" "$arm" "$guard" \
-                "$(awk -F'\t' '$3 == "buffer-overflow" && $5 ~ /^main\|b3/ {printf "%s ", $4}' "$stem.tsv")"
+            printf '%s %s memo=%s: %s| %s\n' "$case" "$arm" "$memo" \
+                "$(awk -F'\t' '$3 == "buffer-overflow" && $5 ~ /^main\|b3/ {printf "%s ", $4}' "$stem.tsv")" \
+                "$(grep -h '^AE_READ_CHECK ' "$stem.log" || echo 'no read check')"
         done
     done
 done

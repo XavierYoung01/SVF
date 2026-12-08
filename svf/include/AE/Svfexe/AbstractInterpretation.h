@@ -376,6 +376,19 @@ protected:
     bool isBackingLoadCurrent(const LoadStmt& load, const ObjVar& object,
                               const ICFGNode* branch);
     static const ValVar* nullComparisonOperand(const CmpStmt& cmp);
+    /// The node whose transfer or predecessor merge is running (AE_READ_CHECK).
+    const ICFGNode* transferNode() const
+    {
+        return transferNode_;
+    }
+    struct TransferScope
+    {
+        const ICFGNode*& slot;
+        const ICFGNode* saved;
+        TransferScope(const ICFGNode*& s, const ICFGNode* node) : slot(s), saved(s) { slot = node; }
+        ~TransferScope() { slot = saved; }
+    };
+    const ICFGNode* transferNode_ = nullptr;
     bool hasUnknownPointerAddress(const AddressSet& addresses) const;
     AddressSet refineNullComparison(AddressSet addresses, bool equal) const;
     void collectNullRefinement(const ValVar* operand, bool equal,

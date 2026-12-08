@@ -21,6 +21,7 @@
 //===---------------------------------------------------------------------===//
 
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
+#include "AE/Svfexe/NodeScalarReads.h"
 #include "AE/Svfexe/RelationalOptions.h"
 
 #include "Graphs/SVFG.h"
@@ -39,6 +40,103 @@
 
 namespace SVF
 {
+
+// AE_READ_CHECK (diagnostic, Room #3045/#3049/#3072; ported from the
+// pre-scheduled runtime, e6264039): each scalar a node's transfer reads must be
+// defined at the node or be on the node's NodeScalarReads list, the list the
+// memo key is built from. Reads made while merging predecessors, probing or
+// installing a memo input are not checked (the key holds the merged head
+// state). Prints AE_READ_MISS once per (node, variable) and AE_READ_CHECK
+// totals at exit.
+namespace readcheck
+{
+static bool on()
+{
+    static const bool enabled = std::getenv("AE_READ_CHECK") != nullptr;
+    return enabled;
+}
+static thread_local int muted = 0;
+struct Mute
+{
+    Mute() { ++muted; }
+    ~Mute() { --muted; }
+};
+static std::set<std::pair<NodeID, NodeID>> seen;
+static std::map<std::string, std::size_t> kinds;
+static std::uint64_t reads = 0, misses = 0;
+static const char* statementName(const SVFStmt* statement)
+{
+    static const char* const names[] = {"addr", "copy", "store", "load", "callpe", "retpe", "gep", "phi",
+                                        "select", "cmp", "binary", "unary", "branch", "fork", "join"};
+    const auto kind = static_cast<std::size_t>(statement->getEdgeKind());
+    return kind < sizeof(names) / sizeof(names[0]) ? names[kind] : "other";
+}
+static std::string nodeShape(const ICFGNode* node)
+{
+    std::string shape = SVFUtil::isa<CallICFGNode>(node) ? "call" : SVFUtil::isa<RetICFGNode>(node) ? "ret"
+                        : SVFUtil::isa<FunEntryICFGNode>(node) ? "entry" : SVFUtil::isa<FunExitICFGNode>(node) ? "exit"
+                        : SVFUtil::isa<GlobalICFGNode>(node) ? "global" : "intra";
+    for (const SVFStmt* statement : node->getSVFStmts())
+        shape += std::string("+") + statementName(statement);
+    return shape;
+}
+struct Report
+{
+    ~Report()
+    {
+        if (!on())
+            return;
+        std::fprintf(stderr, "AE_READ_CHECK reads=%llu misses=%llu distinct=%zu\n",
+                     static_cast<unsigned long long>(reads), static_cast<unsigned long long>(misses), seen.size());
+        for (const auto& [kind, count] : kinds)
+            std::fprintf(stderr, "AE_READ_CHECK_KIND %s distinct=%zu\n", kind.c_str(), count);
+    }
+};
+static Report report;
+} // namespace readcheck
+
+void SemiSparseAbstractInterpretation::readCheck(const ValVar* var, const ICFGNode* reader) const
+{
+    if (!readcheck::on() || readcheck::muted > 0 || !var)
+        return;
+    const ICFGNode* node = transferNode();
+    if (!node)
+        return;
+    ++readcheck::reads;
+    if (var->getICFGNode() == node || getICFGNode(var) == node || !adapter_.contains(*var))
+        return;
+    // A value the node's own statements define (e.g. a RetPE's destination,
+    // whose ValVar names the call node) is an output, not an input.
+    for (const SVFStmt* definition : var->getInEdges())
+        if (definition->getICFGNode() == node)
+            return;
+    bool listed = false;
+    forEachScalarRead(*icfg, node, &AbstractInterpretation::nullComparisonOperand,
+                      [&](const SVFVar* read, ScalarRead kind, const ICFGNode*)
+    {
+        if (listed || read != var)
+            return;
+        if (kind == ScalarRead::AllocationSize && !allocationSizeStateEnabled())
+            return;
+        listed = true;
+    });
+    if (listed)
+        return;
+    ++readcheck::misses;
+    const SVFStmt* definition = var->getInEdges().empty() ? nullptr : *var->getInEdges().begin();
+    const std::string shape = readcheck::nodeShape(node);
+    const std::string kind = shape + " <- " + (definition ? readcheck::statementName(definition) : "none") +
+                             (reader == node ? "" : " (reader elsewhere)");
+    if (!readcheck::seen.emplace(node->getId(), var->getId()).second)
+        return;
+    ++readcheck::kinds[kind];
+    const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+    const FunObjVar* callee = call ? call->getCalledFunction() : nullptr;
+    std::fprintf(stderr, "AE_READ_MISS node=%u fun=%s shape=%s callee=%s var=%u def_node=%u def=%s reader=%u\n",
+                 node->getId(), node->getFun() ? node->getFun()->getName().c_str() : "-", shape.c_str(),
+                 callee ? callee->getName().c_str() : "-", var->getId(), getICFGNode(var)->getId(),
+                 definition ? readcheck::statementName(definition) : "none", reader ? reader->getId() : 0);
+}
 
 static const Option<bool> PreserveFeasibleBranchMemory(
     "ae-preserve-feasible-branch-memory",
@@ -92,19 +190,22 @@ const ICFGNode* SemiSparseAbstractInterpretation::getICFGNode(const ValVar* var)
     return var->getICFGNode();
 }
 
-SVF::Interval SemiSparseAbstractInterpretation::getInterval(const ValVar* var, const ICFGNode*)
+SVF::Interval SemiSparseAbstractInterpretation::getInterval(const ValVar* var, const ICFGNode* reader)
 {
+    readCheck(var, reader);
     return Base::getInterval(var, getICFGNode(var));
 }
 
-SVF::Interval SemiSparseAbstractInterpretation::getDefinedInterval(const ValVar* var, const ICFGNode*)
+SVF::Interval SemiSparseAbstractInterpretation::getDefinedInterval(const ValVar* var, const ICFGNode* reader)
 {
+    readCheck(var, reader);
     return Base::getDefinedInterval(var, getICFGNode(var));
 }
 
 SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* var,
         const ICFGNode* use)
 {
+    readCheck(var, use);
     AddressSet value = Base::getAddressSet(var, getICFGNode(var));
     if (!var->isPointer() || !use->getBB() || value.isBottom() ||
             use->getFun() != var->getFunction())
@@ -117,13 +218,15 @@ SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* va
     return value;
 }
 
-bool SemiSparseAbstractInterpretation::hasAbsValue(const ValVar* var, const ICFGNode*) const
+bool SemiSparseAbstractInterpretation::hasAbsValue(const ValVar* var, const ICFGNode* reader) const
 {
+    readCheck(var, reader);
     return Base::hasAbsValue(var, getICFGNode(var));
 }
 
-bool SemiSparseAbstractInterpretation::numericalValueMayBeUninitialized(const ValVar* var, const ICFGNode*) const
+bool SemiSparseAbstractInterpretation::numericalValueMayBeUninitialized(const ValVar* var, const ICFGNode* reader) const
 {
+    readCheck(var, reader);
     return Base::numericalValueMayBeUninitialized(var, getICFGNode(var));
 }
 
@@ -198,6 +301,7 @@ SemiSparseAbstractInterpretation::BranchMemory SemiSparseAbstractInterpretation:
 
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
+    TransferScope transfer(transferNode_, node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
     for (const ICFGEdge* edge : node->getInEdges())
@@ -226,11 +330,6 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     return hasFeasiblePredecessor;
 }
 
-static const Option<bool> ComponentMemoGuardInputs(
-    "ae-component-memo-guard-inputs",
-    "Include select conditions and the guards of a phi's incoming edges in the component memo key",
-    true);
-
 static const Option<bool> ComponentMemoTransferOperands(
     "ae-component-memo-transfer-operands",
     "Include store destinations and actual call arguments in the component memo key",
@@ -239,6 +338,7 @@ static const Option<bool> ComponentMemoTransferOperands(
 void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
     const ICFGNode* node, State& input)
 {
+    readcheck::Mute mute;
     const auto copyValue = [&](const SVFVar* operand)
     {
         const auto* var = SVFUtil::dyn_cast<ValVar>(operand);
@@ -249,58 +349,19 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
             input.assignValueFrom(key, state(getICFGNode(var)), key);
         }
     };
+    // The key holds every scalar the node's transfer reads (NodeScalarReads.h,
+    // shared with the pre-scheduled runtime's read sets), filtered by kind. A
+    // select's condition and a phi's edge guards were missing (Room #3033).
     const bool includeTransferOperands = ComponentMemoTransferOperands();
-    for (const SVFStmt* statement : node->getSVFStmts())
+    forEachScalarRead(*icfg, node, &AbstractInterpretation::nullComparisonOperand,
+                      [&](const SVFVar* operand, ScalarRead kind, const ICFGNode*)
     {
-        if (const auto* branch = SVFUtil::dyn_cast<BranchStmt>(statement))
-            copyValue(branch->getCondition());
-        else if (const auto* multi = SVFUtil::dyn_cast<MultiOpndStmt>(statement))
-            for (u32_t index = 0; index < multi->getOpVarNum(); ++index)
-                copyValue(multi->getOpVar(index));
-        else
-            copyValue(statement->getSrcNode());
-
-        // A select also reads its condition, and a phi reads what
-        // isBranchEdgeFeasibleAt reads for each guarded incoming edge: the
-        // edge condition and the pointer of a null comparison. Without them a
-        // hit could put back a result computed under a narrower guard.
-        if (ComponentMemoGuardInputs())
-        {
-            if (const auto* select = SVFUtil::dyn_cast<SelectStmt>(statement))
-                copyValue(select->getCondition());
-            else if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
-                for (u32_t index = 0; index < phi->getOpVarNum(); ++index)
-                {
-                    const ICFGEdge* edge = icfg->getICFGEdge(phi->getOpICFGNode(index), node, ICFGEdge::IntraCF);
-                    const auto* guarded = edge ? SVFUtil::dyn_cast<IntraCFGEdge>(edge) : nullptr;
-                    const SVFVar* condition = guarded ? guarded->getCondition() : nullptr;
-                    if (!condition)
-                        continue;
-                    copyValue(condition);
-                    if (condition->getInEdges().empty())
-                        continue;
-                    if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(*condition->getInEdges().begin()))
-                        if (const ValVar* operand = nullComparisonOperand(*cmp))
-                            copyValue(operand);
-                }
-        }
-
-        if (includeTransferOperands)
-            if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement))
-                copyValue(store->getDstNode());
-
-        if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(statement))
-            for (const auto& offset : gep->getOffsetVarAndGepTypePairVec())
-                copyValue(offset.first);
-        if (allocationSizeStateEnabled())
-            if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement))
-                for (const auto* factor : address->getArrSize())
-                    copyValue(factor);
-    }
-    if (includeTransferOperands)
-        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
-            for (const auto* argument : call->getActualParms())
-                copyValue(argument);
+        if ((kind == ScalarRead::StoreTarget || kind == ScalarRead::CallArgument) && !includeTransferOperands)
+            return;
+        if (kind == ScalarRead::AllocationSize && !allocationSizeStateEnabled())
+            return;
+        copyValue(operand);
+    });
 }
 
 std::unique_ptr<SVF::AbstractDomain>
@@ -426,6 +487,8 @@ void FullSparseAbstractInterpretation::recordMemoryDefinition(
 std::optional<FullSparseAbstractInterpretation::ComponentInput>
 FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool exact)
 {
+    // The head's merge result is the key itself, so its reads need no listing.
+    readcheck::Mute mute;
     const auto oldSupport = std::as_const(memoryDefinitionSupport_).find(node);
     std::optional<NodeBS> support;
     if (oldSupport != memoryDefinitionSupport_.end())
@@ -444,6 +507,7 @@ FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool
 void FullSparseAbstractInterpretation::installComponentInput(const ICFGNode* node,
                                                             ComponentInput input)
 {
+    readcheck::Mute mute;
     if (input.memorySupport.empty())
         memoryDefinitionSupport_.erase(node);
     else

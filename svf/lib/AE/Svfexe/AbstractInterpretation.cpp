@@ -1184,6 +1184,7 @@ bool AbstractInterpretation::recordBranchRefinement(
  */
 void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 {
+    TransferScope transfer(transferNode_, node);
     // Check reachability: pre-state must have been propagated by predecessors
     bool isFunEntry = SVFUtil::isa<FunEntryICFGNode>(node);
     if (!hasAbsState(node))
@@ -1673,6 +1674,7 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
 bool AbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
+    TransferScope transfer(transferNode_, node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
     NodeBS defined;

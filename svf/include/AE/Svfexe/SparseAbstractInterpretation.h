@@ -48,6 +48,7 @@ public:
 
 protected:
     const ICFGNode* getICFGNode(const ValVar* var) const;
+    void readCheck(const ValVar* var, const ICFGNode* reader) const;
     SVF::Interval getInterval(const ValVar*, const ICFGNode*) override;
     SVF::Interval getDefinedInterval(const ValVar*, const ICFGNode*) override;
     SVF::AddressSet getAddressSet(const ValVar*, const ICFGNode*) override;
