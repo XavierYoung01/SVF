@@ -300,6 +300,27 @@ struct MemoCoverage<Policy, Value, std::void_t<decltype(Policy::covers(
     }
 };
 
+/// AE_MEMO_UNCOVERED_ROWS (diagnostic): a policy may name each cell the memo
+/// check finds uncovered (Room #2855, V1 classification).
+template <typename Policy, typename Key, typename Value, typename = void>
+struct MemoUncovered
+{
+    static constexpr bool hooked = false;
+    static void report(const Key&, const std::optional<Value>&, const std::optional<Value>&) {}
+};
+
+template <typename Policy, typename Key, typename Value>
+struct MemoUncovered<Policy, Key, Value, std::void_t<decltype(Policy::uncovered(
+    std::declval<const Key&>(), std::declval<const std::optional<Value>&>(),
+    std::declval<const std::optional<Value>&>()))>>
+{
+    static constexpr bool hooked = true;
+    static void report(const Key& key, const std::optional<Value>& before, const std::optional<Value>& after)
+    {
+        Policy::uncovered(key, before, after);
+    }
+};
+
 template <typename Policy, typename Value, typename = void>
 struct RetentionCost
 {
@@ -604,7 +625,11 @@ public:
             if (Part::equal(before, after))
                 continue;
             ++changes.changed;
-            changes.grew += !MemoCoverage<Equal, Value>::covers(before, after);
+            if (!MemoCoverage<Equal, Value>::covers(before, after))
+            {
+                ++changes.grew;
+                MemoUncovered<Equal, Key, Value>::report(key, before, after);
+            }
         }
         return changes;
     }

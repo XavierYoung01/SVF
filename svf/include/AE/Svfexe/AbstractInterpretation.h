@@ -457,11 +457,21 @@ protected:
         {
             return after.isSubsetOf(before) == CheckResult::True;
         }
+        /// AE_MEMO_UNCOVERED_ROWS (diagnostic): classify an uncovered state.
+        static void uncovered(const ICFGNode* node, const std::optional<State>& before,
+                              const std::optional<State>& after);
         static std::size_t retentionCost(const State&)
         {
             return sizeof(State) + 512;
         }
     };
+    /// The memo check's V1 classification names a variable by id, type and,
+    /// in a relational arm, its packs.
+    virtual std::string describeMemoVariable(SVF::Variable variable) const;
+    virtual const char* memoCheckArm() const
+    {
+        return "box";
+    }
     struct ComponentInputEqual
     {
         bool operator()(const ComponentInput& left, const ComponentInput& right) const

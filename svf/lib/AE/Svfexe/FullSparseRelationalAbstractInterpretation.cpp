@@ -63,6 +63,18 @@ static bool isErrorCall(const CallICFGNode* call)
 
 FullSparseRelationalAbstractInterpretation::FullSparseRelationalAbstractInterpretation() : rules_(adapter_) {}
 
+std::string FullSparseRelationalAbstractInterpretation::describeMemoVariable(SVF::Variable variable) const
+{
+    std::string text = Base::describeMemoVariable(variable);
+    const auto& packs = rules_.packsOf(variable);
+    if (packs.empty())
+        return text + ":nopack";
+    text += ":packs=";
+    for (std::size_t index = 0; index < packs.size(); ++index)
+        text += (index ? "/" : "") + std::to_string(packs[index]);
+    return text;
+}
+
 void FullSparseRelationalAbstractInterpretation::computePacks()
 {
     if (RelationalOptions::usesPublishedPacking())

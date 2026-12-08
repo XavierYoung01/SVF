@@ -44,6 +44,72 @@
 #include <utility>
 
 using namespace SVF;
+
+// AE_MEMO_UNCOVERED_ROWS (diagnostic, Room #2855/#2861): the interpreter and
+// component head of the memo check being counted, for StateEqual::uncovered.
+const AbstractInterpretation*& memoCheckSelf()
+{
+    static thread_local const AbstractInterpretation* self = nullptr;
+    return self;
+}
+const ICFGNode*& memoCheckHead()
+{
+    static thread_local const ICFGNode* head = nullptr;
+    return head;
+}
+
+std::string AbstractInterpretation::describeMemoVariable(SVF::Variable variable) const
+{
+    if (const ValVar* var = adapter_.value(variable))
+        return std::to_string(var->getId()) + (var->isPointer() ? ":ptr" : ":int");
+    return "content";
+}
+
+// V1 classification of an uncovered memo-check state (Reviewer #2861). The
+// row is init-only when the domain's own leq places the recomputed state
+// inside the cached one once the cached initialized variables also admit
+// the uninitialized case. Variables whose numeric mark alone differs are
+// listed; `address` means the address marks were needed as well.
+void AbstractInterpretation::StateEqual::uncovered(const ICFGNode* node, const std::optional<State>& before,
+        const std::optional<State>& after)
+{
+    static_assert(summary::MemoUncovered<StateEqual, const ICFGNode*, State>::hooked,
+                  "the trace table must report uncovered states");
+    static const bool rows = std::getenv("AE_MEMO_UNCOVERED_ROWS") != nullptr;
+    if (!rows)
+        return;
+    const AbstractInterpretation* self = memoCheckSelf();
+    bool initOnly = false;
+    std::string vars;
+    if (before && after)
+    {
+        State widened = *before;
+        for (SVF::Variable variable : before->initializedVariables())
+            if (after->numericalMayBeUninitialized(variable) && !before->numericalMayBeUninitialized(variable))
+            {
+                widened.addUninitializedNumericalAlternative(variable);
+                vars += (vars.empty() ? "" : ",") + (self ? self->describeMemoVariable(variable) : std::string("?"));
+            }
+        initOnly = after->isSubsetOf(widened) == CheckResult::True;
+        if (!initOnly)
+        {
+            for (SVF::Variable variable : before->initializedVariables())
+            {
+                widened.addUninitializedNumericalAlternative(variable);
+                widened.addUninitializedAddressAlternative(variable);
+            }
+            initOnly = after->isSubsetOf(widened) == CheckResult::True;
+            if (initOnly)
+                vars += vars.empty() ? "address" : ",address";
+        }
+    }
+    const ICFGNode* head = memoCheckHead();
+    SVFUtil::errs() << "AE_MEMO_UNCOVERED_ROW arm=" << (self ? self->memoCheckArm() : "?")
+                    << " head=" << (head ? static_cast<long>(head->getId()) : -1L)
+                    << " function=" << (node->getFun() ? node->getFun()->getName() : std::string("-"))
+                    << " node=" << node->getId() << " before=" << (before ? 1 : 0)
+                    << " init_only=" << initOnly << " vars=" << (vars.empty() ? "-" : vars) << '\n';
+}
 using namespace SVFUtil;
 
 static const Option<bool> ComponentMemoEnabled(
@@ -1299,6 +1365,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                 auto& counts = componentMemoChecks_[head];
                 ++counts.hits;
                 bool stateChanged = false, stateGrew = false;
+                memoCheckSelf() = this;
+                memoCheckHead() = head;
                 for (const auto& [table, count, grew] : journal.changedCells())
                 {
                     const std::string name = table;
