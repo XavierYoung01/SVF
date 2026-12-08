@@ -46,9 +46,9 @@ namespace SVF
 // or its predecessor merge (TransferScope) must be defined at the node or be on
 // the node's NodeScalarReads list, the list the memo key is built from. Only
 // reads inside the memo probe's head merge and input installs are muted: their
-// result is the key itself. Covers reads through the five SemiSparse getters
-// (getInterval, getDefinedInterval, getAddressSet, hasAbsValue,
-// numericalValueMayBeUninitialized). Prints AE_READ_MISS once per (node,
+// result is the key itself. It sees only reads through the five SemiSparse
+// getters (getInterval, getDefinedInterval, getAddressSet, hasAbsValue,
+// numericalValueMayBeUninitialized), so "0 misses" covers only those. Prints AE_READ_MISS once per (node,
 // variable) and AE_READ_CHECK totals at exit.
 namespace readcheck
 {
