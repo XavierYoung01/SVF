@@ -1794,6 +1794,32 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                           input->state.isSubsetOf(prior->state) == CheckResult::True) &&
             (exactInput ? prior->routes == input->routes : prior->coversRoutes(*input)) &&
             !memoSharedCalleeMiss(comp, head) && actHitUsable(comp, head);
+    // AE_MEMO_COUNTER_MISSES (diagnostic, Reviewer #2990 item 1): probes that
+    // missed only because the global layout generation or GEP-offset
+    // revision moved since the prior run. Under threads these counters depend
+    // on other tasks' growth, so these misses are where timing decides.
+    // AE_MEMO_HEAD_HITS adds per-head hit and miss counts, so the hit sets of
+    // two runs (one thread in WTO order, 16 threads) can be compared head by
+    // head in both directions (Reviewer #3017).
+    static const bool counterMisses = std::getenv("AE_MEMO_COUNTER_MISSES") != nullptr ||
+                                      std::getenv("AE_MEMO_HEAD_HITS") != nullptr;
+    bool counterOnly = false;
+    if (counterMisses && !covered && prior != nullptr && !noMemo &&
+            (input->gepOffsetRevision != prior->gepOffsetRevision ||
+             input->layoutGeneration != prior->layoutGeneration) &&
+            input->hasDefinedValues == prior->hasDefinedValues &&
+            input->definedValues == prior->definedValues &&
+            input->memorySupport == prior->memorySupport &&
+            (exactInput ? input->state.isIdenticalTo(prior->state) :
+                          input->state.isSubsetOf(prior->state) == CheckResult::True) &&
+            (exactInput ? prior->routes == input->routes : prior->coversRoutes(*input)))
+    {
+        counterOnly = true;
+        memoCounterMiss(input->gepOffsetRevision != prior->gepOffsetRevision,
+                        input->layoutGeneration != prior->layoutGeneration);
+    }
+    if (counterMisses)
+        memoHeadProbe(head->getId(), covered, counterOnly);
     if (covered)
     {
         // Verification keeps the fresh output. Associate it with the input

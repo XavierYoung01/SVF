@@ -22,6 +22,7 @@
 #include "Util/SVFUtil.h"
 
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <unordered_map>
 #include <set>
@@ -755,6 +756,9 @@ Counter uncoveredInitOnly{0}, uncoveredOther{0}, uncoveredDefined{0}, uncoveredS
 // Bits the put-back has and the recomputation lacks (Reviewer #2919): defined
 // bits by kind, and memory-support bits.
 Counter extraResultRet{0}, extraResultFill{0}, extraResultOther{0}, extraOther{0}, extraSupportBits{0};
+// Probes that missed only on the global layout generation or GEP-offset
+// revision (AE_MEMO_COUNTER_MISSES).
+Counter counterMissGep{0}, counterMissLayout{0}, counterMissBoth{0};
 std::vector<std::uint8_t> lastRunEmpty; // by head id: the last run never reached the head
 // AE_ACT_HIT_CASES (diagnostic): a hit whose memo run had the same parent
 // activation as the current one (a loop in the caller) or another parent.
@@ -1449,6 +1453,26 @@ AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapsho
         }
     }
     return snapshot;
+}
+
+void AbstractInterpretation::memoCounterMiss(bool gep, bool layout)
+{
+    ++(gep && layout ? act::counterMissBoth : gep ? act::counterMissGep : act::counterMissLayout);
+}
+
+namespace
+{
+// AE_MEMO_HEAD_HITS: hits, misses and counter-only misses per head.
+std::mutex headProbeMutex;
+std::map<NodeID, std::array<std::uint64_t, 3>> headProbes;
+}
+
+void AbstractInterpretation::memoHeadProbe(NodeID head, bool hit, bool counterOnly)
+{
+    std::lock_guard<std::mutex> guard(headProbeMutex);
+    auto& counts = headProbes[head];
+    ++counts[hit ? 0 : 1];
+    counts[2] += counterOnly;
 }
 
 std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
@@ -2395,6 +2419,18 @@ void AbstractInterpretation::actFinish()
         std::fprintf(stderr, "AE_MEMO_UNCOVERED_KINDS init_only=%llu other=%llu defined_grew=%llu support_grew=%llu\n",
                      (unsigned long long)act::uncoveredInitOnly, (unsigned long long)act::uncoveredOther,
                      (unsigned long long)act::uncoveredDefined, (unsigned long long)act::uncoveredSupport);
+    if (std::getenv("AE_MEMO_HEAD_HITS"))
+    {
+        std::lock_guard<std::mutex> guard(headProbeMutex);
+        for (const auto& [head, counts] : headProbes)
+            std::fprintf(stderr, "AE_MEMO_HEAD_HITS head=%u hits=%llu misses=%llu counter_only=%llu\n", head,
+                         (unsigned long long)counts[0], (unsigned long long)counts[1],
+                         (unsigned long long)counts[2]);
+    }
+    if (std::getenv("AE_MEMO_COUNTER_MISSES") || std::getenv("AE_MEMO_HEAD_HITS"))
+        std::fprintf(stderr, "AE_MEMO_COUNTER_MISSES gep_only=%llu layout_only=%llu both=%llu\n",
+                     (unsigned long long)act::counterMissGep, (unsigned long long)act::counterMissLayout,
+                     (unsigned long long)act::counterMissBoth);
     if (act::extraResultRet || act::extraResultFill || act::extraResultOther || act::extraOther ||
             act::extraSupportBits)
         std::fprintf(stderr, "AE_MEMO_EXTRA_KINDS defined_result_ret=%llu defined_result_fill=%llu "

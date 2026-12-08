@@ -803,6 +803,11 @@ protected:
     /// changed and grown cells (`<table>` and `<table>-grew`).
     std::pair<bool, bool> actCheckChanged(const ICFGNode* head, const ActCheckSnapshot& expected,
                                           std::map<std::string, std::size_t>& cells) const;
+    /// Counts a probe that missed only on the global layout generation or
+    /// GEP-offset revision (AE_MEMO_COUNTER_MISSES).
+    static void memoCounterMiss(bool gep, bool layout);
+    /// Per-head probe outcome (AE_MEMO_HEAD_HITS).
+    static void memoHeadProbe(NodeID head, bool hit, bool counterOnly);
     /// The node's memory-definition support in the current tables (none on
     /// engines without it).
     virtual std::optional<NodeBS> actCheckSupport(const ICFGNode*) const
