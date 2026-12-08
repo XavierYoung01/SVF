@@ -1296,7 +1296,8 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
     const ICFGNode* current = current_;
     auto input = Base::probeComponentInput(node, exact);
     // The memoization key: the head's merged edge and input versions, and
-    // every version the component reads from outside it.
+    // every version a node of the component reads from another node
+    // (componentReads), outside the component or inside it.
     std::vector<PackSSA::VersionID> keys;
     Values packs;
     if (input)
@@ -1461,6 +1462,13 @@ FullSparseRelationalAbstractInterpretation::packReadsOf(const std::set<const ICF
         if (v != PackSSA::InvalidVersion && !inside(v))
             reads.insert(v);
     };
+    // A read through an edge from a node of the set (a self-loop for one node)
+    // sees that node's version from its previous visit, before it runs again.
+    auto addThrough = [&](PackSSA::VersionID v, const ICFGNode* source)
+    {
+        if (v != PackSSA::InvalidVersion && (nodes.count(source) || !inside(v)))
+            reads.insert(v);
+    };
     for (const ICFGNode* n : nodes)
     {
         for (const auto& [pack, v] : ssa_->before(n))
@@ -1474,13 +1482,13 @@ FullSparseRelationalAbstractInterpretation::packReadsOf(const std::set<const ICF
                     (void)v;
                     const auto it = after.find(pack);
                     if (it != after.end())
-                        add(it->second);
+                        addThrough(it->second, edge->getSrcNode());
                 }
             }
         for (const auto& [pack, v] : ssa_->inputDefinitions(n))
         {
             for (const auto& operand : versions.at(v).operands)
-                add(operand.version);
+                addThrough(operand.version, operand.predecessor);
             const auto sources = interface_.find(v);
             if (sources != interface_.end())
                 for (const auto& [source, from] : sources->second)
@@ -1578,20 +1586,36 @@ void FullSparseRelationalAbstractInterpretation::packReadCheck(PackSSA::VersionI
     if (!node)
         return;
     packTally.read();
-    // The node's own definitions (its outputs, its input phis and interface
-    // versions) and versions a node that already ran in this memo task wrote.
+    // A version a node that already ran in this memo task wrote, and an
+    // incoming-edge, phi or interface version of the node itself, which its
+    // merge has just written. A node's output read in its own merge (through
+    // a self-loop) is the previous visit's. Inside a task the rest must be in
+    // the task's pack key, componentReads(task head) (Boss #3239); outside
+    // any task, the node's own definitions and its read list.
     const auto& definition = ssa_->versions().at(version);
     const ICFGNode* at = definition.edge ? definition.edge->getDstNode() : definition.node;
-    if (at == node || readcheck::ranInTask(at))
+    if (readcheck::ranInTask(at) || (at == node && definition.kind != PackSSA::Kind::Statement))
         return;
     static std::mutex listMutex;
     {
         std::lock_guard<std::mutex> lock(listMutex);
-        auto allowed = packReadsAt_.find(node);
-        if (allowed == packReadsAt_.end())
-            allowed = packReadsAt_.emplace(node, packReadsOf({node})).first;
-        if (std::binary_search(allowed->second.begin(), allowed->second.end(), version))
-            return;
+        if (!readcheck::tasks.empty())
+        {
+            auto* self = const_cast<FullSparseRelationalAbstractInterpretation*>(this);
+            const auto& key = self->componentReads(readcheck::tasks.back().head);
+            if (std::binary_search(key.begin(), key.end(), version))
+                return;
+        }
+        else
+        {
+            if (at == node)
+                return;
+            auto allowed = packReadsAt_.find(node);
+            if (allowed == packReadsAt_.end())
+                allowed = packReadsAt_.emplace(node, packReadsOf({node})).first;
+            if (std::binary_search(allowed->second.begin(), allowed->second.end(), version))
+                return;
+        }
     }
     const bool refused = readcheck::taskRefused();
     if (!packTally.miss(node->getId(), version, refused))
@@ -1613,7 +1637,20 @@ const std::vector<PackSSA::VersionID>& FullSparseRelationalAbstractInterpretatio
     const auto found = componentReads_.find(head);
     if (found != componentReads_.end())
         return found->second;
-    const auto readsOf = [&](const std::set<const ICFGNode*>& nodes) { return packReadsOf(nodes); };
+    // Each node's read list, without dropping versions other nodes of the
+    // component define: a re-entered cycle's first merge and an arm the run
+    // does not take read those versions from the previous run (Reviewer
+    // #3231 item 3), as the scalar key holds the body values the nodes read.
+    const auto readsOf = [&](const std::set<const ICFGNode*>& nodes)
+    {
+        std::set<PackSSA::VersionID> reads;
+        for (const ICFGNode* n : nodes)
+        {
+            const auto own = packReadsOf({n});
+            reads.insert(own.begin(), own.end());
+        }
+        return std::vector<PackSSA::VersionID>(reads.begin(), reads.end());
+    };
     const auto wto = preAnalysis->getFuncToWTO().find(head->getFun());
     if (wto != preAnalysis->getFuncToWTO().end())
     {

@@ -138,15 +138,18 @@ private:
     std::vector<PackSSA::VersionID> mergeVersions(const ICFGNode* node) const;
     /// Pack inputs of a component head at its last executed visit.
     summary::JournaledMap<std::map<const ICFGNode*, Values>, ValuesEqual> componentPackInputs_{"pack-memo-inputs", 45};
-    /// Pack versions a WTO component (by head) reads that are defined outside
-    /// it; memoization must compare them as well as the head's own inputs.
+    /// Pack versions a node of a WTO component (by head) reads from another
+    /// node, inside the component or outside it; memoization must compare them
+    /// as well as the head's own inputs.
     std::map<const ICFGNode*, std::vector<PackSSA::VersionID>> componentReads_;
     const std::vector<PackSSA::VersionID>& componentReads(const ICFGNode* head);
-    /// The pack versions a component made of nodes reads from outside it.
+    /// The pack versions the nodes read from outside the set, and through an
+    /// edge from a node of the set. componentReads is the union of the lists
+    /// of its nodes, one node at a time.
     std::vector<PackSSA::VersionID> packReadsOf(const std::set<const ICFGNode*>& nodes) const;
-    /// AE_READ_CHECK: a pack version read at a node must be defined at the
-    /// node or be among packReadsOf({node}), which every component holding the
-    /// node puts in its key unless it defines the version itself.
+    /// AE_READ_CHECK: a pack version read inside a memo task must have been
+    /// written by a node that already ran in the task or be in the task's
+    /// componentReads; outside a task, be the node's own or on its list.
     void packReadCheck(PackSSA::VersionID version) const;
     mutable std::map<const ICFGNode*, std::vector<PackSSA::VersionID>> packReadsAt_;
     /// Whether a component (by head) defines any pack version (an absent head: true).
