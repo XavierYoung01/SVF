@@ -876,6 +876,16 @@ protected:
     /// under empty overlays (AE_MEMO_SHARED_MISS=0 turns it off, =1 turns it
     /// on without them).
     bool memoSharedCalleeMiss(const ICFGWTOComp* comp, const ICFGNode* head);
+    /// AE_MEMO_RULE2 (diagnostic, v2.4 rule (ii), Room #3174/#3178): a
+    /// component that calls defined functions hits only if every function it
+    /// can reach through calls (its closure) would start from the entry input
+    /// it had when the component's last run under this key ended. =1 counts
+    /// the hits this refuses, =2 refuses them. memoRule2Record stores the
+    /// closure's entry inputs after a run.
+    bool memoRule2Miss(const ICFGWTOComp* comp, const ICFGNode* head);
+    void memoRule2Record(const ICFGWTOComp* comp, const ICFGNode* head);
+    std::optional<ComponentInput> memoEntryInput(const ICFGNode* entry);
+    std::map<summary::Cache::Key, std::vector<std::pair<const ICFGNode*, std::optional<ComponentInput>>>> rule2Entries_;
     /// C (Room #2002, #2005, #2010): under empty overlays with AE_ENTRY_CALLER=1,
     /// a callee entry (CallPE, entry merge, entry routes) joins only the call
     /// site that activates it. Recursive functions keep the join over all call

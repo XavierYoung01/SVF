@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -110,6 +111,37 @@ struct CellChanges
     const char* table;
     std::size_t changed = 0;
     std::size_t grew = 0;
+    /// AE_MEMO_CHANGED_KEYS (diagnostic): each changed cell's key id (a
+    /// node's id for node tables, the value for integer keys) and whether
+    /// it grew.
+    std::vector<std::pair<std::uint64_t, bool>> rows;
+};
+
+/// AE_MEMO_CHANGED_KEYS or AE_MEMO_RET_PHASE is set: checks keep their rows.
+inline bool changedKeyRows()
+{
+    static const bool on = std::getenv("AE_MEMO_CHANGED_KEYS") != nullptr ||
+                           std::getenv("AE_MEMO_RET_PHASE") != nullptr;
+    return on;
+}
+
+/// A journal key's printable id: a node's id, an integer key's value, else
+/// all ones.
+template <typename K, typename = void>
+struct JournalKeyId
+{
+    static std::uint64_t of(const K& key)
+    {
+        if constexpr (std::is_integral_v<K>)
+            return static_cast<std::uint64_t>(key);
+        else
+            return ~std::uint64_t{0};
+    }
+};
+template <typename K>
+struct JournalKeyId<K, std::void_t<decltype(std::declval<const K&>()->getId())>>
+{
+    static std::uint64_t of(const K& key) { return key ? key->getId() : ~std::uint64_t{0}; }
 };
 
 /// One replayable side effect outside the journaled tables.
@@ -659,7 +691,10 @@ public:
             if (Part::equal(before, after))
                 continue;
             ++changes.changed;
-            changes.grew += !MemoCoverage<Equal, Value>::covers(before, after);
+            const bool grew = !MemoCoverage<Equal, Value>::covers(before, after);
+            changes.grew += grew;
+            if (changedKeyRows())
+                changes.rows.emplace_back(JournalKeyId<Key>::of(key), grew);
         }
         return changes;
     }

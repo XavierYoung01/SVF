@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -188,7 +189,10 @@ struct LoopProfile
             return;
         std::vector<std::pair<std::string, std::uint64_t>> funs(activations.begin(), activations.end());
         std::sort(funs.begin(), funs.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-        for (std::size_t i = 0; i < funs.size() && i < 25; ++i)
+        // AE_LOOP_PROFILE=2 prints every function, else the 25 most activated.
+        const char* level = std::getenv("AE_LOOP_PROFILE");
+        const std::size_t shown = level && std::strcmp(level, "2") == 0 ? funs.size() : 25;
+        for (std::size_t i = 0; i < funs.size() && i < shown; ++i)
             std::fprintf(stderr, "AE_LOOP_PROFILE fun %s activations=%llu\n", funs[i].first.c_str(),
                          (unsigned long long)funs[i].second);
         std::vector<std::pair<SVF::NodeID, Row>> rows(heads.begin(), heads.end());
