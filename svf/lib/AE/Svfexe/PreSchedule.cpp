@@ -752,6 +752,9 @@ Counter phaseConsidered{0}, phaseAligned{0}, phaseIndirect{0}, phaseIndirectExte
 // the cached state's initialized variables also admit the uninitialized case
 // (only the init marks differ), and the rest.
 Counter uncoveredInitOnly{0}, uncoveredOther{0}, uncoveredDefined{0}, uncoveredSupport{0};
+// Bits the put-back has and the recomputation lacks (Reviewer #2919): defined
+// bits by kind, and memory-support bits.
+Counter extraResultRet{0}, extraResultFill{0}, extraResultOther{0}, extraOther{0}, extraSupportBits{0};
 std::vector<std::uint8_t> lastRunEmpty; // by head id: the last run never reached the head
 // AE_ACT_HIT_CASES (diagnostic): a hit whose memo run had the same parent
 // activation as the current one (a loop in the caller) or another parent.
@@ -1473,6 +1476,85 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
                     return;
                 changed = true;
                 ++cells[table];
+                // The other direction (Reviewer #2919): bits the put-back has
+                // and the recomputation lacks. A reader after a hit stops at
+                // this node and takes the put-back value.
+                if (!f.contains(c))
+                {
+                    NodeBS extra = c;
+                    extra.intersectWithComplement(f);
+                    ++cells[std::string(table) + "-extra"];
+                    std::string kinds;
+                    bool open = false;
+                    if (table[0] == 'm')
+                    {
+                        act::extraSupportBits += extra.count();
+                        open = true;
+                        kinds = "support";
+                    }
+                    else
+                        for (NodeID id : extra)
+                        {
+                            // The call's own result: its RetPE rewrites it in
+                            // the return component, or (no RetPE: external or
+                            // no target) the first reader keeps the value, so
+                            // it must cover the fill default.
+                            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+                            const SVFVar* ret = call ? call->getRetICFGNode()->getActualRet() : nullptr;
+                            const char* kind = "other";
+                            if (ret && ret->getId() == id)
+                            {
+                                bool rewritten = false;
+                                for (const SVFStmt* stmt : call->getRetICFGNode()->getSVFStmts())
+                                    if (const auto* pe = SVFUtil::dyn_cast<RetPE>(stmt); pe && pe->getLHSVar() == ret)
+                                        rewritten = true;
+                                const auto* value = SVFUtil::dyn_cast<ValVar>(ret);
+                                if (rewritten)
+                                    kind = "result_ret";
+                                else if (value && before && adapter_.contains(*value))
+                                {
+                                    State filled = *before;
+                                    const_cast<AbstractInterpretation*>(this)->assignValue(
+                                        filled, adapter_.variable(*value),
+                                        value->isPointer() ? Interval::bottom() : Interval::top(),
+                                        value->isPointer() ? blackHoleAddressSet() : AddressSet::bottom());
+                                    kind = filled.isSubsetOf(*before) == CheckResult::True ? "result_fill" : "result_other";
+                                }
+                                else
+                                    kind = "result_other";
+                            }
+                            if (kind[0] == 'o')
+                                ++act::extraOther;
+                            else if (kind[7] == 'r')
+                                ++act::extraResultRet;
+                            else if (kind[7] == 'f')
+                                ++act::extraResultFill;
+                            else
+                                ++act::extraResultOther;
+                            if (kind[0] == 'o' || kind[7] == 'o')
+                            {
+                                open = true;
+                                kinds += (kinds.empty() ? "" : ",") + std::to_string(id) + ":" + kind;
+                            }
+                        }
+                    if (open)
+                    {
+                        ++cells[std::string(table) + "-extra-open"];
+                        if (rows)
+                        {
+                            std::string ids;
+                            unsigned shown = 0;
+                            for (NodeID id : extra)
+                                if (shown++ < 8)
+                                    ids += (ids.empty() ? "" : ",") + std::to_string(id);
+                            SVFUtil::errs() << "AE_MEMO_EXTRA_ROW arm=box head=" << head->getId() << " function="
+                                            << (head->getFun() ? head->getFun()->getName() : std::string("-"))
+                                            << " node=" << node->getId() << " table=" << table << " source="
+                                            << snapshot.source << " extra=" << extra.count() << ":" << ids
+                                            << " kinds=" << kinds << '\n';
+                        }
+                    }
+                }
                 if (c.contains(f))
                     return;
                 grew = true;
@@ -2313,6 +2395,13 @@ void AbstractInterpretation::actFinish()
         std::fprintf(stderr, "AE_MEMO_UNCOVERED_KINDS init_only=%llu other=%llu defined_grew=%llu support_grew=%llu\n",
                      (unsigned long long)act::uncoveredInitOnly, (unsigned long long)act::uncoveredOther,
                      (unsigned long long)act::uncoveredDefined, (unsigned long long)act::uncoveredSupport);
+    if (act::extraResultRet || act::extraResultFill || act::extraResultOther || act::extraOther ||
+            act::extraSupportBits)
+        std::fprintf(stderr, "AE_MEMO_EXTRA_KINDS defined_result_ret=%llu defined_result_fill=%llu "
+                     "defined_result_other=%llu defined_other=%llu support_bits=%llu\n",
+                     (unsigned long long)act::extraResultRet, (unsigned long long)act::extraResultFill,
+                     (unsigned long long)act::extraResultOther, (unsigned long long)act::extraOther,
+                     (unsigned long long)act::extraSupportBits);
     if (std::getenv("AE_MEMO_HEADS_ALL"))
         for (const auto& [head, entry] : act::liveByHead)
             std::fprintf(stderr, "AE_ACT_LIVE_REFUSED_HEAD head=%u function=%s count=%llu\n", head,
