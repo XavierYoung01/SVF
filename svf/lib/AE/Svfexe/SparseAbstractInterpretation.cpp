@@ -226,6 +226,11 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     return hasFeasiblePredecessor;
 }
 
+static const Option<bool> ComponentMemoGuardInputs(
+    "ae-component-memo-guard-inputs",
+    "Include select conditions and the guards of a phi's incoming edges in the component memo key",
+    true);
+
 static const Option<bool> ComponentMemoTransferOperands(
     "ae-component-memo-transfer-operands",
     "Include store destinations and actual call arguments in the component memo key",
@@ -254,6 +259,31 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
                 copyValue(multi->getOpVar(index));
         else
             copyValue(statement->getSrcNode());
+
+        // A select also reads its condition, and a phi reads what
+        // isBranchEdgeFeasibleAt reads for each guarded incoming edge: the
+        // edge condition and the pointer of a null comparison. Without them a
+        // hit could put back a result computed under a narrower guard.
+        if (ComponentMemoGuardInputs())
+        {
+            if (const auto* select = SVFUtil::dyn_cast<SelectStmt>(statement))
+                copyValue(select->getCondition());
+            else if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
+                for (u32_t index = 0; index < phi->getOpVarNum(); ++index)
+                {
+                    const ICFGEdge* edge = icfg->getICFGEdge(phi->getOpICFGNode(index), node, ICFGEdge::IntraCF);
+                    const auto* guarded = edge ? SVFUtil::dyn_cast<IntraCFGEdge>(edge) : nullptr;
+                    const SVFVar* condition = guarded ? guarded->getCondition() : nullptr;
+                    if (!condition)
+                        continue;
+                    copyValue(condition);
+                    if (condition->getInEdges().empty())
+                        continue;
+                    if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(*condition->getInEdges().begin()))
+                        if (const ValVar* operand = nullComparisonOperand(*cmp))
+                            copyValue(operand);
+                }
+        }
 
         if (includeTransferOperands)
             if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(statement))
