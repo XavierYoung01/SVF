@@ -27,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <utility>
 
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "Graphs/SparseObjGraph.h"
@@ -111,6 +112,13 @@ protected:
     void ovlEnableTables() override;
     void actTake(const ICFGNode* node, ActTables& out) override;
     void actPut(const ICFGNode* node, ActTables& in) override;
+    std::optional<NodeBS> actCheckSupport(const ICFGNode* node) const override
+    {
+        const auto found = std::as_const(memoryDefinitionSupport_).find(node);
+        if (found == memoryDefinitionSupport_.end())
+            return std::nullopt;
+        return found->second;
+    }
     /// Memory-definition support per node (integrated reuse moves it aside).
     using MemorySupport = summary::JournaledMap<NodeSlotMap<ICFGNode, NodeBS>>;
     MemorySupport& memorySupport()

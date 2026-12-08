@@ -751,7 +751,7 @@ Counter phaseConsidered{0}, phaseAligned{0}, phaseIndirect{0}, phaseIndirectExte
 // Memo check: uncovered comparisons whose recomputed state is covered once
 // the cached state's initialized variables also admit the uninitialized case
 // (only the init marks differ), and the rest.
-Counter uncoveredInitOnly{0}, uncoveredOther{0};
+Counter uncoveredInitOnly{0}, uncoveredOther{0}, uncoveredDefined{0}, uncoveredSupport{0};
 std::vector<std::uint8_t> lastRunEmpty; // by head id: the last run never reached the head
 // AE_ACT_HIT_CASES (diagnostic): a hit whose memo run had the same parent
 // activation as the current one (a loop in the caller) or another parent.
@@ -1372,6 +1372,16 @@ AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapsho
     std::vector<const ICFGNode*> nodes;
     collectNodes(comp, nodes);
     ActCheckSnapshot snapshot;
+    // The defined values and support of the tables currently in force (the
+    // live frame, or the memo run's under ovl::Force).
+    const auto withTables = [&](const ICFGNode* node)
+    {
+        ActCheckState& entry = snapshot.at(node);
+        const auto defined = std::as_const(definedValues_).find(node);
+        if (defined != definedValues_.end())
+            entry.defined = defined->second;
+        entry.support = actCheckSupport(node);
+    };
     if (ovl::Frame* frame = ovl::on ? ovl::resolve(nodes.front()->getId()) : nullptr)
     {
         ovl::Frame* prev = frame->prev.get();
@@ -1388,6 +1398,7 @@ AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapsho
             if (live != abstractTrace_.end())
             {
                 snapshot.emplace(node, ActCheckState{live->second, "live"});
+                withTables(node);
                 continue;
             }
             if (!prev || !prevRun)
@@ -1402,7 +1413,10 @@ AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapsho
             else if (ovl::producerAt(prev, node->getId()) != prevRun)
                 snapshot.emplace(node, ActCheckState{std::nullopt, "wrong-producer"});
             else
+            {
                 snapshot.emplace(node, ActCheckState{old->second, "put-back"});
+                withTables(node);
+            }
         }
         return snapshot;
     }
@@ -1411,7 +1425,10 @@ AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapsho
     {
         const auto live = abstractTrace_.find(node);
         if (live != abstractTrace_.end())
+        {
             snapshot.emplace(node, ActCheckState{live->second, "live"});
+            withTables(node);
+        }
         else
         {
             const auto retired = actRetired_.find(node);
@@ -1420,14 +1437,19 @@ AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapsho
             else if (retired->second.producer != memoRun)
                 snapshot.emplace(node, ActCheckState{std::nullopt, "wrong-producer"});
             else
-                snapshot.emplace(node, ActCheckState{retired->second.state, "put-back"});
+            {
+                ActCheckState entry{retired->second.state, "put-back"};
+                entry.defined = retired->second.defined;
+                entry.support = retired->second.support;
+                snapshot.emplace(node, std::move(entry));
+            }
         }
     }
     return snapshot;
 }
 
 std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
-    const ICFGNode* head, const ActCheckSnapshot& expected) const
+    const ICFGNode* head, const ActCheckSnapshot& expected, std::map<std::string, std::size_t>& cells) const
 {
     bool changed = false, grew = false;
     static const bool explain = std::getenv("AE_ACT_MEMO_EXPLAIN") != nullptr;
@@ -1436,6 +1458,47 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
     for (const auto& [node, snapshot] : expected)
     {
         const auto& before = snapshot.state;
+        // The other tables a hit puts back (Reviewer #2903, check 4): a
+        // recomputed definition or support bit the put-back lacks grows
+        // the hit outside the trace states.
+        {
+            static const bool rows = std::getenv("AE_MEMO_UNCOVERED_ROWS") != nullptr;
+            const auto compareTable = [&](const char* table, const std::optional<NodeBS>& cached,
+                                          const std::optional<NodeBS>& fresh)
+            {
+                static const NodeBS empty;
+                const NodeBS& c = cached ? *cached : empty;
+                const NodeBS& f = fresh ? *fresh : empty;
+                if (c == f)
+                    return;
+                changed = true;
+                ++cells[table];
+                if (c.contains(f))
+                    return;
+                grew = true;
+                ++cells[std::string(table) + "-grew"];
+                ++(table[0] == 'd' ? act::uncoveredDefined : act::uncoveredSupport);
+                if (rows)
+                {
+                    NodeBS extra = f;
+                    extra.intersectWithComplement(c);
+                    std::string ids;
+                    unsigned shown = 0;
+                    for (NodeID id : extra)
+                        if (shown++ < 8)
+                            ids += (ids.empty() ? "" : ",") + std::to_string(id);
+                    SVFUtil::errs() << "AE_MEMO_UNCOVERED_TABLE_ROW arm=box head=" << head->getId() << " function="
+                                    << (head->getFun() ? head->getFun()->getName() : std::string("-"))
+                                    << " node=" << node->getId() << " table=" << table << " source="
+                                    << snapshot.source << " extra=" << extra.count() << ":" << ids << '\n';
+                }
+            };
+            std::optional<NodeBS> freshDefined;
+            if (const auto d = std::as_const(definedValues_).find(node); d != definedValues_.end())
+                freshDefined = d->second;
+            compareTable("defined", snapshot.defined, freshDefined);
+            compareTable("memory-support", snapshot.support, actCheckSupport(node));
+        }
         const auto live = abstractTrace_.find(node);
         if (live == abstractTrace_.end())
         {
@@ -1586,6 +1649,10 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
                                 << " node=" << node->getId() << " init_only=" << initOnly
                                 << " vars=" << (initVars.empty() ? "-" : initVars) << '\n';
         }
+        if (!before || !before->isIdenticalTo(live->second))
+            ++cells["trace"];
+        if (uncovered)
+            ++cells["trace-grew"];
         grew |= uncovered;
         // AE_ACT_MEMO_NARROW (diagnostic): name the node behind each covered
         // change, so a narrower count can be split by node kind.
@@ -2242,9 +2309,10 @@ void AbstractInterpretation::actFinish()
                      (unsigned long long)act::phaseIndirect, (unsigned long long)act::phaseIndirectExternal,
                      (unsigned long long)act::phaseIndirectNoTargets, (unsigned long long)act::phaseIndirectMulti,
                      (unsigned long long)act::phaseDirectExternal, (unsigned long long)act::phaseNoValue);
-    if (act::uncoveredInitOnly || act::uncoveredOther)
-        std::fprintf(stderr, "AE_MEMO_UNCOVERED_KINDS init_only=%llu other=%llu\n",
-                     (unsigned long long)act::uncoveredInitOnly, (unsigned long long)act::uncoveredOther);
+    if (act::uncoveredInitOnly || act::uncoveredOther || act::uncoveredDefined || act::uncoveredSupport)
+        std::fprintf(stderr, "AE_MEMO_UNCOVERED_KINDS init_only=%llu other=%llu defined_grew=%llu support_grew=%llu\n",
+                     (unsigned long long)act::uncoveredInitOnly, (unsigned long long)act::uncoveredOther,
+                     (unsigned long long)act::uncoveredDefined, (unsigned long long)act::uncoveredSupport);
     if (std::getenv("AE_MEMO_HEADS_ALL"))
         for (const auto& [head, entry] : act::liveByHead)
             std::fprintf(stderr, "AE_ACT_LIVE_REFUSED_HEAD head=%u function=%s count=%llu\n", head,

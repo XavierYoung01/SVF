@@ -790,10 +790,25 @@ protected:
     {
         std::optional<State> state;
         const char* source;
+        /// The other node tables a hit puts back (actPut): the defined
+        /// values and, on the full-sparse engines, the memory-definition
+        /// support. Absent means empty.
+        std::optional<NodeBS> defined{};
+        std::optional<NodeBS> support{};
     };
     using ActCheckSnapshot = std::map<const ICFGNode*, ActCheckState>;
     ActCheckSnapshot actCheckSnapshot(const ICFGWTOComp* comp) const;
-    std::pair<bool, bool> actCheckChanged(const ICFGNode* head, const ActCheckSnapshot& expected) const;
+    /// Compares every table a hit puts back: trace states, defined values and
+    /// memory-definition support. `cells` receives per-table counts of
+    /// changed and grown cells (`<table>` and `<table>-grew`).
+    std::pair<bool, bool> actCheckChanged(const ICFGNode* head, const ActCheckSnapshot& expected,
+                                          std::map<std::string, std::size_t>& cells) const;
+    /// The node's memory-definition support in the current tables (none on
+    /// engines without it).
+    virtual std::optional<NodeBS> actCheckSupport(const ICFGNode*) const
+    {
+        return std::nullopt;
+    }
     static bool actEmptyOn();
     virtual void actTake(const ICFGNode* node, ActTables& out);
     virtual void actPut(const ICFGNode* node, ActTables& in);

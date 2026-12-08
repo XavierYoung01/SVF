@@ -1507,7 +1507,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                     stateGrew |= grew != 0;
                 }
                 if (actEmptyOn())
-                    std::tie(stateChanged, stateGrew) = actCheckChanged(head, expected);
+                    std::tie(stateChanged, stateGrew) = actCheckChanged(head, expected, counts.changedCells);
                 counts.narrower += stateChanged && !stateGrew;
                 counts.uncovered += stateGrew;
                 counts.outcomes += journal.outcomeChanged();
