@@ -2213,9 +2213,126 @@ void AbstractInterpretation::assumeBranch(const IntraCFGEdge* edge,
         denseState = bottomState();
 }
 
+void AbstractInterpretation::noteBranchDecision(const IntraCFGEdge* edge, const ICFGNode* predecessor,
+        bool prunedOnBottom, const char* kind)
+{
+    // Only the decision at the branch itself, from a non-Bottom state.
+    if (predecessor != edge->getSrcNode() || !hasAbsState(predecessor) || state(predecessor).isBottom())
+        return;
+    BottomBranchObservation& seen = bottomBranches_[edge];
+    seen.last = prunedOnBottom;
+    if (prunedOnBottom)
+    {
+        seen.ever = true;
+        seen.kind = kind;
+    }
+}
+
+void AbstractInterpretation::noteJoin(const ICFGNode* node, bool dropped, const char* kind)
+{
+    if (!hasAbsState(node) || state(node).isBottom())
+        return;
+    BottomBranchObservation& seen = bottomJoins_[node];
+    seen.last = dropped;
+    if (dropped)
+    {
+        seen.ever = true;
+        seen.kind = kind;
+    }
+}
+
+void AbstractInterpretation::noteDetectorOperands(const ICFGNode* node, const SVFStmt* stmt, const char* kind,
+        const std::vector<const SVFVar*>& operands)
+{
+    if (!hasAbsState(node) || state(node).isBottom())
+        return;
+    const State& box = state(node);
+    NodeID bottom = 0;
+    for (const SVFVar* operand : operands)
+    {
+        const auto* value = operand ? SVFUtil::dyn_cast<ValVar>(operand) : nullptr;
+        if (!value || !adapter_.contains(*value))
+            continue;
+        const SVF::Variable variable = adapter_.variable(*value);
+        if (box.hasValue(variable) &&
+                (value->isPointer() ? box.addressSet(variable).isBottom() : box.interval(variable).isBottom()))
+        {
+            bottom = value->getId();
+            break;
+        }
+    }
+    BottomDetectorRead& seen = bottomDetectorReads_[{node->getId(), stmt ? stmt->getEdgeID() : 0, kind}];
+    ++(bottom ? seen.bottomVisits : seen.otherVisits);
+    seen.last = bottom;
+    if (bottom)
+        seen.any = bottom;
+}
+
+void AbstractInterpretation::reportBottomBranches(const std::string& label)
+{
+    std::size_t reads = 0, last = 0;
+    for (const auto& [key, seen] : bottomDetectorReads_)
+    {
+        if (!seen.bottomVisits)
+            continue;
+        ++reads;
+        last += seen.last != 0;
+        const ICFGNode* node = icfg->getICFGNode(std::get<0>(key));
+        SVFUtil::outs() << "AE_BOTTOM_DETECTOR pass=" << label << " arm=" << memoCheckArm()
+                        << " node=" << std::get<0>(key) << " statement=" << std::get<1>(key)
+                        << " kind=" << std::get<2>(key) << " operand=" << seen.any
+                        << " bottom_visits=" << seen.bottomVisits << " nonbottom_visits=" << seen.otherVisits
+                        << " last_bottom=" << (seen.last != 0)
+                        << " function=" << (node->getFun() ? node->getFun()->getName() : std::string("-"))
+                        << " location=" << node->getSourceLoc() << '\n';
+    }
+    SVFUtil::outs() << "AE_BOTTOM_DETECTOR_CENSUS pass=" << label << " arm=" << memoCheckArm()
+                    << " reads=" << reads << " last_bottom=" << last << " checks=" << bottomDetectorReads_.size()
+                    << '\n';
+    bottomDetectorReads_.clear();
+    std::size_t joins = 0, joinsEver = 0;
+    for (const auto& [node, seen] : bottomJoins_)
+    {
+        joinsEver += seen.ever;
+        if (!seen.last)
+            continue;
+        ++joins;
+        SVFUtil::outs() << "AE_BOTTOM_JOIN pass=" << label << " arm=" << memoCheckArm() << " kind=" << seen.kind
+                        << " node=" << node->getId()
+                        << " function=" << (node->getFun() ? node->getFun()->getName() : std::string("-"))
+                        << " location=" << node->getSourceLoc() << '\n';
+    }
+    SVFUtil::outs() << "AE_BOTTOM_JOIN_CENSUS pass=" << label << " arm=" << memoCheckArm() << " joins=" << joins
+                    << " ever=" << joinsEver << " observed=" << bottomJoins_.size() << '\n';
+    bottomJoins_.clear();
+    std::size_t final = 0, ever = 0;
+    for (const auto& [edge, seen] : bottomBranches_)
+    {
+        ever += seen.ever;
+        if (!seen.last)
+            continue;
+        ++final;
+        const ICFGNode* src = edge->getSrcNode();
+        SVFUtil::outs() << "AE_BOTTOM_BRANCH pass=" << label << " arm=" << memoCheckArm()
+                        << " kind=" << seen.kind << " node=" << src->getId() << " edge=" << src->getId()
+                        << "->" << edge->getDstNode()->getId() << " cond=" << edge->getSuccessorCondValue()
+                        << " function=" << (src->getFun() ? src->getFun()->getName() : std::string("-"))
+                        << " location=" << src->getSourceLoc() << '\n';
+    }
+    SVFUtil::outs() << "AE_BOTTOM_BRANCH_CENSUS pass=" << label << " arm=" << memoCheckArm()
+                    << " edges=" << final << " ever=" << ever << " observed=" << bottomBranches_.size() << '\n';
+    bottomBranches_.clear();
+}
+
 bool AbstractInterpretation::isBranchEdgeFeasibleAt(
     const IntraCFGEdge* edge, const ICFGNode* predecessor)
 {
+    // Census (Room #2946 (i)): a prune whose condition or switch value is Bottom.
+    const auto decide = [&](bool feasible, bool bottom, const char* kind)
+    {
+        noteBranchDecision(edge, predecessor, !feasible && bottom, kind);
+        return feasible;
+    };
     const SVFVar* condition = edge->getCondition();
     assert(condition && "branch condition is missing");
     if (condition->getInEdges().empty())
@@ -2227,16 +2344,20 @@ bool AbstractInterpretation::isBranchEdgeFeasibleAt(
                 branch->getSuccessorCondValue(1) == 0)
         {
             Interval value = getInterval(condition, predecessor);
+            const bool bottom = value.isBottom();
             value.meetWith(
                 Interval::singleton(Rational(edge->getSuccessorCondValue())));
-            return !value.isBottom();
+            return decide(!value.isBottom(), bottom, "box-condition");
         }
-        return isSwitchBranchEdgeFeasible(edge,
-                                          getInterval(condition, predecessor));
+        const Interval input = getInterval(condition, predecessor);
+        return decide(isSwitchBranchEdgeFeasible(edge, input), input.isBottom(), "box-switch");
     }
     const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(*condition->getInEdges().begin());
     if (!cmp)
-        return isSwitchBranchEdgeFeasible(edge, getInterval(condition, predecessor));
+    {
+        const Interval input = getInterval(condition, predecessor);
+        return decide(isSwitchBranchEdgeFeasible(edge, input), input.isBottom(), "box-switch");
+    }
     if (const ValVar* operand = nullComparisonOperand(*cmp))
     {
         const AddressSet addresses = getAddressSet(operand, predecessor);
@@ -2245,12 +2366,13 @@ bool AbstractInterpretation::isBranchEdgeFeasibleAt(
             (edge->getSuccessorCondValue() == 1);
         if (!addresses.isBottom() && !hasUnknownPointerAddress(addresses) &&
                 refineNullComparison(addresses, equal).isBottom())
-            return false;
+            return decide(false, false, "box-null");
     }
     SVF::Interval result = getInterval(condition, predecessor);
+    const bool bottom = result.isBottom();
     result.meetWith(SVF::Interval::singleton(
                         SVF::Rational(edge->getSuccessorCondValue())));
-    return !result.isBottom();
+    return decide(!result.isBottom(), bottom, "box-cmp");
 }
 
 } // namespace SVF

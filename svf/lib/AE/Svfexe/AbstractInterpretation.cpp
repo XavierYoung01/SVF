@@ -47,6 +47,251 @@
 #include <utility>
 
 using namespace SVF;
+
+// AE_MEMO_UNCOVERED_ROWS (diagnostic, Room #2855/#2861): the interpreter and
+// component head of the memo check being counted, for StateEqual::uncovered.
+const AbstractInterpretation*& memoCheckSelf()
+{
+    static thread_local const AbstractInterpretation* self = nullptr;
+    return self;
+}
+const ICFGNode*& memoCheckHead()
+{
+    static thread_local const ICFGNode* head = nullptr;
+    return head;
+}
+// v2.4: the return slots the checked component's calls set aside; they are
+// compared after their own component (compareRetSlots), so the table hooks
+// skip them.
+const std::vector<const ICFGNode*>*& memoCheckRets()
+{
+    static thread_local const std::vector<const ICFGNode*>* rets = nullptr;
+    return rets;
+}
+static bool memoDeferredRet(const ICFGNode* node)
+{
+    const auto* rets = memoCheckRets();
+    return rets && std::find(rets->begin(), rets->end(), node) != rets->end();
+}
+
+// Memo-check bitset tables (diagnostic, Room #2924/#2928/#2932): totals per
+// pass, printed with AE_COMPONENT_MEMO_CHECK.
+struct MemoTableKinds
+{
+    std::size_t initOnly = 0, other = 0, definedGrew = 0, supportGrew = 0, definedChanged = 0, supportChanged = 0;
+    std::size_t resultRet = 0, resultRetSame = 0, resultFill = 0, resultOther = 0, definedOther = 0,
+                supportBits = 0;
+};
+static MemoTableKinds& memoTableKinds()
+{
+    static thread_local MemoTableKinds kinds;
+    return kinds;
+}
+static bool memoRows()
+{
+    static const bool rows = std::getenv("AE_MEMO_UNCOVERED_ROWS") != nullptr;
+    return rows;
+}
+static std::string memoBitList(const NodeBS& bits)
+{
+    std::string text = std::to_string(bits.count()) + ":";
+    bool first = true;
+    for (const NodeID id : bits)
+    {
+        text += (first ? "" : ",") + std::to_string(id);
+        first = false;
+    }
+    return text;
+}
+static void memoTableRow(const char* kind, const char* arm, const ICFGNode* node, const char* table,
+                         const NodeBS& bits, const std::string& kinds = "")
+{
+    const ICFGNode* head = memoCheckHead();
+    SVFUtil::errs() << kind << " arm=" << arm
+                    << " head=" << (head ? static_cast<long>(head->getId()) : -1L)
+                    << " function=" << (node->getFun() ? node->getFun()->getName() : std::string("-"))
+                    << " node=" << node->getId() << " table=" << table << " extra=" << memoBitList(bits);
+    if (!kinds.empty())
+        SVFUtil::errs() << " kinds=" << kinds;
+    SVFUtil::errs() << '\n';
+}
+
+const char* AbstractInterpretation::classifyExtraDefined(const ICFGNode* node, NodeID bit) const
+{
+    const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+    const RetICFGNode* ret = call ? call->getRetICFGNode() : nullptr;
+    const SVFVar* result = ret ? ret->getActualRet() : nullptr;
+    if (!result || result->getId() != bit)
+        return "other";
+    bool hasRetPE = false;
+    for (const SVFStmt* stmt : ret->getSVFStmts())
+        if (const auto* pe = SVFUtil::dyn_cast<RetPE>(stmt))
+            hasRetPE |= pe->getLHSVar() == result;
+    const std::size_t level = summary::Journal::get().level();
+    if (hasRetPE)
+        // The return phase rewrites the result only if the return node is in
+        // a later component than the call: a return node the checked
+        // component itself wrote stays open.
+        return abstractTrace_.checkedBefore(ret, level) ? "result_ret_same" : "result_ret";
+    // No RetPE: the cached value must be the fill default or wider.
+    const auto* var = SVFUtil::dyn_cast<ValVar>(result);
+    if (!var || !adapter_.contains(*var))
+        return "result_other";
+    std::optional<State> old;
+    if (const auto saved = abstractTrace_.checkedBefore(node, level))
+        old = *saved;
+    else if (const auto found = abstractTrace_.find(node); found != abstractTrace_.end())
+        old = found->second;
+    if (!old)
+        return "result_other";
+    State filled = *old;
+    const_cast<AbstractInterpretation*>(this)->assignValue(
+        filled, adapter_.variable(*var), var->isPointer() ? SVF::Interval::bottom() : SVF::Interval::top(),
+        var->isPointer() ? blackHoleAddressSet() : SVF::AddressSet::bottom());
+    return filled.isSubsetOf(*old) == CheckResult::True ? "result_fill" : "result_other";
+}
+
+void AbstractInterpretation::DefinedBits::bits(const ICFGNode* node, const std::optional<NodeBS>& before,
+        const std::optional<NodeBS>& after, summary::CellChanges& changes)
+{
+    static_assert(summary::MemoBits<DefinedBits, const ICFGNode*, NodeBS>::hooked &&
+                  summary::MemoBits<SupportBits, const ICFGNode*, NodeBS>::hooked,
+                  "the bitset tables must count missing and extra bits");
+    if (memoDeferredRet(node))
+        return;
+    const NodeBS empty;
+    const NodeBS& old = before ? *before : empty;
+    const NodeBS& fresh = after ? *after : empty;
+    NodeBS missing = fresh;
+    missing.intersectWithComplement(old);
+    NodeBS extra = old;
+    extra.intersectWithComplement(fresh);
+    MemoTableKinds& kinds = memoTableKinds();
+    ++kinds.definedChanged;
+    if (!missing.empty())
+    {
+        ++changes.grew;
+        ++kinds.definedGrew;
+        if (memoRows())
+            memoTableRow("AE_MEMO_UNCOVERED_TABLE_ROW", memoCheckSelf() ? memoCheckSelf()->memoCheckArm() : "?", node, "defined", missing);
+    }
+    if (extra.empty())
+        return;
+    ++changes.extra;
+    const AbstractInterpretation* self = memoCheckSelf();
+    bool open = false;
+    std::string list;
+    for (const NodeID bit : extra)
+    {
+        const std::string kind = self ? self->classifyExtraDefined(node, bit) : "other";
+        if (kind == "result_ret")
+            ++kinds.resultRet;
+        else if (kind == "result_fill")
+            ++kinds.resultFill;
+        else
+        {
+            open = true;
+            if (kind == "result_ret_same")
+                ++kinds.resultRetSame;
+            else if (kind == "result_other")
+                ++kinds.resultOther;
+            else
+                ++kinds.definedOther;
+        }
+        list += (list.empty() ? "" : ",") + std::to_string(bit) + ":" + kind;
+    }
+    if (open)
+    {
+        ++changes.extraOpen;
+        if (memoRows())
+            memoTableRow("AE_MEMO_EXTRA_ROW", memoCheckSelf() ? memoCheckSelf()->memoCheckArm() : "?", node, "defined", extra, list);
+    }
+}
+
+void AbstractInterpretation::SupportBits::bits(const ICFGNode* node, const std::optional<NodeBS>& before,
+        const std::optional<NodeBS>& after, summary::CellChanges& changes)
+{
+    const NodeBS empty;
+    const NodeBS& old = before ? *before : empty;
+    const NodeBS& fresh = after ? *after : empty;
+    NodeBS missing = fresh;
+    missing.intersectWithComplement(old);
+    NodeBS extra = old;
+    extra.intersectWithComplement(fresh);
+    MemoTableKinds& kinds = memoTableKinds();
+    ++kinds.supportChanged;
+    if (!missing.empty())
+    {
+        ++changes.grew;
+        ++kinds.supportGrew;
+        if (memoRows())
+            memoTableRow("AE_MEMO_UNCOVERED_TABLE_ROW", memoCheckSelf() ? memoCheckSelf()->memoCheckArm() : "?", node, "memory-support", missing);
+    }
+    if (extra.empty())
+        return;
+    // Every memory-support extra is open: its routed value must be compared.
+    ++changes.extra;
+    ++changes.extraOpen;
+    kinds.supportBits += extra.count();
+    if (memoRows())
+        memoTableRow("AE_MEMO_EXTRA_ROW", memoCheckSelf() ? memoCheckSelf()->memoCheckArm() : "?", node, "memory-support", extra);
+}
+
+std::string AbstractInterpretation::describeMemoVariable(SVF::Variable variable) const
+{
+    if (const ValVar* var = adapter_.value(variable))
+        return std::to_string(var->getId()) + (var->isPointer() ? ":ptr" : ":int");
+    return "content";
+}
+
+// V1 classification of an uncovered memo-check state (Reviewer #2861). The
+// row is init-only when the domain's own leq places the recomputed state
+// inside the cached one once the cached initialized variables also admit
+// the uninitialized case. Variables whose numeric mark alone differs are
+// listed; `address` means the address marks were needed as well.
+void AbstractInterpretation::StateEqual::uncovered(const ICFGNode* node, const std::optional<State>& before,
+        const std::optional<State>& after)
+{
+    static_assert(summary::MemoUncovered<StateEqual, const ICFGNode*, State>::hooked,
+                  "the trace table must report uncovered states");
+    if (memoDeferredRet(node))
+        return;
+    static const bool rows = std::getenv("AE_MEMO_UNCOVERED_ROWS") != nullptr;
+    if (!rows)
+        return;
+    const AbstractInterpretation* self = memoCheckSelf();
+    bool initOnly = false;
+    std::string vars;
+    if (before && after)
+    {
+        State widened = *before;
+        for (SVF::Variable variable : before->initializedVariables())
+            if (after->numericalMayBeUninitialized(variable) && !before->numericalMayBeUninitialized(variable))
+            {
+                widened.addUninitializedNumericalAlternative(variable);
+                vars += (vars.empty() ? "" : ",") + (self ? self->describeMemoVariable(variable) : std::string("?"));
+            }
+        initOnly = after->isSubsetOf(widened) == CheckResult::True;
+        if (!initOnly)
+        {
+            for (SVF::Variable variable : before->initializedVariables())
+            {
+                widened.addUninitializedNumericalAlternative(variable);
+                widened.addUninitializedAddressAlternative(variable);
+            }
+            initOnly = after->isSubsetOf(widened) == CheckResult::True;
+            if (initOnly)
+                vars += vars.empty() ? "address" : ",address";
+        }
+    }
+    ++(initOnly ? memoTableKinds().initOnly : memoTableKinds().other);
+    const ICFGNode* head = memoCheckHead();
+    SVFUtil::errs() << "AE_MEMO_UNCOVERED_ROW arm=" << (self ? self->memoCheckArm() : "?")
+                    << " head=" << (head ? static_cast<long>(head->getId()) : -1L)
+                    << " function=" << (node->getFun() ? node->getFun()->getName() : std::string("-"))
+                    << " node=" << node->getId() << " before=" << (before ? 1 : 0)
+                    << " init_only=" << initOnly << " vars=" << (vars.empty() ? "-" : vars) << '\n';
+}
 using namespace SVFUtil;
 
 static const Option<bool> ComponentMemoEnabled(
@@ -402,7 +647,11 @@ void AbstractInterpretation::analyse()
             uncovered += check.uncovered;
             outcomes += check.outcomes;
             inventory += check.inventory;
-            if (!check.narrower && !check.uncovered && !check.outcomes && !check.inventory)
+            bool tableBits = false;
+            for (const auto& [table, count] : check.changedCells)
+                tableBits |= count && (table.size() > 5 && (table.find("-grew") != std::string::npos ||
+                                                            table.find("-extra") != std::string::npos));
+            if (!check.narrower && !check.uncovered && !check.outcomes && !check.inventory && !tableBits)
                 continue;
             SVFUtil::outs() << "AE_COMPONENT_MEMO_HEAD pass=" << label
                             << " head=" << head->getId() << " function=" << head->getFun()->getName()
@@ -422,9 +671,21 @@ void AbstractInterpretation::analyse()
             SVFUtil::outs() << "AE_MEMO_RET_PHASE pass=" << label << " compared=" << retCompared
                             << " changed=" << retChanged << " pending=" << memoRetSlots_.size()
                             << " overwritten=" << memoRetOverwritten_ << '\n';
+        MemoTableKinds& kinds = memoTableKinds();
+        SVFUtil::outs() << "AE_MEMO_UNCOVERED_KINDS pass=" << label << " init_only=" << kinds.initOnly
+                        << " other=" << kinds.other << " defined_grew=" << kinds.definedGrew
+                        << " support_grew=" << kinds.supportGrew << " defined_changed=" << kinds.definedChanged
+                        << " support_changed=" << kinds.supportChanged << '\n';
+        SVFUtil::outs() << "AE_MEMO_EXTRA_KINDS pass=" << label << " defined_result_ret=" << kinds.resultRet
+                        << " defined_result_ret_same=" << kinds.resultRetSame
+                        << " defined_result_fill=" << kinds.resultFill
+                        << " defined_result_other=" << kinds.resultOther << " defined_other=" << kinds.definedOther
+                        << " support_bits=" << kinds.supportBits << '\n';
+        kinds = MemoTableKinds{};
     }
     memoRetSlots_.clear();
     memoRetOverwritten_ = 0;
+    reportBottomBranches(label);
     componentMemo_.activations.endPass(label.c_str());
 }
 
@@ -1481,6 +1742,9 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                 auto& counts = componentMemoChecks_[head];
                 ++counts.hits;
                 bool stateChanged = false, stateGrew = false;
+                memoCheckSelf() = this;
+                memoCheckHead() = head;
+                memoCheckRets() = &rets;
                 for (const auto& change : journal.changedCells())
                 {
                     const std::string name = change.table;
@@ -1530,7 +1794,18 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                                             << '\n';
                         }
                     }
+                    // Bitset tables (diagnostic, Room #2928/#2932).
+                    if (name == "defined" || name == "memory-support")
+                    {
+                        if (change.grew)
+                            counts.changedCells[name + "-grew"] += change.grew;
+                        if (change.extra)
+                            counts.changedCells[name + "-extra"] += change.extra;
+                        if (change.extraOpen)
+                            counts.changedCells[name + "-extra-open"] += change.extraOpen;
+                    }
                 }
+                memoCheckRets() = nullptr;
                 counts.narrower += stateChanged && !stateGrew;
                 counts.uncovered += stateGrew;
                 counts.outcomes += journal.outcomeChanged();
@@ -2266,9 +2541,15 @@ void AbstractInterpretation::updateStateOnSelect(const SelectStmt* select)
     else
     {
         interval = getInterval(select->getTrueValue(), node);
-        interval.joinWith(getInterval(select->getFalseValue(), node));
+        const SVF::Interval falseInterval = getInterval(select->getFalseValue(), node);
+        const bool trueBottom = interval.isBottom();
+        interval.joinWith(falseInterval);
         addresses = getAddressSet(select->getTrueValue(), node);
-        addresses.joinWith(getAddressSet(select->getFalseValue(), node));
+        const SVF::AddressSet falseAddresses = getAddressSet(select->getFalseValue(), node);
+        const bool trueAddressBottom = addresses.isBottom();
+        addresses.joinWith(falseAddresses);
+        const bool dropped = (trueBottom && trueAddressBottom) || (falseInterval.isBottom() && falseAddresses.isBottom());
+        noteJoin(node, dropped && !(interval.isBottom() && addresses.isBottom()), "select");
     }
     updateValue(select->getRes(), interval, addresses, node);
 
@@ -2280,6 +2561,7 @@ void AbstractInterpretation::updateStateOnPhi(const PhiStmt* phi)
     const ICFGNode* icfgNode = phi->getICFGNode();
     SVF::Interval interval = SVF::Interval::bottom();
     SVF::AddressSet addresses = SVF::AddressSet::bottom();
+    bool droppedBottom = false;
     for (u32_t i = 0; i < phi->getOpVarNum(); i++)
     {
         const ICFGNode* opICFGNode = phi->getOpICFGNode(i);
@@ -2303,12 +2585,15 @@ void AbstractInterpretation::updateStateOnPhi(const PhiStmt* phi)
                     getInterval(phi->getOpVar(i), opICFGNode);
                 interval.joinWith(operandInterval);
 
-                addresses.joinWith(getAddressSet(phi->getOpVar(i),
-                                                 opICFGNode));
+                const SVF::AddressSet operandAddresses = getAddressSet(phi->getOpVar(i), opICFGNode);
+                addresses.joinWith(operandAddresses);
+                droppedBottom |= operandInterval.isBottom() && operandAddresses.isBottom() &&
+                                 !state(opICFGNode).isBottom();
 
             }
         }
     }
+    noteJoin(icfgNode, droppedBottom && !(interval.isBottom() && addresses.isBottom()), "phi");
 
     updateValue(phi->getRes(), interval, addresses, icfgNode);
 

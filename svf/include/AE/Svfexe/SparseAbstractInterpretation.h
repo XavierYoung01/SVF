@@ -119,7 +119,7 @@ protected:
     void recordMemoryDefinition(const ObjVar& object, const ICFGNode* node) override;
     bool lacksMemoryRoute(const ObjVar&, const ICFGNode*, const State&) const override;
     /// Memory-definition support per node (integrated reuse moves it aside).
-    using MemorySupport = summary::JournaledMap<Map<const ICFGNode*, NodeBS>>;
+    using MemorySupport = summary::JournaledMap<Map<const ICFGNode*, NodeBS>, SupportBits>;
     MemorySupport& memorySupport()
     {
         return memoryDefinitionSupport_;

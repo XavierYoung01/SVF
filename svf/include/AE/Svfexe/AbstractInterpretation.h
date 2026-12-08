@@ -474,11 +474,45 @@ protected:
         {
             return after.isSubsetOf(before) == CheckResult::True;
         }
+        /// AE_MEMO_UNCOVERED_ROWS (diagnostic): classify an uncovered state.
+        static void uncovered(const ICFGNode* node, const std::optional<State>& before,
+                              const std::optional<State>& after);
         static std::size_t retentionCost(const State&)
         {
             return sizeof(State) + 512;
         }
     };
+    /// Memo check of the bitset tables (diagnostic, Room #2924/#2928/#2932):
+    /// missing bits (recomputed has, cached lacks) make the cell grow; extra
+    /// bits (cached has, recomputed lacks) are counted and classified.
+    struct DefinedBits
+    {
+        bool operator()(const NodeBS& left, const NodeBS& right) const
+        {
+            return left == right;
+        }
+        static void bits(const ICFGNode* node, const std::optional<NodeBS>& before,
+                         const std::optional<NodeBS>& after, summary::CellChanges& changes);
+    };
+    struct SupportBits
+    {
+        bool operator()(const NodeBS& left, const NodeBS& right) const
+        {
+            return left == right;
+        }
+        static void bits(const ICFGNode* node, const std::optional<NodeBS>& before,
+                         const std::optional<NodeBS>& after, summary::CellChanges& changes);
+    };
+    /// Kind of an extra defined bit at node: result_ret, result_ret_same,
+    /// result_fill, result_other or other.
+    const char* classifyExtraDefined(const ICFGNode* node, NodeID bit) const;
+    /// The memo check's V1 classification names a variable by id, type and,
+    /// in a relational arm, its packs.
+    virtual std::string describeMemoVariable(SVF::Variable variable) const;
+    virtual const char* memoCheckArm() const
+    {
+        return "box";
+    }
     struct ComponentInputEqual
     {
         bool operator()(const ComponentInput& left, const ComponentInput& right) const
@@ -762,7 +796,40 @@ protected:
     std::unordered_map<const ICFGNode*, MemoRetSlot> memoRetSlots_;
     std::size_t memoRetOverwritten_ = 0;
     ComponentContext activeCallContext_;
-    summary::JournaledMap<Map<const ICFGNode*, NodeBS>> definedValues_{"defined", 20};
+    summary::JournaledMap<Map<const ICFGNode*, NodeBS>, DefinedBits> definedValues_{"defined", 20};
+    /// Bottom-decided branch census (diagnostic, Room #2946/#2949): the last
+    /// decision on each edge from a non-Bottom predecessor state, and whether
+    /// any decision pruned it on a Bottom condition or pack.
+    struct BottomBranchObservation
+    {
+        bool last = false;
+        bool ever = false;
+        const char* kind = "";
+    };
+    std::map<const IntraCFGEdge*, BottomBranchObservation> bottomBranches_;
+    void noteBranchDecision(const IntraCFGEdge* edge, const ICFGNode* predecessor, bool prunedOnBottom,
+                            const char* kind);
+    void reportBottomBranches(const std::string& label);
+    /// A phi or select that dropped an operand Bottom in both facets while
+    /// its result is not Bottom (diagnostic, the id3 control): last decision.
+    std::map<const ICFGNode*, BottomBranchObservation> bottomJoins_;
+    void noteJoin(const ICFGNode* node, bool dropped, const char* kind);
+public:
+    /// Detector-read-Bottom census (diagnostic, Room #3002/#3005): per check,
+    /// visits whose operand is Bottom in the facet the check uses (addresses
+    /// for a pointer, the interval otherwise) at a non-Bottom node state, and
+    /// whether the last visit saw one. Read without side effects.
+    void noteDetectorOperands(const ICFGNode* node, const SVFStmt* stmt, const char* kind,
+                              const std::vector<const SVFVar*>& operands);
+protected:
+    struct BottomDetectorRead
+    {
+        std::size_t bottomVisits = 0;
+        std::size_t otherVisits = 0;
+        NodeID last = 0; ///< operand Bottom on the last visit, 0 if none
+        NodeID any = 0;
+    };
+    std::map<std::tuple<NodeID, EdgeID, std::string>, BottomDetectorRead> bottomDetectorReads_;
 
     struct LoopAddressGrowth
     {

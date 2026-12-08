@@ -84,6 +84,26 @@ Interval accessOffsetForObject(const BufOverflowDetector& detector, const SVFVar
  * @param as Reference to the abstract state.
  * @param node Pointer to the ICFG node.
  */
+
+namespace
+{
+// Detector-read-Bottom census (diagnostic, Room #3002).
+std::vector<const SVFVar*> gepOperands(const GepStmt* gep)
+{
+    std::vector<const SVFVar*> operands{gep->getRHSVar()};
+    for (const auto& [index, type] : gep->getOffsetVarAndGepTypePairVec())
+        operands.push_back(index);
+    return operands;
+}
+std::vector<const SVFVar*> callOperands(const CallICFGNode* call)
+{
+    std::vector<const SVFVar*> operands;
+    for (u32_t i = 0; i < call->arg_size(); ++i)
+        operands.push_back(call->getArgument(i));
+    return operands;
+}
+}
+
 AbstractInterpretation& BufOverflowDetector::analysis() const
 {
     return analysis_ ? *analysis_ : AbstractInterpretation::getAEInstance();
@@ -100,7 +120,10 @@ void BufOverflowDetector::detect(const ICFGNode* node)
             if (const GepStmt* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
             {
                 if (!observer_)
+                {
                     QueryLedger::instance().visit(node, gep, "buffer-overflow");
+                    ae.noteDetectorOperands(node, gep, "buffer-overflow", gepOperands(gep));
+                }
                 PAG* svfir = PAG::getPAG();
 
                 // Update the GEP object offset from its base
@@ -201,7 +224,10 @@ void BufOverflowDetector::detect(const ICFGNode* node)
         if (SVFUtil::isExtCall(callNode->getCalledFunction()))
         {
             if (!observer_)
+            {
                 QueryLedger::instance().visit(node, nullptr, "buffer-overflow");
+                ae.noteDetectorOperands(node, nullptr, "buffer-overflow", callOperands(callNode));
+            }
             detectExtAPI(callNode);
         }
     }
@@ -701,6 +727,8 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
         if (SVFUtil::isExtCall(callNode->getCalledFunction()))
         {
             QueryLedger::instance().visit(node, nullptr, "null-dereference");
+            AbstractInterpretation::getAEInstance().noteDetectorOperands(node, nullptr, "null-dereference",
+                    callOperands(callNode));
             detectExtAPI(callNode);
         }
     }
@@ -711,6 +739,8 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
             if (const GepStmt* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
             {
                 QueryLedger::instance().visit(node, gep, "null-dereference");
+                AbstractInterpretation::getAEInstance().noteDetectorOperands(node, gep, "null-dereference",
+                        {gep->getRHSVar()});
                 // like llvm bitcode `p = gep p, idx`
                 // we check rhs p's all address are valid mem
                 const ValVar* rhs = gep->getRHSVar();
@@ -727,6 +757,8 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
                 if (!lhs->isPointer())
                     continue;
                 QueryLedger::instance().visit(node, load, "null-dereference");
+                AbstractInterpretation::getAEInstance().noteDetectorOperands(node, load, "null-dereference",
+                        {load->getLHSVar(), load->getRHSVar()});
                 if (!canSafelyDerefPtr(lhs, node))
                 {
                     addBugToReporter(stmt->getICFGNode(), stmt);

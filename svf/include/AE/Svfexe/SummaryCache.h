@@ -72,6 +72,10 @@ struct CellChanges
     /// node's id for node tables, the value for integer keys) and whether
     /// it grew.
     std::vector<std::pair<std::uint64_t, bool>> rows;
+    /// Bitset tables (diagnostic, Room #2924/#2928): cells whose cached value
+    /// has bits the recomputed value lacks, and those not cleared by a kind rule.
+    std::size_t extra = 0;
+    std::size_t extraOpen = 0;
 };
 
 /// Checks keep their rows when the memo check aligns return slots (the v2.4
@@ -333,6 +337,49 @@ struct MemoCoverage<Policy, Value, std::void_t<decltype(Policy::covers(
     static bool covers(const std::optional<Value>& before, const std::optional<Value>& after)
     {
         return !after || (before ? Policy::covers(*before, *after) : after->isBottom());
+    }
+};
+
+/// AE_MEMO_UNCOVERED_ROWS (diagnostic): a policy may name each cell the memo
+/// check finds uncovered (Room #2855, V1 classification).
+template <typename Policy, typename Key, typename Value, typename = void>
+struct MemoUncovered
+{
+    static constexpr bool hooked = false;
+    static void report(const Key&, const std::optional<Value>&, const std::optional<Value>&) {}
+};
+
+template <typename Policy, typename Key, typename Value>
+struct MemoUncovered<Policy, Key, Value, std::void_t<decltype(Policy::uncovered(
+    std::declval<const Key&>(), std::declval<const std::optional<Value>&>(),
+    std::declval<const std::optional<Value>&>()))>>
+{
+    static constexpr bool hooked = true;
+    static void report(const Key& key, const std::optional<Value>& before, const std::optional<Value>& after)
+    {
+        Policy::uncovered(key, before, after);
+    }
+};
+
+/// Bitset tables (diagnostic, Room #2924/#2928): a policy may count missing
+/// bits (grew) and extra bits itself.
+template <typename Policy, typename Key, typename Value, typename = void>
+struct MemoBits
+{
+    static constexpr bool hooked = false;
+    static void count(const Key&, const std::optional<Value>&, const std::optional<Value>&, CellChanges&) {}
+};
+
+template <typename Policy, typename Key, typename Value>
+struct MemoBits<Policy, Key, Value, std::void_t<decltype(Policy::bits(
+    std::declval<const Key&>(), std::declval<const std::optional<Value>&>(),
+    std::declval<const std::optional<Value>&>(), std::declval<CellChanges&>()))>>
+{
+    static constexpr bool hooked = true;
+    static void count(const Key& key, const std::optional<Value>& before, const std::optional<Value>& after,
+                      CellChanges& changes)
+    {
+        Policy::bits(key, before, after, changes);
     }
 };
 
@@ -640,12 +687,38 @@ public:
             if (Part::equal(before, after))
                 continue;
             ++changes.changed;
-            const bool grew = !MemoCoverage<Equal, Value>::covers(before, after);
-            changes.grew += grew;
-            if (changedKeyRows())
-                changes.rows.emplace_back(JournalKeyId<Key>::of(key), grew);
+            if constexpr (MemoBits<Equal, Key, Value>::hooked)
+            {
+                const std::size_t grewBefore = changes.grew;
+                MemoBits<Equal, Key, Value>::count(key, before, after, changes);
+                if (changedKeyRows())
+                    changes.rows.emplace_back(JournalKeyId<Key>::of(key), changes.grew != grewBefore);
+            }
+            else
+            {
+                const bool grew = !MemoCoverage<Equal, Value>::covers(before, after);
+                if (grew)
+                {
+                    ++changes.grew;
+                    MemoUncovered<Equal, Key, Value>::report(key, before, after);
+                }
+                if (changedKeyRows())
+                    changes.rows.emplace_back(JournalKeyId<Key>::of(key), grew);
+            }
         }
         return changes;
+    }
+
+    /// The value a checking frame at level saw before its first write of key
+    /// (diagnostic); empty when the frame did not write it.
+    std::optional<std::optional<Value>> checkedBefore(const Key& key, std::size_t level) const
+    {
+        if (!existingLog(level))
+            return std::nullopt;
+        const auto found = levels_[level].beforeCheck.find(key);
+        if (found == levels_[level].beforeCheck.end())
+            return std::nullopt;
+        return found->second;
     }
 
 private:

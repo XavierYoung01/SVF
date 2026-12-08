@@ -54,6 +54,19 @@ AbstractInterpretation* SVF::makeRelationalInterpretation()
     }
 }
 
+
+std::string RelationalAbstractInterpretation::describeMemoVariable(SVF::Variable variable) const
+{
+    std::string text = AbstractInterpretation::describeMemoVariable(variable);
+    const auto& packs = rules_.packsOf(variable);
+    if (packs.empty())
+        return text + ":nopack";
+    text += ":packs=";
+    for (std::size_t index = 0; index < packs.size(); ++index)
+        text += (index ? "/" : "") + std::to_string(packs[index]);
+    return text;
+}
+
 void RelationalAbstractInterpretation::computePacks()
 {
     if (RelationalOptions::usesPublishedPacking())

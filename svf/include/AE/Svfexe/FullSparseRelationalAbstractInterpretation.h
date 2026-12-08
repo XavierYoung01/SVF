@@ -105,6 +105,11 @@ private:
     bool hostedArgvIndexBelowArgc(const GepStmt* gep, const AddrStmt* address,
                                  const ICFGNode* node, bool strict, u32_t firstSlot = 0) override;
     bool baseIsAllocation(const SVFVar* base, const AddrStmt* address); ///< cycles whose narrowing stopped decreasing (T-111)
+    std::string describeMemoVariable(SVF::Variable variable) const override;
+    const char* memoCheckArm() const override
+    {
+        return "relational";
+    }
     PackRules rules_;
     std::unique_ptr<PackSSA> ssa_;
     summary::JournaledMap<Values, OctagonEqual> values_{"pack-values", 70};

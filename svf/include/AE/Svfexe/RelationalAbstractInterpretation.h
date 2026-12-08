@@ -62,6 +62,11 @@ protected:
 private:
     using PackState = std::vector<OctagonDomain>;
 
+    std::string describeMemoVariable(SVF::Variable variable) const override;
+    const char* memoCheckArm() const override
+    {
+        return "relational-dense";
+    }
     PackRules rules_;
     std::map<const ICFGNode*, PackState> packTrace_;
     std::map<const SVF::AbstractDomain*, PackState> cycleSnapshots_;

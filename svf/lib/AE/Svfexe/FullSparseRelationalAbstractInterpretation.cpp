@@ -79,6 +79,18 @@ static bool isErrorCall(const CallICFGNode* call)
 
 FullSparseRelationalAbstractInterpretation::FullSparseRelationalAbstractInterpretation() : rules_(adapter_) {}
 
+std::string FullSparseRelationalAbstractInterpretation::describeMemoVariable(SVF::Variable variable) const
+{
+    std::string text = Base::describeMemoVariable(variable);
+    const auto& packs = rules_.packsOf(variable);
+    if (packs.empty())
+        return text + ":nopack";
+    text += ":packs=";
+    for (std::size_t index = 0; index < packs.size(); ++index)
+        text += (index ? "/" : "") + std::to_string(packs[index]);
+    return text;
+}
+
 void FullSparseRelationalAbstractInterpretation::computePacks()
 {
     if (RelationalOptions::usesPublishedPacking())
@@ -1224,17 +1236,35 @@ bool FullSparseRelationalAbstractInterpretation::isBranchEdgeFeasibleAt(
     if (guards == edgeAssumptions_.end())
         return true;
 
+    // Census (Room #2946 (ii)): a guard variable whose Box value at the
+    // branch is Bottom (read without side effects).
+    const auto bottomGuard = [&](auto first, auto last)
+    {
+        if (!hasAbsState(predecessor))
+            return false;
+        const State& box = state(predecessor);
+        for (; first != last; ++first)
+            for (const auto& [variable, coefficient] : first->second.expression().terms())
+                if (box.hasValue(variable) && !box.numericalMayBeUninitialized(variable) &&
+                        box.interval(variable).isBottom())
+                    return true;
+        return false;
+    };
     const auto& after = ssa_->after(predecessor);
     for (auto it = guards->second.begin(); it != guards->second.end();)
     {
         const auto pack = it->first;
+        const auto begin = it;
         const auto end = guards->second.upper_bound(pack);
         const auto source = after.find(pack);
         const auto* from = source == after.end() ? nullptr : value(source->second);
         if (from)
         {
             if (from->isBottom())
+            {
+                noteBranchDecision(edge, predecessor, true, "pack-bottom");
                 return false;
+            }
 
             // A disequality need not be representable as an octagon.
             // Its edge is still empty if the difference is exactly zero.
@@ -1244,11 +1274,17 @@ bool FullSparseRelationalAbstractInterpretation::isBranchEdgeFeasibleAt(
                 const auto& constraint = it->second;
                 if (constraint.kind() == ConstraintKind::NotEqual &&
                         restricted.bound(constraint.expression()).isZero())
+                {
+                    noteBranchDecision(edge, predecessor, bottomGuard(begin, end), "guard-bottom");
                     return false;
+                }
                 restricted.assume(constraint);
             }
             if (restricted.isBottom())
+            {
+                noteBranchDecision(edge, predecessor, bottomGuard(begin, end), "guard-bottom");
                 return false;
+            }
         }
         it = end;
     }
