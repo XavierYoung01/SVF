@@ -342,7 +342,7 @@ namespace callrule
 {
 std::uint64_t candidates = 0, refused = 0, recursive = 0, noRecord = 0;
 std::uint64_t closureFunctions = 0, epochMoves = 0, entryRuns = 0;
-std::uint64_t probeChecks = 0, probeDisagree = 0;
+std::uint64_t probeChecks = 0, probeDisagree = 0, probeGrew = 0;
 double ruleSeconds = 0;
 } // namespace callrule
 
@@ -381,6 +381,7 @@ void AbstractInterpretation::analyse()
                         << " no_record=" << callrule::noRecord << " closure_functions=" << callrule::closureFunctions
                         << " entry_runs=" << callrule::entryRuns << " epoch_moves=" << callrule::epochMoves
                         << " probe_checks=" << callrule::probeChecks << " probe_disagree=" << callrule::probeDisagree
+                        << " probe_grew=" << callrule::probeGrew
                         << " rule_s=" << callrule::ruleSeconds << '\n';
     if (activationCounts())
     {
@@ -1842,10 +1843,10 @@ const AbstractInterpretation::CallClosure& AbstractInterpretation::memoCallClosu
 
 std::optional<AbstractInterpretation::ComponentInput> AbstractInterpretation::memoEntryInput(const ICFGNode* entry)
 {
-    auto input = probeComponentInput(entry, true);
-    if (input)
-        collectComponentScalarInputs(entry, input->state);
-    return input;
+    // The merged entry input an activation would start from. The memo key's
+    // extra scalar reads (the actuals at every call site) are left out: they
+    // reach the callee only through this merge.
+    return probeComponentInput(entry, true);
 }
 
 bool AbstractInterpretation::entryOutputSame(const ICFGNode* entry)
@@ -1946,9 +1947,18 @@ bool AbstractInterpretation::memoCallRuleMiss(const ICFGWTOComp* comp, const ICF
                                   (!now || ComponentInputEqual{}(*now, *then));
                 if (!same)
                 {
+                    // A narrower entry input is the entry's own containment
+                    // hit (its tables stay wider, H6); a wider one would be
+                    // a growth the epochs missed.
+                    const bool grew = now.has_value() != then.has_value() ||
+                        (now && (now->state.isSubsetOf(then->state) != CheckResult::True ||
+                                 now->hasDefinedValues != then->hasDefinedValues ||
+                                 now->definedValues != then->definedValues ||
+                                 now->memorySupport != then->memorySupport));
                     ++callrule::probeDisagree;
+                    callrule::probeGrew += grew;
                     SVFUtil::errs() << "AE_MEMO_CALL_RULE_DISAGREE head=" << head->getId() << " callee="
-                                    << closure.functions[i]->getName() << '\n';
+                                    << closure.functions[i]->getName() << " grew=" << grew << '\n';
                 }
             }
     }
