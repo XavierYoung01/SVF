@@ -2108,11 +2108,15 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
         const AddressSet slots = getAddressSet(slot, call);
         if (slots.isFinite() && !slots.hasUnknownObject() && hasAbsState(call))
         {
+            const AddressSet interior = value;
             State& before = ensureState(call);
             for (Location location : slots)
                 if (const ObjVar* object = location.isNull() ? nullptr : objectAt(location))
                     if (before.memoryLayout().contains(adapter_.location(*object)))
                         value.joinWith(before.addressSet(memoryVariable(*object, before)));
+            // Census (Reviewer #3332): stores this join widens.
+            if (value != interior)
+                ++externalAliasCallJoins_;
         }
     }
     if (flags & ExternalArgWrite::MayBeNew)

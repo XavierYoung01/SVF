@@ -741,7 +741,8 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     SVFUtil::outs() << "AE_EXT_WRITE_FALLBACK unknown_target=" << externalWritesUnknownTarget_
                     << " all_cells=" << externalWritesToAllCells_
                     << " bytecopy=" << byteCopyUnknownTarget_
-                    << " alias_stores=" << externalAliasStores_ << '\n';
+                    << " alias_stores=" << externalAliasStores_
+                    << " alias_call_joins=" << externalAliasCallJoins_ << '\n';
     s1Report();
     reportUnroutedReads();
 }

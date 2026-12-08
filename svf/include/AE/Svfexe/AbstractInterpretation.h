@@ -289,6 +289,8 @@ public:
     void storeExternalAlias(const CallICFGNode* call, u32_t arg, s32_t source, s32_t flags,
                             const ICFGNode* node);
     std::atomic<std::size_t> externalAliasStores_{0};
+    /// Alias-output stores whose call-state join widened the stored value.
+    std::atomic<std::size_t> externalAliasCallJoins_{0};
     /// Weakly set to Top every cell of the global object with this name.
     void weakenGlobalObject(const std::string& name, const ICFGNode* node);
     /// Zero every fully covered scalar cell. A missing extent means calloc.
