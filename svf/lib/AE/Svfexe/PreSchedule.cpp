@@ -748,6 +748,10 @@ std::map<NodeID, std::pair<std::string, std::uint64_t>> liveByHead;
 Counter phaseConsidered{0}, phaseAligned{0}, phaseIndirect{0}, phaseIndirectExternal{0},
         phaseIndirectNoTargets{0}, phaseIndirectMulti{0}, phaseDirectExternal{0}, phaseNoValue{0},
         phaseNoTargetDefault{0};
+// Memo check: uncovered comparisons whose recomputed state is covered once
+// the cached state's initialized variables also admit the uninitialized case
+// (only the init marks differ), and the rest.
+Counter uncoveredInitOnly{0}, uncoveredOther{0};
 std::vector<std::uint8_t> lastRunEmpty; // by head id: the last run never reached the head
 // AE_ACT_HIT_CASES (diagnostic): a hit whose memo run had the same parent
 // activation as the current one (a loop in the caller) or another parent.
@@ -1493,11 +1497,18 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
                     // this node (fillUndefinedValue), after this component ran,
                     // so a put-back holds it and the fresh state does not yet.
                     // Align only when the fresh state lacks the result and the
-                    // cached one holds exactly that default (Reviewer #2737):
-                    // the init mark is then the only difference, and nothing
-                    // reads it before the fill, because numericalValueMayBe-
-                    // Uninitialized has no caller. If it gets one, revisit this.
-                    if (resetCovers && !direct && targets == 0 && !live->second.hasValue(result))
+                    // cached one holds exactly that default (Reviewer #2737),
+                    // and only for a non-pointer result: its default is Top,
+                    // initialized. The init mark is then the only difference.
+                    // The Box interpreter makes no decision on it; the
+                    // full-sparse relational interpreter reads it through
+                    // numericalValueMayBeUninitialized (nativeValue), where an
+                    // uninitialized value also reads as Top. A pointer's
+                    // default has a Bottom interval, which nativeValue would
+                    // read differently, so it stays unaligned. Revisit this if
+                    // another reader of the init mark appears.
+                    if (resetCovers && !direct && targets == 0 && !value->isPointer() &&
+                            !live->second.hasValue(result))
                     {
                         State filled = *before;
                         const_cast<AbstractInterpretation*>(this)->assignValue(
@@ -1531,6 +1542,50 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
                     }
                 }
             }
+        // V1 classification (Reviewer #2861): an uncovered row whose
+        // recomputed state the domain's own leq places inside the cached
+        // state once the cached initialized variables also admit the
+        // uninitialized case. Variables whose numeric mark alone differs are
+        // listed with their type; `address` means the address marks were
+        // needed as well. The Box interpreter reads no init mark.
+        bool initOnly = false;
+        std::string initVars;
+        if (uncovered && before)
+        {
+            State widened = *before;
+            for (Variable variable : before->initializedVariables())
+                if (live->second.numericalMayBeUninitialized(variable) &&
+                        !before->numericalMayBeUninitialized(variable))
+                {
+                    widened.addUninitializedNumericalAlternative(variable);
+                    const ValVar* var = adapter_.value(variable);
+                    initVars += (initVars.empty() ? "" : ",") +
+                                (var ? std::to_string(var->getId()) + (var->isPointer() ? ":ptr" : ":int")
+                                     : std::string("content"));
+                }
+            initOnly = live->second.isSubsetOf(widened) == CheckResult::True;
+            if (!initOnly)
+            {
+                for (Variable variable : before->initializedVariables())
+                {
+                    widened.addUninitializedNumericalAlternative(variable);
+                    widened.addUninitializedAddressAlternative(variable);
+                }
+                initOnly = live->second.isSubsetOf(widened) == CheckResult::True;
+                if (initOnly)
+                    initVars += initVars.empty() ? "address" : ",address";
+            }
+        }
+        if (uncovered)
+        {
+            ++(initOnly ? act::uncoveredInitOnly : act::uncoveredOther);
+            static const bool rows = std::getenv("AE_MEMO_UNCOVERED_ROWS") != nullptr;
+            if (rows)
+                SVFUtil::errs() << "AE_MEMO_UNCOVERED_ROW arm=box head=" << head->getId() << " function="
+                                << (head->getFun() ? head->getFun()->getName() : std::string("-"))
+                                << " node=" << node->getId() << " init_only=" << initOnly
+                                << " vars=" << (initVars.empty() ? "-" : initVars) << '\n';
+        }
         grew |= uncovered;
         // AE_ACT_MEMO_NARROW (diagnostic): name the node behind each covered
         // change, so a narrower count can be split by node kind.
@@ -1557,6 +1612,7 @@ std::pair<bool, bool> AbstractInterpretation::actCheckChanged(
         if (explain && uncovered && explained.emplace(head->getId(), node->getId()).second)
             SVFUtil::errs() << "AE_ACT_MEMO_EXPLAIN head=" << head->getId()
                             << " node=" << node->getId() << " source=" << snapshot.source
+                            << " init_only=" << initOnly
                             << " cached=" << (before ? before->toString() : "absent")
                             << " recomputed=" << live->second.toString() << '\n';
     }
@@ -2186,6 +2242,9 @@ void AbstractInterpretation::actFinish()
                      (unsigned long long)act::phaseIndirect, (unsigned long long)act::phaseIndirectExternal,
                      (unsigned long long)act::phaseIndirectNoTargets, (unsigned long long)act::phaseIndirectMulti,
                      (unsigned long long)act::phaseDirectExternal, (unsigned long long)act::phaseNoValue);
+    if (act::uncoveredInitOnly || act::uncoveredOther)
+        std::fprintf(stderr, "AE_MEMO_UNCOVERED_KINDS init_only=%llu other=%llu\n",
+                     (unsigned long long)act::uncoveredInitOnly, (unsigned long long)act::uncoveredOther);
     if (std::getenv("AE_MEMO_HEADS_ALL"))
         for (const auto& [head, entry] : act::liveByHead)
             std::fprintf(stderr, "AE_ACT_LIVE_REFUSED_HEAD head=%u function=%s count=%llu\n", head,

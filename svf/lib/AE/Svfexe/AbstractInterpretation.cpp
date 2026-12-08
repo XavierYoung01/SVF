@@ -2187,16 +2187,43 @@ void AbstractInterpretation::updateStateOnCall(const CallPE* callPE)
     const SVFVar* res = callPE->getRes();
     SVF::Interval interval = SVF::Interval::bottom();
     SVF::AddressSet addresses = SVF::AddressSet::bottom();
+    // AE_WATCH_CALLPE=<formal id> (diagnostic, one thread): each transfer of
+    // that formal, with every joined site and whether it contributed.
+    static const long watchFormal = []
+    {
+        const char* text = std::getenv("AE_WATCH_CALLPE");
+        return text ? std::strtol(text, nullptr, 10) : -1L;
+    }();
+    const bool watch = watchFormal >= 0 && res->getId() == static_cast<NodeID>(watchFormal);
+    std::string sites;
     for (u32_t i = 0; i < callPE->getOpVarNum(); i++)
     {
         const ICFGNode* opICFGNode = callPE->getOpCallICFGNode(i);
-        if (entryJoins(node, opICFGNode) && hasAbsState(opICFGNode))
+        const bool joins = entryJoins(node, opICFGNode);
+        if (watch && joins)
+        {
+            const auto* actual = SVFUtil::dyn_cast<ValVar>(callPE->getOpVar(i));
+            sites += " site=" + std::to_string(opICFGNode->getId()) + " has_state=" +
+                     std::to_string(hasAbsState(opICFGNode)) + " actual=" +
+                     std::to_string(callPE->getOpVar(i)->getId());
+            if (actual && hasAbsState(opICFGNode))
+                sites += " has_value=" + std::to_string(hasAbsValue(actual, opICFGNode));
+        }
+        if (joins && hasAbsState(opICFGNode))
         {
             CensusVia via(opICFGNode);
             interval.joinWith(getInterval(callPE->getOpVar(i), opICFGNode));
             addresses.joinWith(getAddressSet(callPE->getOpVar(i),
                                              opICFGNode));
         }
+    }
+    if (watch)
+    {
+        std::string context;
+        for (const CallICFGNode* call : callContext())
+            context += " " + std::to_string(call ? call->getId() : 0);
+        SVFUtil::errs() << "AE_WATCH_CALLPE formal=" << res->getId() << " ctx" << context << sites
+                        << " interval=" << interval.toString() << " addresses=" << addresses.toString() << '\n';
     }
     updateValue(res, interval, addresses, node);
 
