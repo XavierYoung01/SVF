@@ -1061,6 +1061,10 @@ void PAGBuilder::visitGlobal()
 
             setCurrentLocation(gvar, (SVFBasicBlock*) nullptr);
             addAddrEdge(obj, idx);
+            // Library-owned globals (stderr, optind, environ, ...): the AE
+            // joins their full value at every read (Room #2773).
+            if (gvar->isDeclaration())
+                ExtAPI::getExtAPI()->addExternalGlobal(obj, gvar->getName().str());
 
             if (gvar->hasInitializer())
             {

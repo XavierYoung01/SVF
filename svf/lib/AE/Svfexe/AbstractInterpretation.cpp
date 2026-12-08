@@ -743,6 +743,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
                     << " bytecopy=" << byteCopyUnknownTarget_
                     << " alias_stores=" << externalAliasStores_ << '\n';
     s1Report();
+    reportUnroutedReads();
 }
 
 /// Given a cmp operand, walk its SSA def edge to find the LoadStmt that
@@ -1458,31 +1459,6 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     allAnalyzedNodes.insert(node);
 }
 
-/// The component (its head, its nested cycles and their bodies) holds a call
-/// to a defined function. The skip-internal-calls guard refuses exactly these
-/// components, and the read check tags their misses refused by the same test.
-static bool componentHasInternalCall(const ICFGWTOComp* comp)
-{
-    std::vector<const ICFGWTOComp*> pending{comp};
-    while (!pending.empty())
-    {
-        const ICFGWTOComp* next = pending.back();
-        pending.pop_back();
-        if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(next))
-        {
-            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(single->getICFGNode());
-            if (call && !SVFUtil::isExtCall(call->getCalledFunction()))
-                return true;
-            continue;
-        }
-        const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(next);
-        pending.push_back(cycle->head());
-        for (const auto* child : cycle->getWTOComponents())
-            pending.push_back(child);
-    }
-    return false;
-}
-
 /// The nodes of a WTO component: its head, its nested cycles and their bodies.
 static void componentNodes(const ICFGWTOComp* comp, std::vector<const ICFGNode*>& nodes)
 {
@@ -1877,6 +1853,28 @@ bool AbstractInterpretation::hasOutsideCalleeCaller(
         for (const auto* callee : callGraph->getIndCSCallees(call))
             if (!callee->isDeclaration() && sharedEntry(callee))
                 return true;
+    return false;
+}
+
+bool AbstractInterpretation::componentHasInternalCall(const ICFGWTOComp* comp)
+{
+    std::vector<const ICFGWTOComp*> pending{comp};
+    while (!pending.empty())
+    {
+        const ICFGWTOComp* next = pending.back();
+        pending.pop_back();
+        if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(next))
+        {
+            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(single->getICFGNode());
+            if (call && !isExtCall(call))
+                return true;
+            continue;
+        }
+        const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(next);
+        pending.push_back(cycle->head());
+        for (const auto* child : cycle->getWTOComponents())
+            pending.push_back(child);
+    }
     return false;
 }
 
@@ -2355,6 +2353,7 @@ bool AbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
     OvlAt ovlAt(node);
+    readcheck::MergeScope merging(node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
     NodeBS defined;

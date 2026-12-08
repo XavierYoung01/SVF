@@ -862,19 +862,92 @@ const ICFGNode*& AbstractInterpretation::transferNode()
     return node;
 }
 
+bool AbstractInterpretation::observeUnroutedRead(const ObjVar& object, bool addressFacet,
+        const ICFGNode* node, const State& box)
+{
+    if (!lacksMemoryRoute(object, node, box))
+        return false;
+    auto& reads = addressFacet ? unroutedPointerReads_ : unroutedIntegerReads_;
+    {
+        std::lock_guard<std::mutex> guard(readCensusMutex_);
+        reads.emplace(node->getId(), object.getId());
+    }
+    return RelationalOptions::UnroutedLoads();
+}
+
+bool AbstractInterpretation::externalGlobalObject(const ObjVar& object) const
+{
+    const BaseObjVar* base = svfir->getBaseObject(object.getId());
+    return base && ExtAPI::getExtAPI()->isExternalGlobal(base->getId());
+}
+
+bool AbstractInterpretation::observeExternalGlobalRead(const ObjVar& object, bool addressFacet,
+        const ICFGNode* node)
+{
+    if (!externalGlobalObject(object))
+        return false;
+    auto& reads = addressFacet ? externalGlobalPointerReads_ : externalGlobalIntegerReads_;
+    {
+        std::lock_guard<std::mutex> guard(readCensusMutex_);
+        reads.emplace(node->getId(), object.getId());
+    }
+    return RelationalOptions::ExternalGlobals();
+}
+
+void AbstractInterpretation::reportUnroutedReads() const
+{
+    const auto& globals = ExtAPI::getExtAPI()->externalGlobals();
+    SVFUtil::outs() << "AE_EXTERNAL_GLOBALS flag=" << (RelationalOptions::ExternalGlobals() ? "on" : "off")
+                    << " objects=" << globals.size()
+                    << " integer_reads=" << externalGlobalIntegerReads_.size()
+                    << " pointer_reads=" << externalGlobalPointerReads_.size() << '\n';
+    for (const auto& [object, name] : globals)
+        SVFUtil::outs() << "AE_EXTERNAL_GLOBAL object=" << object << " name=" << name << '\n';
+    SVFUtil::outs() << "AE_UNROUTED_LOADS flag=" << (RelationalOptions::UnroutedLoads() ? "on" : "off")
+                    << " integer=" << unroutedIntegerReads_.size()
+                    << " pointer=" << unroutedPointerReads_.size() << '\n';
+    const auto print = [&](const auto& reads, const char* kind)
+    {
+        for (const auto& [node, object] : reads)
+            SVFUtil::outs() << "AE_UNROUTED_READ kind=" << kind << " node=" << node
+                            << " object=" << object << ' ' << icfg->getICFGNode(node)->getSourceLoc() << '\n';
+    };
+    print(unroutedIntegerReads_, "integer");
+    print(unroutedPointerReads_, "pointer");
+}
+
+static Interval unroutedInterval(const SVFType* type)
+{
+    const auto* integer = type ? SVFUtil::dyn_cast<SVFIntegerType>(type) : nullptr;
+    unsigned width = integer ? integer->getBitWidth() : 0;
+    return width ? integerRange(width, width != 1) : Interval::top();
+}
+
 SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
         const ICFGNode* node)
 {
+    const bool reachable = hasAbsState(node);
     State& denseState = ensureState(node);
+    // Another node's state is read on a copy: only its own transfer writes it.
+    std::optional<State> local;
     if (node != transferNode() && needsWalkValue(*var, denseState))
+        local.emplace(denseState);
+    State& read = local ? *local : denseState;
+    materializeWalkValue(*var, read);
+    const SVF::Variable content = memoryVariable(*var, read);
+    const Interval interval = read.interval(content);
+    // Room #2709 U2: widen the requested facet whatever the declared type.
+    if (reachable && interval.isBottom() &&
+            observeUnroutedRead(*var, false, node, read))
+        return unroutedInterval(boxMemoryCellType(*var));
+    // Room #2773: the library may have rewritten a declaration-only global.
+    if (reachable && observeExternalGlobalRead(*var, false, node))
     {
-        State local = denseState;
-        materializeWalkValue(*var, local);
-        return local.interval(memoryVariable(*var, local));
+        Interval joined = interval;
+        joined.joinWith(unroutedInterval(boxMemoryCellType(*var)));
+        return joined;
     }
-    materializeWalkValue(*var, denseState);
-    const SVF::Variable content = memoryVariable(*var, denseState);
-    return denseState.interval(content);
+    return interval;
 }
 
 SVF::Interval AbstractInterpretation::getInterval(const SVFVar* var,
@@ -908,6 +981,7 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ValVar* var,
 SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
         const ICFGNode* node)
 {
+    const bool reachable = hasAbsState(node);
     State& denseState = ensureState(node);
     std::optional<State> local;
     if (node != transferNode() && needsWalkValue(*var, denseState))
@@ -920,6 +994,11 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     // separate cells. The vector summary still includes its startup values.
     if (hostedArgvAllocation(var))
         contents.joinWith(hostedArgvStartupContents());
+    if (reachable && contents.isBottom() &&
+            observeUnroutedRead(*var, true, node, read))
+        return AddressSet::top();
+    if (reachable && observeExternalGlobalRead(*var, true, node))
+        return AddressSet::top();
     return contents;
 }
 
@@ -1194,9 +1273,31 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
                 addresses.joinWith(AddressSet::top());
             continue;
         }
-        if (denseState.memoryLayout().contains(location))
-        {
+        const bool hasSlot = denseState.memoryLayout().contains(location);
+        if (hasSlot)
             materializeWalkValue(*object, denseState);
+        // Room #2773: join the full value; the slot's own value still joins below.
+        if (observeExternalGlobalRead(*object, pointerResult, node))
+        {
+            if (pointerResult)
+                addresses.joinWith(AddressSet::top());
+            else
+                interval.joinWith(unroutedInterval(accessType));
+        }
+        if ((!pointerResult || !hostedArgvAllocation(object)) &&
+                observeUnroutedRead(*object, pointerResult, node, denseState))
+        {
+            if (pointerResult)
+                addresses.joinWith(AddressSet::top());
+            else
+            {
+                interval.joinWith(unroutedInterval(accessType));
+                numericalMayBeUninitialized = true;
+            }
+            continue;
+        }
+        if (hasSlot)
+        {
             const SVF::Variable content = memoryVariable(*object, denseState);
             numericalMayBeUninitialized |=
                 denseState.numericalMayBeUninitialized(content);
@@ -1998,6 +2099,21 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
             }
         }
         value.joinWith(interiorAddresses(current));
+    }
+    // Keep the slot's addresses at the call as well. Re-running the call's
+    // component installs the call state at this return node (resumeCall), so
+    // the return state must cover it: a strong store of the interior alone
+    // made memo-check replays grow the state (Room #2278 V1, consolcalculator).
+    {
+        const AddressSet slots = getAddressSet(slot, call);
+        if (slots.isFinite() && !slots.hasUnknownObject() && hasAbsState(call))
+        {
+            State& before = ensureState(call);
+            for (Location location : slots)
+                if (const ObjVar* object = location.isNull() ? nullptr : objectAt(location))
+                    if (before.memoryLayout().contains(adapter_.location(*object)))
+                        value.joinWith(before.addressSet(memoryVariable(*object, before)));
+        }
     }
     if (flags & ExternalArgWrite::MayBeNew)
         value.joinWith(blackHoleAddressSet());

@@ -33,6 +33,7 @@
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/ReadCheck.h"
+#include <optional>
 #include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/PAG.h"
 #include "Util/Options.h"

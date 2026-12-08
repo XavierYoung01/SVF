@@ -142,6 +142,7 @@ protected:
             return std::nullopt;
         return found->second;
     }
+    bool lacksMemoryRoute(const ObjVar&, const ICFGNode*, const State&) const override;
     /// Memory-definition support per node (integrated reuse moves it aside).
     using MemorySupport = summary::JournaledMap<NodeSlotMap<ICFGNode, NodeBS>>;
     MemorySupport& memorySupport()

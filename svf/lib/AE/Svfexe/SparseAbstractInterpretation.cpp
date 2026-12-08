@@ -47,14 +47,17 @@
 namespace SVF
 {
 
-// AE_READ_CHECK (diagnostic, Room #3045/#3049; scopes, task rule and line
-// format in ReadCheck.h): each scalar a node's transfer or merge reads must be
-// defined at the node, written earlier in the current memo task, or be on the
-// node's NodeScalarReads list, the list the memo key and preNodeSets are built
-// from; a site actual counts only for the site the entry joins. Reads while
-// probing, collecting or installing a memo input are not checked. Prints
-// AE_READ_MISS once per (node, variable, refused) and the totals at exit,
-// with the misses by kind and the reads across functions (AE_READ_CROSS).
+// AE_READ_CHECK (diagnostic, Room #3045/#3049/#3193; scopes, task rule and line
+// format in ReadCheck.h, shared with the release interpreter, d494ec15): each
+// scalar a node's transfer or merge reads must be defined at the node, written
+// earlier in the current memo task, or be on the node's NodeScalarReads list,
+// the list the memo key and preNodeSets are built from; a site actual counts
+// only for the site the entry joins. Reads while probing, collecting or
+// installing a memo input are not checked. It sees only reads through the five
+// SemiSparse getters (getInterval, getDefinedInterval, getAddressSet,
+// hasAbsValue, numericalValueMayBeUninitialized). Prints AE_READ_MISS once per
+// (node, variable, refused) and the totals at exit, with the misses by kind and
+// the reads across functions (AE_READ_CROSS).
 namespace readcheck
 {
 static std::mutex mutex;
@@ -491,7 +494,8 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
         }
     };
     // The key holds every scalar the node's transfer reads (NodeScalarReads.h,
-    // the list preNodeSets also uses), filtered by kind.
+    // the list preNodeSets also uses), filtered by kind. A select's condition
+    // and a phi's edge guards were missing (Room #3033).
     const bool includeTransferOperands = ComponentMemoTransferOperands();
     forEachScalarRead(*icfg, node, readHooks(),
                       [&](const SVFVar* operand, ScalarRead kind, const ICFGNode* site)
@@ -758,6 +762,7 @@ void FullSparseAbstractInterpretation::recordMemoryDefinition(
 std::optional<FullSparseAbstractInterpretation::ComponentInput>
 FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool exact)
 {
+    // The head's merge result is the key itself, so its reads need no listing.
     readcheck::Mute mute;
     const auto oldSupport = std::as_const(memoryDefinitionSupport_).find(node);
     std::optional<NodeBS> support;
@@ -861,6 +866,48 @@ void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNod
         inputs.emplace(source->getId(), ComponentRouteInput{std::move(sourceState),
                        support == memoryDefinitionSupport_.end() ? NodeBS{} : support->second});
     }
+}
+
+bool FullSparseAbstractInterpretation::lacksMemoryRoute(
+    const ObjVar& object, const ICFGNode* node, const State& box) const
+{
+    if (box.isBottom() || box.hasValue(memoryVariable(object, box)) ||
+            svfir->isNullOrBlkObj(object.getId()))
+        return false;
+    const auto& supports = std::as_const(memoryDefinitionSupport_);
+    const auto accepted = supports.find(node);
+    // Other threads may read the same sets: test with a private cursor.
+    if (accepted != supports.end() && accepted->second.testShared(object.getId()))
+        return false;
+    // A missing cell at a sparse read can also be ordinary uninitialized
+    // storage. Require an incoming route that could supply its definition.
+    const auto* base = staticMemoryCell(object).base;
+    if (!base)
+        return false;
+    const bool entry = SVFUtil::isa<FunEntryICFGNode>(node);
+    auto* self = const_cast<FullSparseAbstractInterpretation*>(this);
+    for (const auto* edge : objRoutes_->getInputs(node))
+    {
+        const auto* origin = edge->getSrcNode()->getICFGNode();
+        if (origin == node || !edge->getBases().testShared(base->getId()))
+            continue;
+        // C: the merge reads an entry's routes only from its activating site.
+        if (entry && SVFUtil::isa<CallICFGNode>(origin) && !self->entryJoins(node, origin))
+            continue;
+        const auto source = supports.find(origin);
+        if (source != supports.end() && source->second.testShared(object.getId()))
+            return true;
+        // Room #2709 U1: model writes (updateMemoryValue: string and scanf
+        // models, hosted argv, loop and recursion Top) leave a value without
+        // recording support. An origin holding a value can also supply it.
+        if (hasAbsState(origin))
+        {
+            const State& before = state(origin);
+            if (!before.isBottom() && before.hasValue(memoryVariable(object, before)))
+                return true;
+        }
+    }
+    return false;
 }
 
 bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(

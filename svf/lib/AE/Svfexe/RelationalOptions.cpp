@@ -42,6 +42,10 @@ const Option<bool> RelationalOptions::DynamicExtentCeiling(
     "ae-dynamic-extent-ceiling", "Keep the field-limit proof ceiling for dynamic allocation extents", false);
 const Option<bool> RelationalOptions::WalkMarkers(
     "ae-walk-markers", "Carry whole-object effects to late memory fields", true);
+const Option<bool> RelationalOptions::UnroutedLoads(
+    "ae-unrouted-loads", "Use an unknown value for reachable reads missing a memory route", true);
+const Option<bool> RelationalOptions::ExternalGlobals(
+    "ae-external-globals", "Join the full value into every read of a declaration-only global", true);
 const Option<bool> RelationalOptions::WidenLoopValues(
     "ae-widen-loop-values", "Join every abstract state facet at widening points", true);
 const Option<u32_t> RelationalOptions::LoopAddressGrowth(

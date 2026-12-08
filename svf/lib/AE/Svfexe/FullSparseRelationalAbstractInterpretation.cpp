@@ -1203,7 +1203,9 @@ SVF::Interval FullSparseRelationalAbstractInterpretation::getInterval(const ValV
 SVF::Interval FullSparseRelationalAbstractInterpretation::getInterval(const ObjVar* var, const ICFGNode* node)
 {
     const SVF::Interval native = Base::getInterval(var, node);
-    if (!var || var->isPointer())
+    if (!var || var->isPointer() ||
+            (RelationalOptions::UnroutedLoads() && lacksMemoryRoute(*var, node, state(node))) ||
+            (RelationalOptions::ExternalGlobals() && externalGlobalObject(*var)))
         return native;
     return reduced(adapter_.contentVariable(*var), native, node);
 }
@@ -2105,7 +2107,8 @@ void FullSparseRelationalAbstractInterpretation::handleSVFStatement(const SVFStm
                         {
                             ++count;
                             only = objectAt(location);
-                            incompatibleLoad |= !only || !SVFIRAdapter::isCompatibleIntegerAccess(*target, *only);
+                            incompatibleLoad |= !only || !SVFIRAdapter::isCompatibleIntegerAccess(*target, *only) ||
+                                                (RelationalOptions::ExternalGlobals() && externalGlobalObject(*only));
                         }
                     if (count == 1 && only && !incompatibleLoad)
                     {

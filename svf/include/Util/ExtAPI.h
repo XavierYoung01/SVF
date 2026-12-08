@@ -32,6 +32,7 @@
 
 #include "Util/GeneralType.h"
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -158,8 +159,22 @@ public:
     static std::string externalBaseName(const std::string& name);
     /// The pointer return may be a new object unknown to the program (realpath).
     bool returnsUnknownObject(const FunObjVar* callee);
+    /// Declaration-only global objects, owned by the library (Room #2773).
+    void addExternalGlobal(NodeID object, const std::string& name)
+    {
+        externalGlobals_[object] = name;
+    }
+    bool isExternalGlobal(NodeID object) const
+    {
+        return externalGlobals_.count(object) != 0;
+    }
+    const std::map<NodeID, std::string>& externalGlobals() const
+    {
+        return externalGlobals_;
+    }
 
 private:
+    std::map<NodeID, std::string> externalGlobals_;
     // Set the annotation of (F)
     void setExtFuncAnnotations(const FunObjVar* fun, const std::vector<std::string>&funcAnnotations);
 };

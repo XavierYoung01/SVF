@@ -431,6 +431,10 @@ protected:
     void handleWTOComponent(const ICFGWTOComp* comp, const CallICFGNode* caller,
                             bool inputInstalled = false);
     bool isInputCoveredByPreIteration(const ICFGWTOComp* comp, bool& inputInstalled);
+    /// The component (its head, nested cycles and their bodies) holds a call
+    /// to a defined function: the skip-internal-calls guard refuses exactly
+    /// these, and the read check tags their misses refused by the same test.
+    bool componentHasInternalCall(const ICFGWTOComp* comp);
     /// A top-level component skipped because its input is covered.
     virtual void componentCovered(const ICFGWTOComp*) {}
     struct ComponentRouteInput
@@ -620,6 +624,22 @@ protected:
     NodeBS overlappingStoreCells(const SVFType* access, const ObjVar& object,
                                 const SVFType* cellType = nullptr) const;
     virtual void recordMemoryDefinition(const ObjVar&, const ICFGNode*) {}
+    virtual bool lacksMemoryRoute(const ObjVar&, const ICFGNode*, const State&) const
+    {
+        return false;
+    }
+    bool observeUnroutedRead(const ObjVar&, bool addressFacet, const ICFGNode*, const State&);
+    void reportUnroutedReads() const;
+    /// A declaration-only global (library-owned, Room #2773).
+    bool externalGlobalObject(const ObjVar&) const;
+    /// Census of the read; true if the flag joins the full value into it.
+    bool observeExternalGlobalRead(const ObjVar&, bool addressFacet, const ICFGNode*);
+    std::set<std::pair<NodeID, NodeID>> externalGlobalIntegerReads_;
+    std::set<std::pair<NodeID, NodeID>> externalGlobalPointerReads_;
+    std::set<std::pair<NodeID, NodeID>> unroutedIntegerReads_;
+    std::set<std::pair<NodeID, NodeID>> unroutedPointerReads_;
+    /// The four read censuses are order-free sets filled from every thread.
+    std::mutex readCensusMutex_;
     bool needsWalkValue(const ObjVar& object, const State& state) const;
     void materializeWalkValue(const ObjVar& object, State& state) const;
     /// The node whose transfer this thread runs (handleICFGNode). A read of
