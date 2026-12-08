@@ -48,8 +48,8 @@ namespace SVF
 // reads inside the memo probe's head merge and input installs are muted: their
 // result is the key itself. It sees only reads through the five SemiSparse
 // getters (getInterval, getDefinedInterval, getAddressSet, hasAbsValue,
-// numericalValueMayBeUninitialized), so "0 misses" covers only those. Prints AE_READ_MISS once per (node,
-// variable) and AE_READ_CHECK totals at exit.
+// numericalValueMayBeUninitialized), so "0 misses" covers only those. Prints
+// AE_READ_MISS once per (node, variable) and AE_READ_CHECK totals at exit.
 namespace readcheck
 {
 static bool on()
