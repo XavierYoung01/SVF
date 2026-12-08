@@ -42,12 +42,14 @@ namespace SVF
 {
 
 // AE_READ_CHECK (diagnostic, Room #3045/#3049/#3072; ported from the
-// pre-scheduled runtime, e6264039): each scalar a node's transfer reads must be
-// defined at the node or be on the node's NodeScalarReads list, the list the
-// memo key is built from. Reads made while merging predecessors, probing or
-// installing a memo input are not checked (the key holds the merged head
-// state). Prints AE_READ_MISS once per (node, variable) and AE_READ_CHECK
-// totals at exit.
+// pre-scheduled runtime, e6264039): each scalar read during a node's transfer
+// or its predecessor merge (TransferScope) must be defined at the node or be on
+// the node's NodeScalarReads list, the list the memo key is built from. Only
+// reads inside the memo probe's head merge and input installs are muted: their
+// result is the key itself. Covers reads through the five SemiSparse getters
+// (getInterval, getDefinedInterval, getAddressSet, hasAbsValue,
+// numericalValueMayBeUninitialized). Prints AE_READ_MISS once per (node,
+// variable) and AE_READ_CHECK totals at exit.
 namespace readcheck
 {
 static bool on()
