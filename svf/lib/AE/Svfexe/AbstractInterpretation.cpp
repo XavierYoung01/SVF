@@ -1954,7 +1954,8 @@ bool AbstractInterpretation::memoCallRuleMiss(const ICFGWTOComp* comp, const ICF
                         (now && (now->state.isSubsetOf(then->state) != CheckResult::True ||
                                  now->hasDefinedValues != then->hasDefinedValues ||
                                  now->definedValues != then->definedValues ||
-                                 now->memorySupport != then->memorySupport));
+                                 now->memorySupport != then->memorySupport ||
+                                 !then->coversRoutes(*now)));
                     ++callrule::probeDisagree;
                     callrule::probeGrew += grew;
                     SVFUtil::errs() << "AE_MEMO_CALL_RULE_DISAGREE head=" << head->getId() << " callee="
