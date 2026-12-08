@@ -419,8 +419,11 @@ void AbstractInterpretation::analyse()
                         << " inventory=" << inventory << '\n';
         if (memoRetPhase())
             SVFUtil::outs() << "AE_MEMO_RET_PHASE pass=" << label << " compared=" << retCompared
-                            << " changed=" << retChanged << '\n';
+                            << " changed=" << retChanged << " pending=" << memoRetSlots_.size()
+                            << " overwritten=" << memoRetOverwritten_ << '\n';
     }
+    memoRetSlots_.clear();
+    memoRetOverwritten_ = 0;
     componentMemo_.activations.endPass(label.c_str());
 }
 
@@ -1380,13 +1383,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     // sites of a recomputed component's calls before the recompute, by return
     // site, with the checked head; compared once the return site's own
     // component has run (one thread).
-    struct RetSlot
-    {
-        const ICFGNode* head;
-        std::optional<State> trace;
-        std::optional<NodeBS> defined;
-    };
-    static std::unordered_map<const ICFGNode*, RetSlot> retSlots;
+    auto& retSlots = memoRetSlots_;
     const auto compareRetSlots = [&](const ICFGWTOComp* comp)
     {
         if (retSlots.empty())
@@ -1454,12 +1451,12 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                             rets.push_back(call->getRetICFGNode());
                 for (const ICFGNode* ret : rets)
                 {
-                    RetSlot slot{head, std::nullopt, std::nullopt};
+                    MemoRetSlot slot{head, std::nullopt, std::nullopt};
                     if (const auto t = std::as_const(abstractTrace_).find(ret); t != abstractTrace_.end())
                         slot.trace = t->second;
                     if (const auto d = std::as_const(definedValues_).find(ret); d != definedValues_.end())
                         slot.defined = d->second;
-                    retSlots.insert_or_assign(ret, std::move(slot));
+                    memoRetOverwritten_ += !retSlots.insert_or_assign(ret, std::move(slot)).second;
                 }
             }
             if (checking)

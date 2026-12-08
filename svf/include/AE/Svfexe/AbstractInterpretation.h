@@ -749,6 +749,18 @@ protected:
         std::map<std::string, std::size_t> changedCells;
     };
     std::map<const ICFGNode*, ComponentMemoCheck> componentMemoChecks_;
+    /// The memo check's return slots awaiting their own component (by return
+    /// site): the checked head and the cells before the recompute. Cleared
+    /// each pass; AE_MEMO_RET_PHASE reports those still pending and those a
+    /// later recompute replaced before they were compared.
+    struct MemoRetSlot
+    {
+        const ICFGNode* head;
+        std::optional<State> trace;
+        std::optional<NodeBS> defined;
+    };
+    std::unordered_map<const ICFGNode*, MemoRetSlot> memoRetSlots_;
+    std::size_t memoRetOverwritten_ = 0;
     ComponentContext activeCallContext_;
     summary::JournaledMap<Map<const ICFGNode*, NodeBS>> definedValues_{"defined", 20};
 
