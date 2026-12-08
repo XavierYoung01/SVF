@@ -27,6 +27,7 @@
 //
 
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AE/Svfexe/ReadCheck.h"
 #include "AE/Svfexe/RelationalOptions.h"
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
@@ -1185,6 +1186,8 @@ bool AbstractInterpretation::recordBranchRefinement(
 void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 {
     TransferScope transfer(transferNode_, node);
+    if (readcheck::on())
+        readcheck::transferStarts(node);
     // Check reachability: pre-state must have been propagated by predecessors
     bool isFunEntry = SVFUtil::isa<FunEntryICFGNode>(node);
     if (!hasAbsState(node))
@@ -1290,10 +1293,15 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             auto& journal = summary::Journal::get();
             if (checking)
                 journal.push(true);
-            handleWTOComponent(comp, caller, inputInstalled);
             const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
             const ICFGNode* head = singleton ? singleton->getICFGNode()
                                    : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+            {
+                // AE_READ_CHECK: this run is one memo task (ReadCheck.h).
+                readcheck::TaskScope task(head, readcheck::on() && ComponentMemoSkipInternalCalls() &&
+                                                    componentHasInternalCall(comp));
+                handleWTOComponent(comp, caller, inputInstalled);
+            }
             componentMemo_.lastContexts.insert_or_assign(head, activeCallContext_);
             if (checking)
             {
@@ -1418,6 +1426,28 @@ bool AbstractInterpretation::hasOutsideCalleeCaller(
     return false;
 }
 
+bool AbstractInterpretation::componentHasInternalCall(const ICFGWTOComp* comp)
+{
+    std::vector<const ICFGWTOComp*> pending{comp};
+    while (!pending.empty())
+    {
+        const ICFGWTOComp* next = pending.back();
+        pending.pop_back();
+        if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(next))
+        {
+            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(single->getICFGNode());
+            if (call && !isExtCall(call))
+                return true;
+            continue;
+        }
+        const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(next);
+        pending.push_back(cycle->head());
+        for (const auto* child : cycle->getWTOComponents())
+            pending.push_back(child);
+    }
+    return false;
+}
+
 bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* comp,
                                                          bool& inputInstalled)
 {
@@ -1455,10 +1485,8 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         for (const auto* node : visited)
             if (hasOutsideCalleeCaller(node, visited))
                 return false;
-    if (ComponentMemoSkipInternalCalls())
-        for (const auto* node : visited)
-            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node); call && !isExtCall(call))
-                return false;
+    if (ComponentMemoSkipInternalCalls() && componentHasInternalCall(comp))
+        return false;
     const bool exactInput = ComponentMemoExactLoadInputs() &&
         std::any_of(visited.begin(), visited.end(), [](const ICFGNode* node)
     {
@@ -1674,7 +1702,7 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
 bool AbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
-    TransferScope transfer(transferNode_, node);
+    readcheck::MergeScope merging(node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
     NodeBS defined;

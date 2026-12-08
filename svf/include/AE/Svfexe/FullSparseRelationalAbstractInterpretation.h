@@ -142,6 +142,13 @@ private:
     /// it; memoization must compare them as well as the head's own inputs.
     std::map<const ICFGNode*, std::vector<PackSSA::VersionID>> componentReads_;
     const std::vector<PackSSA::VersionID>& componentReads(const ICFGNode* head);
+    /// The pack versions a component made of nodes reads from outside it.
+    std::vector<PackSSA::VersionID> packReadsOf(const std::set<const ICFGNode*>& nodes) const;
+    /// AE_READ_CHECK: a pack version read at a node must be defined at the
+    /// node or be among packReadsOf({node}), which every component holding the
+    /// node puts in its key unless it defines the version itself.
+    void packReadCheck(PackSSA::VersionID version) const;
+    mutable std::map<const ICFGNode*, std::vector<PackSSA::VersionID>> packReadsAt_;
     /// Whether a component (by head) defines any pack version (an absent head: true).
     std::map<const ICFGNode*, bool> componentDefines_;
     bool componentDefines(const ICFGNode* head);

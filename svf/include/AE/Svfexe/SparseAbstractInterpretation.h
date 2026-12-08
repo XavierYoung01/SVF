@@ -49,6 +49,25 @@ public:
 protected:
     const ICFGNode* getICFGNode(const ValVar* var) const;
     void readCheck(const ValVar* var, const ICFGNode* reader) const;
+    /// The hosted argv allocation's argc while the hosted argv model is on.
+    const SVFVar* hostedArgvArgc() const;
+    /// Branch edges a memory route into node starts from (sparse routes).
+    virtual void routeBranchEdges(const ICFGNode*, std::vector<const IntraCFGEdge*>&) const {}
+    /// The hooks NodeScalarReads.h's forEachScalarRead takes.
+    struct ReadHooks
+    {
+        const SemiSparseAbstractInterpretation& ai;
+        const SVFVar* nullCompared(const CmpStmt& cmp) const { return nullComparisonOperand(cmp); }
+        const SVFVar* hostedArgc() const { return ai.hostedArgvArgc(); }
+        template <typename Fn> void forEachRouteBranchEdge(const ICFGNode* node, Fn&& fn) const
+        {
+            std::vector<const IntraCFGEdge*> edges;
+            ai.routeBranchEdges(node, edges);
+            for (const IntraCFGEdge* edge : edges)
+                fn(edge);
+        }
+    };
+    ReadHooks readHooks() const { return ReadHooks{*this}; }
     SVF::Interval getInterval(const ValVar*, const ICFGNode*) override;
     SVF::Interval getDefinedInterval(const ValVar*, const ICFGNode*) override;
     SVF::AddressSet getAddressSet(const ValVar*, const ICFGNode*) override;
@@ -86,6 +105,7 @@ public:
     FullSparseAbstractInterpretation();
     ~FullSparseAbstractInterpretation() override;
 protected:
+    void routeBranchEdges(const ICFGNode* node, std::vector<const IntraCFGEdge*>& edges) const override;
     bool mergeStatesFromPredecessors(const ICFGNode* node) override;
     std::optional<ComponentInput> probeComponentInput(const ICFGNode*, bool exact) override;
     void installComponentInput(const ICFGNode*, ComponentInput) override;

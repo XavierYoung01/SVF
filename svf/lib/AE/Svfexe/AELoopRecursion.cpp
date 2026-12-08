@@ -32,6 +32,8 @@
 
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/AbstractInterpretation.h"
+#include "AE/Svfexe/ReadCheck.h"
+#include <optional>
 #include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/PAG.h"
 #include "Util/Options.h"
@@ -337,6 +339,9 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         if (mergeStatesFromPredecessors(cycle_head))
             handleICFGNode(cycle_head);
 
+        // AE_READ_CHECK: the iteration's snapshots and comparisons read for
+        // the head (ReadCheck.h); the body's transfers below read for their nodes.
+        std::optional<readcheck::HeadScope> atHead(std::in_place, cycle_head);
         auto current = cloneCycleHeadState(cycle);
         if (!previous || iteration < widenDelay)
             previous = std::move(current);
@@ -366,6 +371,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             }
             previous = cloneCycleHeadState(cycle);
         }
+        atHead.reset();
 
         for (const ICFGWTOComp* comp : cycle->getWTOComponents())
             handleWTOComponent(comp, caller);

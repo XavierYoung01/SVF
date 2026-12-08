@@ -434,6 +434,10 @@ protected:
     void handleWTOComponent(const ICFGWTOComp* comp, const CallICFGNode* caller,
                             bool inputInstalled = false);
     bool isInputCoveredByPreIteration(const ICFGWTOComp* comp, bool& inputInstalled);
+    /// The component (its head, nested cycles and their bodies) holds a call
+    /// to a defined function: the skip-internal-calls guard refuses exactly
+    /// these, and the read check tags their misses refused by the same test.
+    bool componentHasInternalCall(const ICFGWTOComp* comp);
     /// A top-level component skipped because its input is covered.
     virtual void componentCovered(const ICFGWTOComp*) {}
     struct ComponentRouteInput
