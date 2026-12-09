@@ -446,7 +446,7 @@ struct LoopSkipStats
     Count checked{0}, above{0}, replay{0}, below{0};
     Count guardedChecked{0}, guardedAbove{0}, guardedReplay{0}, guardedBelow{0}, printed{0};
     Count candidates{0}, skipped{0}, refusedGeneration{0}, refusedGep{0}, refusedGrowth{0},
-          refusedEntries{0}, refusedInner{0};
+          refusedEntries{0}, refusedInner{0}, refusedNoStamp{0};
     std::atomic<bool> repeatOn{false};
     ~LoopSkipStats()
     {
@@ -460,7 +460,7 @@ struct LoopSkipStats
             std::cerr << "AE_LOOP_SKIP_GUARD candidates=" << candidates.load() << " skipped=" << skipped.load()
                       << " refused_generation=" << refusedGeneration.load() << " refused_gep=" << refusedGep.load()
                       << " refused_growth=" << refusedGrowth.load() << " refused_entries=" << refusedEntries.load()
-                      << " refused_inner=" << refusedInner.load()
+                      << " refused_inner=" << refusedInner.load() << " refused_no_stamp=" << refusedNoStamp.load()
                       << " repeat=" << repeatOn.load() << "\n";
     }
 } loopSkipStats;
@@ -646,8 +646,18 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                               << " pass2_above=" << (before.isSubsetOf(t->second) == CheckResult::True) << " "
                               << node->toString().substr(0, 160) << "\n";
                 }
+                const auto same = [](const SVF::AbstractDomain& left, const SVF::AbstractDomain& right)
+                {
+                    return left.isEquivalentTo(right) == CheckResult::True;
+                };
                 std::cerr << "AE_LOOP_SKIP_DIFF_LOOP head=" << cycle_head->getId()
-                          << " inner_loops=" << innerLoops << " c_eq_w=" << c.isIdenticalTo(w) << "\n";
+                          << " inner_loops=" << innerLoops << " c_eq_w=" << c.isIdenticalTo(w)
+                          << " same_numerical=" << same(c.numerical(), next.numerical())
+                          << " same_addresses=" << same(c.addresses(), next.addresses())
+                          << " same_lifetimes=" << same(c.lifetimes(), next.lifetimes())
+                          << " same_num_init=" << same(c.numericalInitialization(), next.numericalInitialization())
+                          << " same_addr_init=" << same(c.addressInitialization(), next.addressInitialization())
+                          << " walk_markers=" << c.hasWalkMarkers() << next.hasWalkMarkers() << "\n";
                 std::set<std::uint32_t> seen;
                 std::vector<SVF::Variable> variables = c.initializedVariables();
                 for (SVF::Variable variable : next.initializedVariables())
@@ -696,7 +706,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                     if (skipRepeat)
                         loopSkipStats.repeatOn = true;
                     if (!passStart || !passEnd)
-                        ++loopSkipStats.refusedEntries;
+                        ++loopSkipStats.refusedNoStamp;
                     else if (passStart->generation != passEnd->generation)
                         ++loopSkipStats.refusedGeneration;
                     else if (passStart->gep != passEnd->gep)
@@ -734,6 +744,10 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                     if (narrowCycleState(*previous, *merged, cycle))
                     {
                         // Exits read the merged head on a stable narrowing.
+                        // The head runs as at the top of an iteration, outside
+                        // the read check's head scope (a call head's callee
+                        // reads count against their own nodes).
+                        atHead.reset();
                         if (mergeStatesFromPredecessors(cycle_head))
                             handleICFGNode(cycle_head);
                         break;
