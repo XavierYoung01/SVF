@@ -507,6 +507,9 @@ protected:
     /// under another generation never match.
     std::uint64_t summaryGeneration() const;
     virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node, bool exact);
+    /// AE_REUSE_CENSUS (diagnostic, Boss #3770 (a)): compares an activation's
+    /// entry input with the earlier activations of its function.
+    void reuseEntryProbe(const ICFGNode* head, const ComponentInput& input);
     virtual void installComponentInput(const ICFGNode* node, ComponentInput input);
     virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}
     virtual void collectComponentRouteInputs(const ICFGNode*,
@@ -806,6 +809,9 @@ protected:
         void* forced = nullptr;
     };
     static ActTask actTaskCapture();
+    /// AE_REUSE_CENSUS (diagnostic): the innermost activation id and the id of
+    /// its frame's previous activation from the same call site (0 if none).
+    static void reuseCallerIds(std::uint64_t& act, std::uint64_t& prev);
     struct ActTaskScope
     {
         ActTask saved;

@@ -27,6 +27,8 @@
 //
 
 #include <mutex>
+#include <algorithm>
+#include <unordered_map>
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/ReadCheck.h"
 #include <chrono>
@@ -371,6 +373,218 @@ static std::map<std::string, std::uint64_t>& activations()
     return counts;
 }
 
+/// AE_REUSE_CENSUS (diagnostic, Boss #3770 (a); one thread, WTO order): per
+/// function, activations, top-level component runs and hits, and inclusive
+/// and self time. Each called activation's entry input (the entry head's memo
+/// input) is compared with the earlier activations of the same function:
+/// exactly, by the memo's comparison (ComponentInputEqual), with the layout
+/// generation and GEP-offset revision taken at the probe and compared
+/// separately; and by the memo's containment test against the latest 256
+/// distinct inputs. The census's own time is excluded from every time.
+/// AE_REUSE_CENSUS=2 also compares every scanned input exactly, which checks
+/// that the hash buckets miss no exact match.
+namespace reuse
+{
+using Clock = std::chrono::steady_clock;
+static int level()
+{
+    static const int value = [] {
+        const char* text = std::getenv("AE_REUSE_CENSUS");
+        return text ? std::max(1, std::atoi(text)) : 0;
+    }();
+    return value;
+}
+static bool on()
+{
+    return level() > 0;
+}
+enum Kind { NotProbed = 0, Fresh, Exact, ExactOtherGen, Contained, KindCount };
+enum Why { OtherSite = 0, CallInCycle, CallerPrev, SameCallerAct, OtherCallerAct, WhyCount };
+static const char* const kindNames[KindCount] = {"not_probed", "fresh", "exact", "exact_other_gen", "contained"};
+static const char* const whyNames[WhyCount] = {"other_site", "call_in_cycle", "caller_prev", "same_caller_act",
+                                               "other_caller_act"};
+struct Act
+{
+    const FunObjVar* fun = nullptr;
+    NodeID call = 0;
+    std::uint64_t callerAct = 0, callerPrev = 0;
+    Clock::time_point start;
+    double child = 0, census = 0;
+    Kind kind = NotProbed;
+    bool underExact = false, underExactAny = false, underContained = false;
+};
+struct Row
+{
+    std::uint64_t acts = 0, runs = 0, hits = 0, kinds[KindCount] = {}, why[WhyCount] = {}, whyGen[WhyCount] = {};
+    double incl = 0, self = 0, exactIncl = 0, exactAnyIncl = 0, containedIncl = 0;
+    std::uint64_t exactMax = 0, exactAnyMax = 0, containedMax = 0, distinct = 0, unstored = 0;
+};
+static std::vector<Act> stack;
+static std::map<std::string, Row> rows;
+static double censusSeconds = 0;
+static std::uint64_t probes = 0, compares = 0, scans = 0, hashMisses = 0;
+static std::map<const FunObjVar*, bool> topBuilt;
+static Set<NodeID> topLevelCalls;
+static double seconds(Clock::time_point from)
+{
+    return std::chrono::duration<double>(Clock::now() - from).count();
+}
+static std::uint64_t mix(std::uint64_t x)
+{
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+} // namespace reuse
+
+void AbstractInterpretation::reuseEntryProbe(const ICFGNode* head, const ComponentInput& input)
+{
+    if (reuse::stack.empty())
+        return;
+    reuse::Act& act = reuse::stack.back();
+    if (act.kind != reuse::NotProbed || act.fun != head->getFun())
+        return;
+    const auto begin = reuse::Clock::now();
+    struct Stored
+    {
+        ComponentInput input;
+        std::uint64_t gen, rev;
+        NodeID call;
+        std::uint64_t callerAct;
+    };
+    struct FunStore
+    {
+        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> buckets;
+        std::vector<Stored> inputs;
+    };
+    static std::map<const FunObjVar*, FunStore> store;
+    static constexpr std::size_t storeCap = 20000, scanCap = 256;
+    const std::uint64_t gen = summaryGeneration();
+    std::uint64_t rev = 0;
+    for (const auto& detector : detectors)
+        if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
+            rev = overflow->gepOffsetRevision();
+    // The hash reads only facets isIdenticalTo compares, so identical inputs
+    // share a bucket; variables combine by sum, independent of their order.
+    using reuse::mix;
+    std::uint64_t hash = mix(input.hasDefinedValues ? 2 : 1);
+    for (NodeID id : input.definedValues)
+        hash = mix(hash ^ id);
+    hash = mix(hash ^ 0x9e3779b97f4a7c15ULL);
+    for (NodeID id : input.memorySupport)
+        hash = mix(hash ^ id);
+    if (input.state.isBottomDomain())
+        hash = mix(hash ^ 0x77);
+    else
+        for (SVF::Variable variable : input.state.initializedVariables())
+        {
+            std::uint64_t part = mix((std::uint64_t(variable.id()) << 4) ^ std::uint64_t(variable.role()));
+            part ^= mix(std::hash<std::string>{}(input.state.interval(variable).toString()));
+            const SVF::AddressSet addresses = input.state.addressSet(variable);
+            std::uint64_t at = addresses.isBottom() ? 1 : addresses.isTop() ? 2 : 3;
+            if (!addresses.isBottom() && !addresses.isTop())
+            {
+                at += addresses.isObjectTop() ? 16 : 0;
+                at += addresses.isRawTop() ? 32 : 0;
+                at += addresses.mayContainRawAddress() ? 64 : 0;
+                if (addresses.hasUnknownObject())
+                    at += 128 + (addresses.contains(SVF::Location::null()) ? 256 : 0);
+                else
+                    for (SVF::Location location : addresses)
+                        at += mix(location.isNull() ? 0x11 : location.isSearchInterior() ? 0x13
+                                  : std::uint64_t(location.id()) + 0x100);
+            }
+            hash += mix(part ^ (at << 1));
+        }
+    hash = mix(hash ^ input.routes.size());
+    const auto same = [](const ComponentInput& left, const ComponentInput& right)
+    {
+        return left.hasDefinedValues == right.hasDefinedValues && left.definedValues == right.definedValues &&
+               left.memorySupport == right.memorySupport && left.state.isIdenticalTo(right.state) &&
+               left.routes == right.routes;
+    };
+    FunStore& funStore = store[act.fun];
+    reuse::Row& row = reuse::rows[act.fun->getName()];
+    std::vector<std::uint32_t>& bucket = funStore.buckets[hash];
+    Stored* match = nullptr;
+    for (const std::uint32_t index : bucket)
+    {
+        ++reuse::compares;
+        if (same(funStore.inputs[index].input, input))
+        {
+            match = &funStore.inputs[index];
+            break;
+        }
+    }
+    if (match)
+    {
+        const bool sameGen = match->gen == gen && match->rev == rev;
+        act.kind = sameGen ? reuse::Exact : reuse::ExactOtherGen;
+        const ICFGNode* callNode = icfg->getICFGNode(act.call);
+        const FunObjVar* callerFun = callNode->getFun();
+        if (!reuse::topBuilt[callerFun])
+        {
+            reuse::topBuilt[callerFun] = true;
+            const auto wto = preAnalysis->getFuncToWTO().find(callerFun);
+            if (wto != preAnalysis->getFuncToWTO().end())
+                for (const ICFGWTOComp* comp : wto->second->getWTOComponents())
+                    if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
+                        if (SVFUtil::isa<CallICFGNode>(single->getICFGNode()))
+                            reuse::topLevelCalls.insert(single->getICFGNode()->getId());
+        }
+        reuse::Why why = reuse::OtherCallerAct;
+        if (match->call != act.call)
+            why = reuse::OtherSite;
+        else if (!reuse::topLevelCalls.count(act.call))
+            why = reuse::CallInCycle;
+        else if (match->callerAct == act.callerAct)
+            why = reuse::SameCallerAct;
+        else if (act.callerPrev && match->callerAct == act.callerPrev)
+            why = reuse::CallerPrev;
+        ++(sameGen ? row.why : row.whyGen)[why];
+        match->gen = gen;
+        match->rev = rev;
+        match->call = act.call;
+        match->callerAct = act.callerAct;
+    }
+    else
+    {
+        act.kind = reuse::Fresh;
+        const std::size_t count = funStore.inputs.size();
+        for (std::size_t k = count; k-- > 0 && count - k <= scanCap;)
+        {
+            const ComponentInput& prior = funStore.inputs[k].input;
+            ++reuse::scans;
+            if (reuse::level() >= 2 && same(prior, input))
+                ++reuse::hashMisses;
+            if (act.kind == reuse::Fresh && prior.hasDefinedValues == input.hasDefinedValues &&
+                    prior.definedValues == input.definedValues && prior.memorySupport == input.memorySupport &&
+                    input.state.isSubsetOf(prior.state) == CheckResult::True && prior.coversRoutes(input))
+            {
+                act.kind = reuse::Contained;
+                if (reuse::level() < 2)
+                    break;
+            }
+        }
+        if (count < storeCap)
+        {
+            bucket.push_back(static_cast<std::uint32_t>(count));
+            funStore.inputs.push_back(Stored{input, gen, rev, act.call, act.callerAct});
+            ++row.distinct;
+        }
+        else
+            ++row.unstored;
+    }
+    ++row.kinds[act.kind];
+    ++reuse::probes;
+    const double spent = reuse::seconds(begin);
+    act.census += spent;
+    reuse::censusSeconds += spent;
+}
+
 void AbstractInterpretation::analyse()
 {
     // Summaries cover the native sparse interpreter and its eager relational
@@ -378,6 +592,7 @@ void AbstractInterpretation::analyse()
     // journaled tables, so they run without the cache.
     static unsigned pass = 0;
     const std::string label = std::to_string(++pass);
+    const auto analyseStart = reuse::Clock::now();
     componentMemoChecks_.clear();
     componentMemo_.activations.beginPass(!ComponentMemoCheckOption() &&
                                     Options::AESparsity() == AESparsity::Sparse &&
@@ -404,6 +619,34 @@ void AbstractInterpretation::analyse()
         for (const auto& [name, count] : activations())
             SVFUtil::outs() << "AE_ACTIVATIONS pass=" << label << " fun=" << name << " count=" << count << '\n';
         activations().clear();
+    }
+    if (reuse::on())
+    {
+        std::vector<std::pair<std::string, reuse::Row>> sorted(reuse::rows.begin(), reuse::rows.end());
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const auto& a, const auto& b) { return a.second.incl > b.second.incl; });
+        for (const auto& [name, row] : sorted)
+        {
+            SVFUtil::outs() << "AE_REUSE pass=" << label << " fun=" << name << " acts=" << row.acts
+                            << " runs=" << row.runs << " hits=" << row.hits << " incl_s=" << row.incl
+                            << " self_s=" << row.self;
+            for (int k = 0; k < reuse::KindCount; ++k)
+                SVFUtil::outs() << ' ' << reuse::kindNames[k] << '=' << row.kinds[k];
+            SVFUtil::outs() << " distinct=" << row.distinct << " unstored=" << row.unstored
+                            << " exact_max=" << row.exactMax << " exact_incl_s=" << row.exactIncl
+                            << " exact_any_max=" << row.exactAnyMax << " exact_any_incl_s=" << row.exactAnyIncl
+                            << " contained_max=" << row.containedMax << " contained_incl_s=" << row.containedIncl;
+            for (int w = 0; w < reuse::WhyCount; ++w)
+                SVFUtil::outs() << " why_" << reuse::whyNames[w] << '=' << row.why[w];
+            for (int w = 0; w < reuse::WhyCount; ++w)
+                SVFUtil::outs() << " whygen_" << reuse::whyNames[w] << '=' << row.whyGen[w];
+            SVFUtil::outs() << '\n';
+        }
+        SVFUtil::outs() << "AE_REUSE_TOTAL pass=" << label << " probes=" << reuse::probes
+                        << " compares=" << reuse::compares << " scans=" << reuse::scans
+                        << " hash_misses=" << reuse::hashMisses << " census_s=" << reuse::censusSeconds
+                        << " analyse_s=" << reuse::seconds(analyseStart) << '\n';
+        reuse::rows.clear();
     }
     if (ComponentMemoCheckOption())
     {
@@ -1563,6 +1806,64 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         record = entry || requests >= 3;
     }
     aeLoopProfileActivation(fun);
+    // AE_REUSE_CENSUS: this activation's times and entry-input class.
+    struct ReuseScope
+    {
+        bool on = false;
+        ReuseScope(const FunObjVar* fun, const CallICFGNode* caller)
+        {
+            if (!reuse::on() || !caller || pre::threads() > 1)
+                return;
+            on = true;
+            reuse::Act act;
+            act.fun = fun;
+            act.call = caller->getId();
+            reuseCallerIds(act.callerAct, act.callerPrev);
+            if (!reuse::stack.empty())
+            {
+                const reuse::Act& up = reuse::stack.back();
+                act.underExact = up.underExact || up.kind == reuse::Exact;
+                act.underExactAny = up.underExactAny || up.kind == reuse::Exact || up.kind == reuse::ExactOtherGen;
+                act.underContained = up.underContained || up.kind == reuse::Exact ||
+                                     up.kind == reuse::ExactOtherGen || up.kind == reuse::Contained;
+            }
+            ++reuse::rows[fun->getName()].acts;
+            act.start = reuse::Clock::now();
+            reuse::stack.push_back(act);
+        }
+        ~ReuseScope()
+        {
+            if (!on)
+                return;
+            const reuse::Act act = reuse::stack.back();
+            reuse::stack.pop_back();
+            const double incl = reuse::seconds(act.start) - act.census;
+            reuse::Row& row = reuse::rows[act.fun->getName()];
+            row.incl += incl;
+            row.self += incl - act.child;
+            if (act.kind == reuse::Exact && !act.underExact)
+            {
+                ++row.exactMax;
+                row.exactIncl += incl;
+            }
+            if ((act.kind == reuse::Exact || act.kind == reuse::ExactOtherGen) && !act.underExactAny)
+            {
+                ++row.exactAnyMax;
+                row.exactAnyIncl += incl;
+            }
+            if ((act.kind == reuse::Exact || act.kind == reuse::ExactOtherGen || act.kind == reuse::Contained) &&
+                    !act.underContained)
+            {
+                ++row.containedMax;
+                row.containedIncl += incl;
+            }
+            if (!reuse::stack.empty())
+            {
+                reuse::stack.back().child += incl;
+                reuse::stack.back().census += act.census;
+            }
+        }
+    } reuseScope(fun, caller);
     // Plain map: kept at one thread only; above that, split hits are refused.
     if (entryCallerOnly() && pre::threads() <= 1)
         lastActivationContext_[fun] = callContext();
@@ -1627,6 +1928,11 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     {
         bool inputInstalled = false;
         const bool covered = isInputCoveredByPreIteration(comp, inputInstalled);
+        if (reuse::on())
+        {
+            reuse::Row& row = reuse::rows[fun->getName()];
+            ++(covered ? row.hits : row.runs);
+        }
         if (tracing)
         {
             const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
@@ -2013,6 +2319,8 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         for (const auto& detector : detectors)
             if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
                 input->gepOffsetRevision = overflow->gepOffsetRevision();
+    if (reuse::on() && singleton && SVFUtil::isa<FunEntryICFGNode>(head))
+        reuseEntryProbe(head, *input);
     // Root and recursive heads share the map; tasks of one DAG insert other
     // heads' keys at once (a key's own entry is touched by one task at a time).
     const ComponentInput* prior = nullptr;

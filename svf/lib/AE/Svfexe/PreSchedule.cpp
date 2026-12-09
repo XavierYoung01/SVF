@@ -1040,6 +1040,12 @@ void AbstractInterpretation::ovlReport()
     ovlRan_ = true;
 }
 
+void AbstractInterpretation::reuseCallerIds(std::uint64_t& act, std::uint64_t& prev)
+{
+    act = act::stack.empty() ? 0 : act::stack.back();
+    prev = ovl::top && ovl::top->id == act && ovl::top->prev ? ovl::top->prev->id : 0;
+}
+
 AbstractInterpretation::ActTask AbstractInterpretation::actTaskCapture()
 {
     return ActTask{ovl::top, act::stack, ovl::via, ovl::forced};
