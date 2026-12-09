@@ -523,7 +523,32 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                           << " same_lifetimes=" << same(c.lifetimes(), next.lifetimes())
                           << " same_num_init=" << same(c.numericalInitialization(), next.numericalInitialization())
                           << " same_addr_init=" << same(c.addressInitialization(), next.addressInitialization())
-                          << " walk_markers=" << c.hasWalkMarkers() << next.hasWalkMarkers() << "\n";
+                          << " walk_markers=" << c.hasWalkMarkers() << next.hasWalkMarkers();
+                // Address entries by variable: counts, explicit Top entries,
+                // and whether every entry agrees on both sides. AddressDomain's
+                // order check needs both sides paged or the left side paged,
+                // so equal entries can still compare unequal.
+                {
+                    const auto cVars = c.addresses().nonDefaultVariables();
+                    const auto nVars = next.addresses().nonDefaultVariables();
+                    std::size_t cTop = 0, nTop = 0;
+                    bool byVar = true;
+                    for (SVF::Variable variable : cVars)
+                    {
+                        cTop += c.addresses().addressSet(variable).isTop();
+                        byVar = byVar && c.addresses().addressSet(variable) == next.addresses().addressSet(variable);
+                    }
+                    for (SVF::Variable variable : nVars)
+                    {
+                        nTop += next.addresses().addressSet(variable).isTop();
+                        byVar = byVar && c.addresses().addressSet(variable) == next.addresses().addressSet(variable);
+                    }
+                    std::cerr << " addr_entries=" << cVars.size() << "/" << nVars.size() << " addr_top_entries=" << cTop
+                              << "/" << nTop << " addr_equal_by_var=" << byVar
+                              << " addr_c_le_next=" << (c.addresses().isSubsetOf(next.addresses()) == CheckResult::True)
+                              << " addr_next_le_c=" << (next.addresses().isSubsetOf(c.addresses()) == CheckResult::True);
+                }
+                std::cerr << "\n";
                 std::set<std::uint32_t> seen;
                 std::vector<SVF::Variable> variables = c.initializedVariables();
                 for (SVF::Variable variable : next.initializedVariables())
