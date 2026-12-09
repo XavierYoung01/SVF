@@ -329,6 +329,10 @@ struct LoopSkipStats
 {
     u64_t checked = 0, above = 0, replay = 0, below = 0;
     u64_t guardedChecked = 0, guardedAbove = 0, guardedReplay = 0, guardedBelow = 0, printed = 0;
+    // Cases the comparison on the stored address maps classed differently
+    // (above, replay or below there, not here): paged/small layout artifacts.
+    u64_t artifactAbove = 0, artifactReplay = 0, artifactBelow = 0;
+    u64_t guardedArtifactAbove = 0, guardedArtifactReplay = 0, guardedArtifactBelow = 0;
     u64_t candidates = 0, skipped = 0, refusedGeneration = 0, refusedGep = 0, refusedGrowth = 0,
           refusedEntries = 0, refusedInner = 0, refusedNoStamp = 0;
     bool repeatOn = false;
@@ -339,7 +343,11 @@ struct LoopSkipStats
             std::cerr << "AE_LOOP_SKIP_CHECK checked=" << checked << " above=" << above << " replay=" << replay
                       << " below=" << below << " guarded_checked=" << guardedChecked
                       << " guarded_above=" << guardedAbove << " guarded_replay=" << guardedReplay
-                      << " guarded_below=" << guardedBelow << "\n";
+                      << " guarded_below=" << guardedBelow << " artifact_above=" << artifactAbove
+                      << " artifact_replay=" << artifactReplay << " artifact_below=" << artifactBelow
+                      << " guarded_artifact_above=" << guardedArtifactAbove
+                      << " guarded_artifact_replay=" << guardedArtifactReplay
+                      << " guarded_artifact_below=" << guardedArtifactBelow << "\n";
         if (candidates)
             std::cerr << "AE_LOOP_SKIP_GUARD candidates=" << candidates << " skipped=" << skipped
                       << " refused_generation=" << refusedGeneration << " refused_gep=" << refusedGep
@@ -469,12 +477,40 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             // The pass the skip drops has just run; compare its merged head C'
             // with C (the skip's narrowing input) and W (the widened head).
             auto again = cloneCycleHeadState(cycle);
-            const auto& c = static_cast<const State&>(*skippedInput);
-            const auto& w = static_cast<const State&>(*skippedWidened);
-            const auto& next = static_cast<const State&>(*again);
+            // AddressDomain's order check needs both maps paged, or the left
+            // one paged, and a map stays paged after shrinking below the page
+            // threshold. Rebuild each address map from its entries so that
+            // the comparison depends on the entries alone (check only).
+            const auto canonical = [](const State& state)
+            {
+                State copy = state;
+                const SVF::AddressDomain& addresses = state.addresses();
+                if (addresses.isBottom())
+                    return copy;
+                SVF::AddressDomain rebuilt = SVF::AddressDomain::top(addresses.setStorage());
+                for (SVF::Variable variable : addresses.nonDefaultVariables())
+                    rebuilt.assign(variable, addresses.addressSet(variable));
+                copy.addresses() = std::move(rebuilt);
+                return copy;
+            };
+            const auto& storedC = static_cast<const State&>(*skippedInput);
+            const auto& storedW = static_cast<const State&>(*skippedWidened);
+            const auto& storedNext = static_cast<const State&>(*again);
+            const bool storedAbove = storedNext.isSubsetOf(storedC) != CheckResult::True;
+            const bool storedReplay = storedNext.isSubsetOf(storedW) != CheckResult::True;
+            const bool storedBelow = !storedAbove && !storedNext.isIdenticalTo(storedC);
+            const State c = canonical(storedC);
+            const State w = canonical(storedW);
+            const State next = canonical(storedNext);
             const bool above = next.isSubsetOf(c) != CheckResult::True;
             const bool replay = next.isSubsetOf(w) != CheckResult::True;
             const bool below = !above && !next.isIdenticalTo(c);
+            const bool artifactAbove = storedAbove && !above;
+            const bool artifactReplay = storedReplay && !replay;
+            const bool artifactBelow = storedBelow && !below;
+            loopSkipStats.artifactAbove += artifactAbove;
+            loopSkipStats.artifactReplay += artifactReplay;
+            loopSkipStats.artifactBelow += artifactBelow;
             ++loopSkipStats.checked;
             loopSkipStats.above += above;
             loopSkipStats.replay += replay;
@@ -485,16 +521,22 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                 loopSkipStats.guardedAbove += above;
                 loopSkipStats.guardedReplay += replay;
                 loopSkipStats.guardedBelow += below;
+                loopSkipStats.guardedArtifactAbove += artifactAbove;
+                loopSkipStats.guardedArtifactReplay += artifactReplay;
+                loopSkipStats.guardedArtifactBelow += artifactBelow;
             }
-            if ((above || replay || below) && loopSkipStats.printed++ < 200)
+            if ((above || replay || below || storedAbove || storedReplay || storedBelow) &&
+                    loopSkipStats.printed++ < 200)
                 std::cerr << "AE_LOOP_SKIP_DIFF fun=" << cycle_head->getFun()->getName()
                           << " head=" << cycle_head->getId() << " guarded=" << skippedGuarded
-                          << " above=" << above << " replay=" << replay << " below=" << below << " "
+                          << " above=" << above << " replay=" << replay << " below=" << below
+                          << " stored_above=" << storedAbove << " stored_replay=" << storedReplay
+                          << " stored_below=" << storedBelow << " "
                           << cycle_head->getSourceLoc() << "\n";
             // AE_LOOP_SKIP_DIFF_VARS: the variables whose interval, address
             // set or initialization differs between C and C'.
             static const bool diffVars = std::getenv("AE_LOOP_SKIP_DIFF_VARS") != nullptr;
-            if (diffVars && (above || replay || below))
+            if (diffVars && (above || replay || below || storedAbove || storedReplay || storedBelow))
             {
                 std::size_t innerLoops = 0;
                 for (const ICFGWTOComp* comp : cycle->getWTOComponents())
@@ -525,9 +567,8 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                           << " same_addr_init=" << same(c.addressInitialization(), next.addressInitialization())
                           << " walk_markers=" << c.hasWalkMarkers() << next.hasWalkMarkers();
                 // Address entries by variable: counts, explicit Top entries,
-                // and whether every entry agrees on both sides. AddressDomain's
-                // order check needs both sides paged or the left side paged,
-                // so equal entries can still compare unequal.
+                // whether every entry agrees on both sides, and the address
+                // order on the stored maps and on the rebuilt ones.
                 {
                     const auto cVars = c.addresses().nonDefaultVariables();
                     const auto nVars = next.addresses().nonDefaultVariables();
@@ -545,6 +586,10 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                     }
                     std::cerr << " addr_entries=" << cVars.size() << "/" << nVars.size() << " addr_top_entries=" << cTop
                               << "/" << nTop << " addr_equal_by_var=" << byVar
+                              << " stored_addr_c_le_next="
+                              << (storedC.addresses().isSubsetOf(storedNext.addresses()) == CheckResult::True)
+                              << " stored_addr_next_le_c="
+                              << (storedNext.addresses().isSubsetOf(storedC.addresses()) == CheckResult::True)
                               << " addr_c_le_next=" << (c.addresses().isSubsetOf(next.addresses()) == CheckResult::True)
                               << " addr_next_le_c=" << (next.addresses().isSubsetOf(c.addresses()) == CheckResult::True);
                 }
