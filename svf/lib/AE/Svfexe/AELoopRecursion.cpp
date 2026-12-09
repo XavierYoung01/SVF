@@ -512,8 +512,18 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                               << " pass2_above=" << (before.isSubsetOf(t->second) == CheckResult::True) << " "
                               << node->toString().substr(0, 160) << "\n";
                 }
+                const auto same = [](const SVF::AbstractDomain& left, const SVF::AbstractDomain& right)
+                {
+                    return left.isEquivalentTo(right) == CheckResult::True;
+                };
                 std::cerr << "AE_LOOP_SKIP_DIFF_LOOP head=" << cycle_head->getId()
-                          << " inner_loops=" << innerLoops << " c_eq_w=" << c.isIdenticalTo(w) << "\n";
+                          << " inner_loops=" << innerLoops << " c_eq_w=" << c.isIdenticalTo(w)
+                          << " same_numerical=" << same(c.numerical(), next.numerical())
+                          << " same_addresses=" << same(c.addresses(), next.addresses())
+                          << " same_lifetimes=" << same(c.lifetimes(), next.lifetimes())
+                          << " same_num_init=" << same(c.numericalInitialization(), next.numericalInitialization())
+                          << " same_addr_init=" << same(c.addressInitialization(), next.addressInitialization())
+                          << " walk_markers=" << c.hasWalkMarkers() << next.hasWalkMarkers() << "\n";
                 std::set<std::uint32_t> seen;
                 std::vector<SVF::Variable> variables = c.initializedVariables();
                 for (SVF::Variable variable : next.initializedVariables())
