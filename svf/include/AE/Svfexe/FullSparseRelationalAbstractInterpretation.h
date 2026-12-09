@@ -44,6 +44,8 @@ protected:
     bool mergeStatesFromPredecessors(const ICFGNode* node) override;
     bool isBranchEdgeFeasibleAt(const IntraCFGEdge* edge, const ICFGNode* predecessor) override;
     std::unique_ptr<SVF::AbstractDomain> cloneCycleHeadState(const ICFGCycleWTO* cycle) override;
+    unsigned cycleHeadDifference(const SVF::AbstractDomain& left,
+                                 const SVF::AbstractDomain& right) const override;
     bool widenCycleState(const SVF::AbstractDomain& previous, const SVF::AbstractDomain& current,
                          const ICFGCycleWTO* cycle) override;
     bool narrowCycleState(const SVF::AbstractDomain& previous, const SVF::AbstractDomain& current,

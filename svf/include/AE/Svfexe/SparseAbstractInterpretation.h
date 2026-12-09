@@ -156,6 +156,11 @@ private:
     MemorySupport memoryDefinitionSupport_{"memory-support", 30};
     /// The call rule's entry snapshots of the memory support (entryOutputSame).
     Map<const ICFGNode*, std::optional<NodeBS>> entrySupport_;
+    /// Owner of the per-thread field-coordinate cache in the sparse merge: a
+    /// serial number, so an analysis built at a freed one's address does not
+    /// inherit its cache (Reviewer #3469).
+    static std::uint64_t newCoordinateSerial();
+    std::uint64_t coordinateSerial_ = newCoordinateSerial();
 };
 
 } // namespace SVF

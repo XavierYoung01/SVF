@@ -779,6 +779,12 @@ FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool
     return input;
 }
 
+std::uint64_t FullSparseAbstractInterpretation::newCoordinateSerial()
+{
+    static std::atomic<std::uint64_t> next{0};
+    return ++next;
+}
+
 bool FullSparseAbstractInterpretation::entryOutputSame(const ICFGNode* entry)
 {
     bool same = Base::entryOutputSame(entry);
@@ -1052,12 +1058,12 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         // The type of each PAG object, cached per thread: the pre-scheduled
         // runtime merges on several threads. Fields added during analysis
         // get their own entries; field membership is still read live.
-        thread_local const void* coordinateOwner = nullptr;
+        thread_local std::uint64_t coordinateOwner = 0;
         thread_local std::vector<std::pair<const ObjVar*, Variable>> fieldCoordinates;
-        if (coordinateOwner != this)
+        if (coordinateOwner != coordinateSerial_)
         {
             fieldCoordinates.clear();
-            coordinateOwner = this;
+            coordinateOwner = coordinateSerial_;
         }
         for (NodeID base : edge->getBases())
         {

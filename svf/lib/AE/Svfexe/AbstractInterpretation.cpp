@@ -394,6 +394,11 @@ void AbstractInterpretation::analyse()
                         << " probe_checks=" << callrule::probeChecks << " probe_disagree=" << callrule::probeDisagree
                         << " probe_grew=" << callrule::probeGrew
                         << " rule_s=" << callrule::ruleSeconds << '\n';
+    // AE_LOOP_SKIP_ENTRIES (Reviewer #3477 item 2): the entry runs the loop-skip
+    // guard saw and the changes it counted; equal counts mean every run counted.
+    if (Options::LoopSkipRepeat() || Options::LoopSkipCheck())
+        SVFUtil::outs() << "AE_LOOP_SKIP_ENTRIES pass=" << label << " runs=" << entryRunsNoted_.load()
+                        << " changes=" << entryChanges_.load() << '\n';
     if (activationCounts())
     {
         for (const auto& [name, count] : activations())
@@ -1550,6 +1555,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             // A replay rewrites the function's tables without running its
             // entry: the call rule treats it as a new entry.
             ++entryEpochs_[fun];
+            entryChanges_.fetch_add(1, std::memory_order_relaxed);
             callContext().pop_back();
             return;
         }
@@ -2191,14 +2197,32 @@ bool AbstractInterpretation::entryOutputSame(const ICFGNode* entry)
 
 void AbstractInterpretation::noteEntryRun(const FunObjVar* fun, const ICFGNode* entry)
 {
-    if (!ComponentMemoEnabled() || !ComponentMemoCallRule())
+    const bool rule = ComponentMemoEnabled() && ComponentMemoCallRule();
+    // The loop-skip guard counts entry changes with the memo off too.
+    const bool loopGuard = Options::LoopSkipRepeat() || Options::LoopSkipCheck();
+    if (!rule && !loopGuard)
         return;
+    entryRunsNoted_.fetch_add(1, std::memory_order_relaxed);
+    // The pre-scheduled runtime (Boss #3481, Reviewer #3477 item 1): the entry
+    // snapshots and the rule's timer are shared tables, so every entry run
+    // counts as a change, with no snapshot. This only refuses more loop skips.
+    // The call rule is off there above one thread (handleFunction aborts).
+    if (pre::inPhase() && !rule)
+    {
+        entryChanges_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     const auto start = std::chrono::steady_clock::now();
-    ++callrule::entryRuns;
+    if (rule)
+        ++callrule::entryRuns;
     if (!entryOutputSame(entry))
     {
-        ++entryEpochs_[fun];
-        ++callrule::epochMoves;
+        entryChanges_.fetch_add(1, std::memory_order_relaxed);
+        if (rule)
+        {
+            ++entryEpochs_[fun];
+            ++callrule::epochMoves;
+        }
     }
     callrule::ruleSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }

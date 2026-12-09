@@ -29,6 +29,7 @@
 // 46th International Conference on Software Engineering. (ICSE24)
 //
 #pragma once
+#include <atomic>
 #include "AE/Core/AbstractDomain.h"
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/BoxAddressDomain.h"
@@ -355,6 +356,10 @@ protected:
     virtual bool narrowCycleState(const SVF::AbstractDomain& prev,
                                   const SVF::AbstractDomain& cur,
                                   const ICFGCycleWTO* cycle);
+    /// -ae-loop-skip-check: how two cycle-head copies differ.
+    /// Bit 0: the Box values; bit 1: the relational pack values.
+    virtual unsigned cycleHeadDifference(const SVF::AbstractDomain& left,
+                                         const SVF::AbstractDomain& right) const;
 
 protected:
     /// Representation-independent state lifecycle used by the shared WTO and
@@ -1103,6 +1108,21 @@ protected:
     // Per thread (parallel C step 4): each loop's handler sets it and widens on
     // its own thread, while other threads handle other loops.
     static thread_local LoopAddressGrowth* loopAddressGrowth_;
+    /// -ae-loop-skip-repeat guard (v2.4.1): what a loop body pass may read
+    /// that the pass itself can grow.
+    struct LoopPassStamp
+    {
+        std::uint64_t generation = 0, gep = 0, entries = 0;
+        std::map<SVF::Variable, u32_t> steps;
+        size_t widened = 0;
+    };
+    LoopPassStamp loopPassStamp() const;
+    /// Entry outputs that changed, over all functions; moves with or without
+    /// the memo (noteEntryRun) and on summary replays.
+    /// Atomic: paper 2's threaded runtime enters functions concurrently.
+    std::atomic<std::uint64_t> entryChanges_{0};
+    /// Entry runs noteEntryRun saw (AE_LOOP_SKIP_ENTRIES, Reviewer #3477 item 2).
+    std::atomic<std::uint64_t> entryRunsNoted_{0};
     void widenGrowingAddresses(const State& previous, State& joined);
     bool shouldApplyNarrowing(const FunObjVar* fun);
 };
