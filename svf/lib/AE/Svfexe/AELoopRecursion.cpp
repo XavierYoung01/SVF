@@ -34,6 +34,7 @@
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/ReadCheck.h"
 #include <optional>
+#include <set>
 #include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/PAG.h"
 #include "Util/Options.h"
@@ -318,22 +319,75 @@ unsigned AbstractInterpretation::cycleHeadDifference(const SVF::AbstractDomain& 
 
 namespace
 {
-// -ae-loop-skip-check counters, printed at exit (measurement only).
-struct LoopSkipCheckStats
+// -ae-loop-skip-check and -ae-loop-skip-repeat counters, printed at exit.
+// Classes of the repeat pass's merged head C' against the skip's input C and
+// the widened head W (Reviewer #3462): above = C' not below C (whole state,
+// incomparable included); replay = C' not below W (a would-be widenOnReplay);
+// below = C' strictly below C. The gate fails on above or replay among the
+// loops the guard lets skip.
+struct LoopSkipStats
 {
-    u64_t checked = 0, boxDiff = 0, packDiff = 0, printed = 0;
-    // Of the Box differences: seen by narrowing (an interval of a variable the
-    // narrowing reads), M_{k+1} below M_k, M_{k+1} above M_k.
-    u64_t narrowSees = 0, below = 0, above = 0;
-    ~LoopSkipCheckStats()
+    u64_t checked = 0, above = 0, replay = 0, below = 0;
+    u64_t guardedChecked = 0, guardedAbove = 0, guardedReplay = 0, guardedBelow = 0, printed = 0;
+    u64_t candidates = 0, skipped = 0, refusedGeneration = 0, refusedGep = 0, refusedGrowth = 0,
+          refusedEntries = 0, refusedInner = 0;
+    bool repeatOn = false;
+    ~LoopSkipStats()
     {
         // Static destruction order across files is unspecified, so no option read here.
         if (checked)
-            std::cerr << "AE_LOOP_SKIP_CHECK checked=" << checked << " differ_box=" << boxDiff
-                      << " differ_pack=" << packDiff << " box_narrowing_sees=" << narrowSees
-                      << " box_next_below=" << below << " box_next_above=" << above << "\n";
+            std::cerr << "AE_LOOP_SKIP_CHECK checked=" << checked << " above=" << above << " replay=" << replay
+                      << " below=" << below << " guarded_checked=" << guardedChecked
+                      << " guarded_above=" << guardedAbove << " guarded_replay=" << guardedReplay
+                      << " guarded_below=" << guardedBelow << "\n";
+        if (candidates)
+            std::cerr << "AE_LOOP_SKIP_GUARD candidates=" << candidates << " skipped=" << skipped
+                      << " refused_generation=" << refusedGeneration << " refused_gep=" << refusedGep
+                      << " refused_growth=" << refusedGrowth << " refused_entries=" << refusedEntries
+                      << " refused_inner=" << refusedInner
+                      << " repeat=" << repeatOn << "\n";
     }
-} loopSkipCheckStats;
+} loopSkipStats;
+}
+
+// The heads of the cycles nested in a loop body, at any depth.
+static void innerHeads(const ICFGCycleWTO* cycle, std::vector<const ICFGNode*>& heads)
+{
+    for (const ICFGWTOComp* comp : cycle->getWTOComponents())
+        if (const auto* inner = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
+        {
+            heads.push_back(inner->head()->getICFGNode());
+            innerHeads(inner, heads);
+        }
+}
+
+static void loopNodes(const ICFGWTOComp* comp, std::vector<const ICFGNode*>& nodes)
+{
+    if (const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
+    {
+        nodes.push_back(singleton->getICFGNode());
+        return;
+    }
+    const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(comp);
+    nodes.push_back(cycle->head()->getICFGNode());
+    for (const ICFGWTOComp* child : cycle->getWTOComponents())
+        loopNodes(child, nodes);
+}
+
+AbstractInterpretation::LoopPassStamp AbstractInterpretation::loopPassStamp() const
+{
+    LoopPassStamp stamp;
+    stamp.generation = summaryGeneration();
+    for (const auto& detector : detectors)
+        if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
+            stamp.gep = overflow->gepOffsetRevision();
+    if (loopAddressGrowth_)
+    {
+        stamp.steps = loopAddressGrowth_->steps;
+        stamp.widened = loopAddressGrowth_->widened;
+    }
+    stamp.entries = entryChanges_.load(std::memory_order_relaxed);
+    return stamp;
 }
 
 void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, const CallICFGNode* caller)
@@ -362,12 +416,48 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
     // A relational body may consume pack state outside the head snapshot.
     // -ae-loop-skip-check (measurement only): run the pass the skip would drop
     // and compare its merged head M_{k+1} with the skip's narrowing input M_k.
-    const bool skipCheck = Options::LoopSkipCheck();
+    // v2.4.1 guard (Boss #3438, Reviewer #3435): the skip assumes a pass from
+    // the same head reproduces its back edge. It is taken only if the pass
+    // that produced C moved none of the layout generation, the GEP-offset
+    // revision, this loop's address-growth table and the entry-change counter.
+    const bool skipCheck = Options::LoopSkipCheck() && !RelationalOptions::Enabled();
     const bool skipRepeat = Options::LoopSkipRepeat() && !RelationalOptions::Enabled() && !skipCheck;
-    std::unique_ptr<SVF::AbstractDomain> skippedInput;
+    std::unique_ptr<SVF::AbstractDomain> skippedInput, skippedWidened;
+    bool skippedGuarded = false;
+    std::vector<std::pair<const ICFGNode*, State>> skippedNodes;
+    std::optional<LoopPassStamp> passStart;
+    std::optional<LoopPassStamp> passEnd;
+    // A nested loop is re-seeded each pass from the back edge its last run
+    // left, and its widening and narrowing depend on that seed: the guard
+    // also requires every nested head to end the pass as it began it.
+    std::vector<const ICFGNode*> nestedHeads;
+    if (skipRepeat || skipCheck)
+        innerHeads(cycle, nestedHeads);
+    std::vector<std::optional<State>> nestedStart;
+    bool nestedSame = false;
+    const auto nestedStates = [&]()
+    {
+        std::vector<std::optional<State>> states;
+        states.reserve(nestedHeads.size());
+        for (const ICFGNode* node : nestedHeads)
+        {
+            const auto t = std::as_const(abstractTrace_).find(node);
+            states.push_back(t == abstractTrace_.end() ? std::nullopt : std::optional<State>(t->second));
+        }
+        return states;
+    };
     std::unique_ptr<SVF::AbstractDomain> previous;
     for (u32_t iteration = 0;; ++iteration)
     {
+        if (passStart)
+        {
+            passEnd = loopPassStamp();
+            nestedSame = true;
+            const auto now = nestedStates();
+            for (std::size_t i = 0; i < now.size() && nestedSame; ++i)
+                nestedSame = now[i].has_value() == nestedStart[i].has_value() &&
+                             (!now[i] || now[i]->isIdenticalTo(*nestedStart[i]));
+        }
         if (mergeStatesFromPredecessors(cycle_head))
             handleICFGNode(cycle_head);
 
@@ -376,37 +466,79 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         std::optional<readcheck::HeadScope> atHead(std::in_place, cycle_head);
         if (skippedInput)
         {
-            // The pass the skip drops has just run; compare its merged head
-            // M_{k+1} with M_k.
+            // The pass the skip drops has just run; compare its merged head C'
+            // with C (the skip's narrowing input) and W (the widened head).
             auto again = cloneCycleHeadState(cycle);
-            const unsigned difference = cycleHeadDifference(*skippedInput, *again);
-            ++loopSkipCheckStats.checked;
-            loopSkipCheckStats.boxDiff += difference & 1u;
-            loopSkipCheckStats.packDiff += (difference >> 1) & 1u;
-            bool sees = false, isBelow = false, isAbove = false;
-            if (difference & 1u)
+            const auto& c = static_cast<const State&>(*skippedInput);
+            const auto& w = static_cast<const State&>(*skippedWidened);
+            const auto& next = static_cast<const State&>(*again);
+            const bool above = next.isSubsetOf(c) != CheckResult::True;
+            const bool replay = next.isSubsetOf(w) != CheckResult::True;
+            const bool below = !above && !next.isIdenticalTo(c);
+            ++loopSkipStats.checked;
+            loopSkipStats.above += above;
+            loopSkipStats.replay += replay;
+            loopSkipStats.below += below;
+            if (skippedGuarded)
             {
-                const auto& mk = static_cast<const State&>(*skippedInput);
-                const auto& mk1 = static_cast<const State&>(*again);
-                for (SVF::Variable variable : static_cast<const State&>(*previous).initializedVariables())
-                    if (!(mk.interval(variable) == mk1.interval(variable)))
-                    {
-                        sees = true;
-                        break;
-                    }
-                isBelow = mk1.isSubsetOf(mk) == CheckResult::True;
-                isAbove = mk.isSubsetOf(mk1) == CheckResult::True;
-                loopSkipCheckStats.narrowSees += sees;
-                loopSkipCheckStats.below += isBelow;
-                loopSkipCheckStats.above += isAbove;
+                ++loopSkipStats.guardedChecked;
+                loopSkipStats.guardedAbove += above;
+                loopSkipStats.guardedReplay += replay;
+                loopSkipStats.guardedBelow += below;
             }
-            if (difference && loopSkipCheckStats.printed++ < 200)
+            if ((above || replay || below) && loopSkipStats.printed++ < 200)
                 std::cerr << "AE_LOOP_SKIP_DIFF fun=" << cycle_head->getFun()->getName()
-                          << " head=" << cycle_head->getId() << " box=" << (difference & 1u)
-                          << " pack=" << ((difference >> 1) & 1u) << " sees=" << sees
-                          << " below=" << isBelow << " above=" << isAbove << " "
+                          << " head=" << cycle_head->getId() << " guarded=" << skippedGuarded
+                          << " above=" << above << " replay=" << replay << " below=" << below << " "
                           << cycle_head->getSourceLoc() << "\n";
+            // AE_LOOP_SKIP_DIFF_VARS: the variables whose interval, address
+            // set or initialization differs between C and C'.
+            static const bool diffVars = std::getenv("AE_LOOP_SKIP_DIFF_VARS") != nullptr;
+            if (diffVars && (above || replay || below))
+            {
+                std::size_t innerLoops = 0;
+                for (const ICFGWTOComp* comp : cycle->getWTOComponents())
+                    innerLoops += SVFUtil::isa<ICFGCycleWTO>(comp);
+                int shown = 0;
+                for (const auto& [node, before] : skippedNodes)
+                {
+                    const auto t = std::as_const(abstractTrace_).find(node);
+                    if (t == abstractTrace_.end() || t->second.isIdenticalTo(before) || shown >= 4)
+                        continue;
+                    ++shown;
+                    std::cerr << "AE_LOOP_SKIP_DIFF_NODE head=" << cycle_head->getId() << " node=" << node->getId()
+                              << " fun=" << node->getFun()->getName()
+                              << " pass2_below=" << (t->second.isSubsetOf(before) == CheckResult::True)
+                              << " pass2_above=" << (before.isSubsetOf(t->second) == CheckResult::True) << " "
+                              << node->toString().substr(0, 160) << "\n";
+                }
+                std::cerr << "AE_LOOP_SKIP_DIFF_LOOP head=" << cycle_head->getId()
+                          << " inner_loops=" << innerLoops << " c_eq_w=" << c.isIdenticalTo(w) << "\n";
+                std::set<std::uint32_t> seen;
+                std::vector<SVF::Variable> variables = c.initializedVariables();
+                for (SVF::Variable variable : next.initializedVariables())
+                    variables.push_back(variable);
+                for (SVF::Variable variable : c.addresses().nonDefaultVariables())
+                    variables.push_back(variable);
+                for (SVF::Variable variable : next.addresses().nonDefaultVariables())
+                    variables.push_back(variable);
+                for (SVF::Variable variable : variables)
+                {
+                    if (!seen.insert(variable.id()).second)
+                        continue;
+                    const bool sameInterval = c.interval(variable) == next.interval(variable);
+                    const bool sameAddresses = c.addressSet(variable) == next.addressSet(variable);
+                    if (sameInterval && sameAddresses)
+                        continue;
+                    std::cerr << "AE_LOOP_SKIP_DIFF_VAR head=" << cycle_head->getId() << " var=" << variable.id()
+                              << " c=" << c.interval(variable).toString() << " next="
+                              << next.interval(variable).toString() << " c_addrs=" << c.addressSet(variable).size()
+                              << " next_addrs=" << next.addressSet(variable).size()
+                              << " w_addrs=" << w.addressSet(variable).size() << "\n";
+                }
+            }
             skippedInput.reset();
+            skippedWidened.reset();
         }
         auto current = cloneCycleHeadState(cycle);
         if (!previous || iteration < widenDelay)
@@ -421,11 +553,48 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             {
                 increasing = false;
                 // The previous body pass ran with the same widened head.
-                // Use its back-edge merge for the first narrowing step.
-                if (skipCheck)
-                    skippedInput = std::move(merged);
-                if (skipRepeat)
+                // Use its back-edge merge for the first narrowing step, if
+                // that pass read no state it could itself have grown.
+                bool guarded = false;
+                if (skipRepeat || skipCheck)
                 {
+                    ++loopSkipStats.candidates;
+                    loopSkipStats.repeatOn |= skipRepeat;
+                    if (!passStart || !passEnd)
+                        ++loopSkipStats.refusedEntries;
+                    else if (passStart->generation != passEnd->generation)
+                        ++loopSkipStats.refusedGeneration;
+                    else if (passStart->gep != passEnd->gep)
+                        ++loopSkipStats.refusedGep;
+                    else if (passStart->steps != passEnd->steps || passStart->widened != passEnd->widened)
+                        ++loopSkipStats.refusedGrowth;
+                    else if (passStart->entries != passEnd->entries)
+                        ++loopSkipStats.refusedEntries;
+                    else if (!nestedSame)
+                        ++loopSkipStats.refusedInner;
+                    else
+                        guarded = true;
+                }
+                if (skipCheck && std::getenv("AE_LOOP_SKIP_DIFF_VARS"))
+                {
+                    // The body's node states left by the pass that produced C.
+                    skippedNodes.clear();
+                    std::vector<const ICFGNode*> nodes;
+                    for (const ICFGWTOComp* comp : cycle->getWTOComponents())
+                        loopNodes(comp, nodes);
+                    for (const ICFGNode* node : nodes)
+                        if (const auto t = std::as_const(abstractTrace_).find(node); t != abstractTrace_.end())
+                            skippedNodes.emplace_back(node, t->second);
+                }
+                if (skipCheck)
+                {
+                    skippedInput = std::move(merged);
+                    skippedWidened = cloneCycleHeadState(cycle);
+                    skippedGuarded = guarded;
+                }
+                if (skipRepeat && guarded)
+                {
+                    ++loopSkipStats.skipped;
                     previous = cloneCycleHeadState(cycle);
                     if (narrowCycleState(*previous, *merged, cycle))
                     {
@@ -460,6 +629,12 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         }
         atHead.reset();
 
+        if (skipRepeat || skipCheck)
+        {
+            passStart = loopPassStamp();
+            nestedStart = nestedStates();
+        }
+        passEnd.reset();
         for (const ICFGWTOComp* comp : cycle->getWTOComponents())
             handleWTOComponent(comp, caller);
     }

@@ -1363,6 +1363,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             // A replay rewrites the function's tables without running its
             // entry: the call rule treats it as a new entry.
             ++entryEpochs_[fun];
+            entryChanges_.fetch_add(1, std::memory_order_relaxed);
             activeCallContext_.pop_back();
             return;
         }
@@ -1868,14 +1869,22 @@ bool AbstractInterpretation::entryOutputSame(const ICFGNode* entry)
 
 void AbstractInterpretation::noteEntryRun(const FunObjVar* fun, const ICFGNode* entry)
 {
-    if (!ComponentMemoEnabled() || !ComponentMemoCallRule())
+    const bool rule = ComponentMemoEnabled() && ComponentMemoCallRule();
+    // The loop-skip guard counts entry changes with the memo off too.
+    const bool loopGuard = Options::LoopSkipRepeat() || Options::LoopSkipCheck();
+    if (!rule && !loopGuard)
         return;
     const auto start = std::chrono::steady_clock::now();
-    ++callrule::entryRuns;
+    if (rule)
+        ++callrule::entryRuns;
     if (!entryOutputSame(entry))
     {
-        ++entryEpochs_[fun];
-        ++callrule::epochMoves;
+        entryChanges_.fetch_add(1, std::memory_order_relaxed);
+        if (rule)
+        {
+            ++entryEpochs_[fun];
+            ++callrule::epochMoves;
+        }
     }
     callrule::ruleSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }

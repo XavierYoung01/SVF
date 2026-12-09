@@ -29,6 +29,7 @@
 // 46th International Conference on Software Engineering. (ICSE24)
 //
 #pragma once
+#include <atomic>
 #include "AE/Core/AbstractDomain.h"
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/BoxAddressDomain.h"
@@ -774,6 +775,19 @@ protected:
         size_t widened = 0;
     };
     LoopAddressGrowth* loopAddressGrowth_ = nullptr;
+    /// -ae-loop-skip-repeat guard (v2.4.1): what a loop body pass may read
+    /// that the pass itself can grow.
+    struct LoopPassStamp
+    {
+        std::uint64_t generation = 0, gep = 0, entries = 0;
+        std::map<SVF::Variable, u32_t> steps;
+        size_t widened = 0;
+    };
+    LoopPassStamp loopPassStamp() const;
+    /// Entry outputs that changed, over all functions; moves with or without
+    /// the memo (noteEntryRun) and on summary replays.
+    /// Atomic: paper 2's threaded runtime enters functions concurrently.
+    std::atomic<std::uint64_t> entryChanges_{0};
     void widenGrowingAddresses(const State& previous, State& joined);
     bool shouldApplyNarrowing(const FunObjVar* fun);
 };
