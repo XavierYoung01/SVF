@@ -779,6 +779,22 @@ FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool
     return input;
 }
 
+bool FullSparseAbstractInterpretation::entryOutputSame(const ICFGNode* entry)
+{
+    bool same = Base::entryOutputSame(entry);
+    const auto current = std::as_const(memoryDefinitionSupport_).find(entry);
+    std::optional<NodeBS> now;
+    if (current != memoryDefinitionSupport_.end())
+        now = current->second;
+    auto& snapshot = entrySupport_[entry];
+    if (now != snapshot)
+    {
+        same = false;
+        snapshot = std::move(now);
+    }
+    return same;
+}
+
 void FullSparseAbstractInterpretation::installComponentInput(const ICFGNode* node,
                                                             ComponentInput input)
 {
@@ -1024,6 +1040,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         bool canImportFresh = merged.canImportFreshBoxFrom(*values);
         const bool reuseGuards = canImportFresh && values == input &&
                                  sourceAllLive && targetAllLive;
+        State::ObjectInitialization initialization(*input);
         NodeBS pendingBounds;
         std::optional<State> walkSource;
         const auto importFresh = [&](Variable content,
@@ -1032,6 +1049,16 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             if (merged.importFreshBoxCoordinate(content, *values, guards, batch) && batch)
                 pendingBounds.set(content.id());
         };
+        // The type of each PAG object, cached per thread: the pre-scheduled
+        // runtime merges on several threads. Fields added during analysis
+        // get their own entries; field membership is still read live.
+        thread_local const void* coordinateOwner = nullptr;
+        thread_local std::vector<std::pair<const ObjVar*, Variable>> fieldCoordinates;
+        if (coordinateOwner != this)
+        {
+            fieldCoordinates.clear();
+            coordinateOwner = this;
+        }
         for (NodeID base : edge->getBases())
         {
             if (dropped.test(base))
@@ -1050,11 +1077,18 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             const bool batch = canImportFresh && fields.count() >= 16;
             for (NodeID id : fields)
             {
-                const auto* object =
-                    SVFUtil::dyn_cast<ObjVar>(svfir->getSVFVar(id));
-                if (!object)
-                    continue;
-                const Variable content = adapter_.contentVariable(*object);
+                if (id >= fieldCoordinates.size())
+                    fieldCoordinates.resize(std::max<std::size_t>(id + std::size_t{1},
+                                                                    fieldCoordinates.size() * 2));
+                auto& field = fieldCoordinates[id];
+                if (!field.first)
+                {
+                    const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getSVFVar(id));
+                    if (!object)
+                        continue;
+                    field = {object, adapter_.contentVariable(*object)};
+                }
+                const auto [object, content] = field;
                 if (needsWalkValue(*object, *values))
                 {
                     // Materialize in a local source so a late field affects
@@ -1072,7 +1106,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 }
                 if (reuseGuards)
                 {
-                    const auto guards = input->coordinateInitialization(content);
+                    const auto guards = initialization.initialization(content);
                     if (!guards.hasInitializedFacet() && !supportReader.test(id))
                         continue;
                     if (pulled.test_and_set(id))

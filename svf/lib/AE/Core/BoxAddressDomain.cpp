@@ -1260,19 +1260,44 @@ static InitializationState readInitializationBits(
     return state ? static_cast<InitializationState>(state) : defaultState;
 }
 
-InitializationState InitializationDomain::value(Variable variable) const
+const InitializationDomain::Page* InitializationDomain::findPage(Variable key) const
 {
-    const Variable key(variable.id() / ValuesPerPage, variable.type(), variable.role());
     const auto it = std::lower_bound(pages_->begin(), pages_->end(), key,
                                      [](const PageEntry& entry, Variable target)
     {
         return entry.key < target;
     });
-    if (it == pages_->end() || it->key != key)
-        return default_;
+    return it != pages_->end() && it->key == key ? it->page.get() : nullptr;
+}
+
+InitializationState InitializationDomain::value(Variable variable) const
+{
+    const auto* page = findPage(Variable(variable.id() / ValuesPerPage,
+                               variable.type(), variable.role()));
     const auto bit = std::uint64_t{1} << (variable.id() % ValuesPerPage);
-    return readInitializationBits(it->page->uninitialized, it->page->initialized,
-                                  bit, default_);
+    return page ? readInitializationBits(page->uninitialized, page->initialized,
+                                         bit, default_) : default_;
+}
+
+BoxAddressDomain::CoordinateInitialization
+BoxAddressDomain::ObjectInitialization::initialization(Variable content)
+{
+    const auto slots = InitializationDomain::ValuesPerPage;
+    const Variable key(content.id() / slots, content.type(), content.role());
+    if (!guardKey_ || *guardKey_ != key)
+    {
+        numeric_ = state_.numericalInitialization_.findPage(key);
+        address_ = state_.addressInitialization_.findPage(key);
+        guardKey_ = key;
+    }
+    const auto bit = std::uint64_t{1} << (content.id() % slots);
+    const auto read = [bit](const InitializationDomain::Page* page, InitializationState defaultState)
+    {
+        return page ? readInitializationBits(page->uninitialized, page->initialized,
+                                             bit, defaultState) : defaultState;
+    };
+    return {read(numeric_, state_.numericalInitialization_.defaultState()),
+            read(address_, state_.addressInitialization_.defaultState())};
 }
 
 void InitializationDomain::assign(Variable variable, InitializationState state)

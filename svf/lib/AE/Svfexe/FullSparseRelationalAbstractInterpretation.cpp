@@ -1370,6 +1370,26 @@ FullSparseRelationalAbstractInterpretation::probeComponentInput(const ICFGNode* 
     return std::nullopt;
 }
 
+bool FullSparseRelationalAbstractInterpretation::entryOutputSame(const ICFGNode* entry)
+{
+    bool same = Base::entryOutputSame(entry);
+    Values now;
+    for (const auto version : mergeVersions(entry))
+        if (const auto it = std::as_const(values_).find(version); it != values_.end())
+            now.emplace(version, it->second);
+    auto& snapshot = entryPacks_[entry];
+    bool packsSame = now.size() == snapshot.size();
+    for (auto left = now.begin(), right = snapshot.begin(); packsSame && left != now.end(); ++left, ++right)
+        packsSame = left->first == right->first &&
+                    left->second.isEquivalentTo(right->second) == CheckResult::True;
+    if (!packsSame)
+    {
+        same = false;
+        snapshot = std::move(now);
+    }
+    return same;
+}
+
 void FullSparseRelationalAbstractInterpretation::forgetNode(const ICFGNode* node)
 {
     const auto trace = abstractTrace_.find(node);

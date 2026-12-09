@@ -242,6 +242,7 @@ public:
     static const Option<bool> AEHashStorage;
     static const OptionMap<u32_t> AEFunEntry;
     static const Option<u32_t> WidenDelay;
+    static const Option<bool> LoopSkipRepeat;
     /// recursion handling mode, Default: TOP
     static const OptionMap<u32_t> HandleRecur;
     /// the max time consumptions (seconds). Default: 4 hours 14400s

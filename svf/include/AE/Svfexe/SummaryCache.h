@@ -117,12 +117,16 @@ struct CellChanges
     std::vector<std::pair<std::uint64_t, bool>> rows;
 };
 
-/// AE_MEMO_CHANGED_KEYS or AE_MEMO_RET_PHASE is set: checks keep their rows.
+/// Checks keep their rows when the memo check aligns return slots (the v2.4
+/// default, AbstractInterpretation sets it) or AE_MEMO_CHANGED_KEYS is set.
+inline bool& changedKeyRowsFlag()
+{
+    static bool on = std::getenv("AE_MEMO_CHANGED_KEYS") != nullptr;
+    return on;
+}
 inline bool changedKeyRows()
 {
-    static const bool on = std::getenv("AE_MEMO_CHANGED_KEYS") != nullptr ||
-                           std::getenv("AE_MEMO_RET_PHASE") != nullptr;
-    return on;
+    return changedKeyRowsFlag();
 }
 
 /// A journal key's printable id: a node's id, an integer key's value, else

@@ -116,6 +116,7 @@ protected:
     bool isArmLive(const IntraCFGEdge* passed);
     std::optional<ComponentInput> probeComponentInput(const ICFGNode*, bool exact) override;
     void installComponentInput(const ICFGNode*, ComponentInput) override;
+    bool entryOutputSame(const ICFGNode* entry) override;
     void collectComponentRouteInputs(const ICFGNode*, const Set<const ICFGNode*>&,
                                      ComponentRoutes&) override;
     State propagatedState(const State& source) const override;
@@ -153,6 +154,8 @@ protected:
 private:
     std::unique_ptr<SparseObjGraph> objRoutes_;
     MemorySupport memoryDefinitionSupport_{"memory-support", 30};
+    /// The call rule's entry snapshots of the memory support (entryOutputSame).
+    Map<const ICFGNode*, std::optional<NodeBS>> entrySupport_;
 };
 
 } // namespace SVF

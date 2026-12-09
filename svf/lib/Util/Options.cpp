@@ -824,6 +824,10 @@ const OptionMap<u32_t> Options::AEFunEntry(
 });
 const Option<u32_t> Options::WidenDelay(
     "widen-delay", "Loop Widen Delay", 3);
+const Option<bool> Options::LoopSkipRepeat(
+    "ae-loop-skip-repeat",
+    "When widening finds the loop head stable, narrow with the back-edge value just computed instead of repeating the body pass (Box arms; ignored with -ae-relational)",
+    false);
 const OptionMap<u32_t> Options::HandleRecur(
     "handle-recur",
     "Recursion handling mode in abstract execution (Default -widen-narrow)",

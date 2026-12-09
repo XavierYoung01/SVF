@@ -508,6 +508,49 @@ protected:
             const Set<const ICFGNode*>&, ComponentRoutes&) {}
     bool hasOutsideCalleeCaller(const ICFGNode*, const Set<const ICFGNode*>&) const;
 
+    /// v2.4 call rule, rule (ii) in counter form (Room #3174/#3249/#3255).
+    /// A component that calls a defined function hits only if no function in
+    /// its call closure has started an activation from a different entry
+    /// since the component's last run under the same key. entryEpochs_ moves
+    /// when a function's entry node runs and its output (trace, defined
+    /// values, memory support, pack values) differs from the previous run's.
+    /// A closure that holds a recursive function never hits: a recursive
+    /// site that skipRecursiveCall skips can grow the entry without any
+    /// activation (Reviewer #3255 item 1).
+    struct CallClosure
+    {
+        std::vector<const FunObjVar*> functions;
+        bool recursive = false;
+    };
+    const CallClosure& memoCallClosure(const ICFGWTOComp* comp);
+    bool memoCallRuleMiss(const ICFGWTOComp* comp, const ICFGNode* head);
+    void memoCallRuleRecord(const ICFGWTOComp* comp, const ICFGNode* head);
+    /// After the entry node's component of fun ran: move fun's epoch if the
+    /// entry output changed.
+    void noteEntryRun(const FunObjVar* fun, const ICFGNode* entry);
+    /// Whether the entry's output equals the one at the previous call, which
+    /// it then replaces. Subclasses add their own tables (and must always
+    /// update their snapshot, whatever the base returns).
+    virtual bool entryOutputSame(const ICFGNode* entry);
+    /// AE_MEMO_CALL_RULE_PROBE: the direct probe of each closure entry runs
+    /// as a check of the epochs (Box arms only: the relational probes keep
+    /// the pack memo inputs as a side effect).
+    virtual bool memoEntryProbeSafe() const
+    {
+        return true;
+    }
+    std::optional<ComponentInput> memoEntryInput(const ICFGNode* entry);
+    struct EntrySnapshot
+    {
+        std::optional<State> trace;
+        std::optional<NodeBS> defined;
+    };
+    Map<const FunObjVar*, std::uint64_t> entryEpochs_;
+    Map<const ICFGNode*, EntrySnapshot> entrySnapshots_;
+    std::unordered_map<const ICFGWTOComp*, CallClosure> callClosures_;
+    std::map<summary::Cache::Key, std::vector<std::uint64_t>> callRuleRecords_;
+    std::map<summary::Cache::Key, std::vector<std::optional<ComponentInput>>> callRuleProbes_;
+
     /// Handle a function body via worklist-driven WTO traversal starting from
     /// funEntry
     void handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller);
@@ -705,9 +748,25 @@ protected:
         std::size_t narrower = 0;
         std::size_t uncovered = 0;
         std::size_t inventory = 0;
+        /// Return slots of the component's calls compared after their own
+        /// component ran (AE_MEMO_RET_PHASE alignment, the v2.4 default).
+        std::size_t retCompared = 0;
+        std::size_t retChanged = 0;
         std::map<std::string, std::size_t> changedCells;
     };
     std::map<const ICFGNode*, ComponentMemoCheck> componentMemoChecks_;
+    /// The memo check's return slots awaiting their own component (by return
+    /// site): the checked head and the cells before the recompute. Cleared
+    /// each pass; AE_MEMO_RET_PHASE reports those still pending and those a
+    /// later recompute replaced before they were compared.
+    struct MemoRetSlot
+    {
+        const ICFGNode* head;
+        std::optional<State> trace;
+        std::optional<NodeBS> defined;
+    };
+    std::unordered_map<const ICFGNode*, MemoRetSlot> memoRetSlots_;
+    std::size_t memoRetOverwritten_ = 0;
     ComponentContext activeCallContext_;
     /// The running task's call context under the pre-scheduled runtime,
     /// else activeCallContext_.
@@ -898,16 +957,6 @@ protected:
     /// under empty overlays (AE_MEMO_SHARED_MISS=0 turns it off, =1 turns it
     /// on without them).
     bool memoSharedCalleeMiss(const ICFGWTOComp* comp, const ICFGNode* head);
-    /// AE_MEMO_RULE2 (diagnostic, v2.4 rule (ii), Room #3174/#3178): a
-    /// component that calls defined functions hits only if every function it
-    /// can reach through calls (its closure) would start from the entry input
-    /// it had when the component's last run under this key ended. =1 counts
-    /// the hits this refuses, =2 refuses them. memoRule2Record stores the
-    /// closure's entry inputs after a run.
-    bool memoRule2Miss(const ICFGWTOComp* comp, const ICFGNode* head);
-    void memoRule2Record(const ICFGWTOComp* comp, const ICFGNode* head);
-    std::optional<ComponentInput> memoEntryInput(const ICFGNode* entry);
-    std::map<summary::Cache::Key, std::vector<std::pair<const ICFGNode*, std::optional<ComponentInput>>>> rule2Entries_;
     /// C (Room #2002, #2005, #2010): under empty overlays with AE_ENTRY_CALLER=1,
     /// a callee entry (CallPE, entry merge, entry routes) joins only the call
     /// site that activates it. Recursive functions keep the join over all call

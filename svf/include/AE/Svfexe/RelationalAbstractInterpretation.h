@@ -52,6 +52,12 @@ protected:
     /// Component memoization (native) must also see the pack input, and its
     /// probe must not leave the node's pack state changed.
     std::optional<ComponentInput> probeComponentInput(const ICFGNode* node, bool exact) override;
+    /// The call rule also compares the entry's pack state; no direct probe.
+    bool entryOutputSame(const ICFGNode* entry) override;
+    bool memoEntryProbeSafe() const override
+    {
+        return false;
+    }
 
 private:
     using PackState = std::vector<OctagonDomain>;
@@ -61,6 +67,7 @@ private:
     std::map<const SVF::AbstractDomain*, PackState> cycleSnapshots_;
     /// Pack input of a component head at its last executed visit.
     std::map<const ICFGNode*, PackState> componentPackInputs_;
+    std::map<const ICFGNode*, std::optional<PackState>> entryPacks_;
     std::size_t relationalAssignments_ = 0, intervalAssignments_ = 0, assumptions_ = 0;
 
     void computePacks();
