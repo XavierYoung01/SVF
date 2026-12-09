@@ -609,6 +609,10 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                     if (narrowCycleState(*previous, *merged, cycle))
                     {
                         // Exits read the merged head on a stable narrowing.
+                        // The head runs as at the top of an iteration, outside
+                        // the read check's head scope (a call head's callee
+                        // reads count against their own nodes).
+                        atHead.reset();
                         if (mergeStatesFromPredecessors(cycle_head))
                             handleICFGNode(cycle_head);
                         break;
