@@ -116,7 +116,23 @@ void AbstractInterpretation::updateAddressSet(const SVFVar* variable,
 SVF::Interval AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
 {
     const ICFGNode* node = gep->getICFGNode();
-    if (gep->isConstantOffset())
+    // v2.4.2: computeConstantOffset clamps an array index >= n to n - 1 and
+    // drops a negative one, which names a wrong element. Such constants take
+    // the loop below, which meets the index with [0, n - 1] and returns Top
+    // when the two do not overlap.
+    const auto inArray = [&]()
+    {
+        if (!Options::ModelArrays())
+            return true;
+        for (const auto& [variable, type] : gep->getOffsetVarAndGepTypePairVec())
+            if (const auto* array = type ? SVFUtil::dyn_cast<SVFArrayType>(type) : nullptr)
+                if (const auto constant = gep->getAccessPath().constantIndex(variable))
+                    if (*constant < 0 || static_cast<std::uint64_t>(*constant) >=
+                            PAG::getPAG()->getTypeInfo(array)->getFlattenedElemIdxVec().size())
+                        return false;
+        return true;
+    };
+    if (gep->isConstantOffset() && inArray())
         return SVF::Interval::singleton(
                    SVF::Rational(static_cast<s64_t>(gep->accumulateConstantOffset())));
 
