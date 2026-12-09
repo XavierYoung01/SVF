@@ -749,7 +749,14 @@ bool PAGBuilder::computeGepOffset(const User *V, AccessPath& ap)
             if (!constantIndex || *constantIndex < 0 ||
                     static_cast<std::uint64_t>(*constantIndex) >= arrTy->getArrayNumElements() ||
                     *constantIndex > std::numeric_limits<u32_t>::max())
+            {
+                // v2.4.2: a non-constant, negative or out-of-range index names
+                // an unknown element. Element 0 would hide the others from
+                // points-to analysis, so the GEP is variant.
+                if (Options::ModelArrays())
+                    isConst = false;
                 continue;
+            }
             APOffset idx = *constantIndex;
             u32_t offset = pag->getFlattenedElemIdx(llvmModuleSet()->getSVFType(arrTy), idx);
             ap.setFldIdx(ap.getConstantStructFldIdx() + offset);
@@ -773,12 +780,32 @@ bool PAGBuilder::computeGepOffset(const User *V, AccessPath& ap)
         }
         else if (gepTy->isSingleValueType())
         {
+            // v2.4.2: a pointer-level step k != 0 (constant or not) moves p by
+            // k objects of the source type from wherever p already points.
+            // The PAG does not know that position, so a field index of
+            // field(p) or field(p) + k * n can name the wrong element; the GEP
+            // is variant. AE keeps the exact offset from the AccessPath.
+            // AE_V242_NO_SCALAR_STEP (candidate build only, for the cost gate)
+            // keeps v2.4.1's edge for constant steps over scalar pointees.
+            if (Options::ModelArrays() && gepTy->isPointerTy() && (!constantIndex || *constantIndex != 0))
+            {
+                const bool scalarStep = constantIndex && gepOp->getSourceElementType()->isSingleValueType();
+                if (!scalarStep || !std::getenv("AE_V242_NO_SCALAR_STEP"))
+                {
+                    isConst = false;
+                    continue;
+                }
+            }
             if (inferredPtrArrayTy)
             {
                 if (!constantIndex || *constantIndex < 0 ||
                         static_cast<std::uint64_t>(*constantIndex) >= inferredPtrArrayTy->getArrayNumElements() ||
                         *constantIndex > std::numeric_limits<u32_t>::max())
+                {
+                    if (Options::ModelArrays())
+                        isConst = false;
                     continue;
+                }
                 APOffset idx = *constantIndex;
                 u32_t offset = pag->getFlattenedElemIdx(llvmModuleSet()->getSVFType(inferredPtrArrayTy), idx);
                 ap.setFldIdx(ap.getConstantStructFldIdx() + offset);
@@ -1060,7 +1087,33 @@ void PAGBuilder::visitGlobal()
             NodeID obj = getObjectNode(gvar);
 
             setCurrentLocation(gvar, (SVFBasicBlock*) nullptr);
-            addAddrEdge(obj, idx);
+            AddrStmt* addr = addAddrEdge(obj, idx);
+            // v2.4.2: C zero-fills static storage. A zeroinitializer anywhere in
+            // the initializer zeroes the whole object at this node (the calloc
+            // path); InitialGlobal's explicit stores follow at the same node.
+            // An undef or poison leaf is unknown: AE reads such a global as an
+            // external one (full value at every read).
+            if (gvar->hasInitializer() && !gvar->getInitializer()->getType()->isSingleValueType())
+            {
+                bool zero = false, undef = false;
+                std::vector<const Constant*> work{gvar->getInitializer()};
+                while (!work.empty())
+                {
+                    const Constant* c = work.back();
+                    work.pop_back();
+                    if (SVFUtil::isa<ConstantAggregateZero>(c))
+                        zero = true;
+                    else if (SVFUtil::isa<UndefValue>(c))
+                        undef = true;
+                    else if (SVFUtil::isa<ConstantAggregate>(c))
+                        for (const Use& op : c->operands())
+                            work.push_back(SVFUtil::cast<Constant>(op.get()));
+                }
+                if (zero && addr)
+                    addr->setZeroInitialized();
+                if (undef)
+                    ExtAPI::getExtAPI()->addExternalGlobal(obj, gvar->getName().str());
+            }
             // Library-owned globals (stderr, optind, environ, ...): the AE
             // joins their full value at every read (Room #2773).
             if (gvar->isDeclaration())
