@@ -1088,22 +1088,23 @@ void PAGBuilder::visitGlobal()
 
             setCurrentLocation(gvar, (SVFBasicBlock*) nullptr);
             AddrStmt* addr = addAddrEdge(obj, idx);
-            // v2.4.2: C zero-fills static storage. A zeroinitializer anywhere in
-            // the initializer zeroes the whole object at this node (the calloc
-            // path); InitialGlobal's explicit stores follow at the same node.
+            // v2.4.2: C zero-fills static storage before its initializer runs.
+            // Every aggregate initializer zeroes the whole object at this node
+            // (the calloc path); InitialGlobal's explicit stores follow at the
+            // same node. This also defines the aggregate base cell, which the
+            // program reads at offset 0 (clang folds the all-zero GEP) and
+            // which no field store defines, so it no longer reads Bottom.
             // An undef or poison leaf is unknown: AE reads such a global as an
             // external one (full value at every read).
             if (gvar->hasInitializer() && !gvar->getInitializer()->getType()->isSingleValueType())
             {
-                bool zero = false, undef = false;
+                bool zero = true, undef = false;
                 std::vector<const Constant*> work{gvar->getInitializer()};
                 while (!work.empty())
                 {
                     const Constant* c = work.back();
                     work.pop_back();
-                    if (SVFUtil::isa<ConstantAggregateZero>(c))
-                        zero = true;
-                    else if (SVFUtil::isa<UndefValue>(c))
+                    if (SVFUtil::isa<UndefValue>(c))
                         undef = true;
                     else if (SVFUtil::isa<ConstantAggregate>(c))
                         for (const Use& op : c->operands())
