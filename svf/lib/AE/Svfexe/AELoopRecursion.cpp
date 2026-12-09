@@ -330,7 +330,7 @@ struct LoopSkipStats
     u64_t checked = 0, above = 0, replay = 0, below = 0;
     u64_t guardedChecked = 0, guardedAbove = 0, guardedReplay = 0, guardedBelow = 0, printed = 0;
     u64_t candidates = 0, skipped = 0, refusedGeneration = 0, refusedGep = 0, refusedGrowth = 0,
-          refusedEntries = 0, refusedInner = 0;
+          refusedEntries = 0, refusedInner = 0, refusedNoStamp = 0;
     bool repeatOn = false;
     ~LoopSkipStats()
     {
@@ -344,7 +344,7 @@ struct LoopSkipStats
             std::cerr << "AE_LOOP_SKIP_GUARD candidates=" << candidates << " skipped=" << skipped
                       << " refused_generation=" << refusedGeneration << " refused_gep=" << refusedGep
                       << " refused_growth=" << refusedGrowth << " refused_entries=" << refusedEntries
-                      << " refused_inner=" << refusedInner
+                      << " refused_inner=" << refusedInner << " refused_no_stamp=" << refusedNoStamp
                       << " repeat=" << repeatOn << "\n";
     }
 } loopSkipStats;
@@ -561,7 +561,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                     ++loopSkipStats.candidates;
                     loopSkipStats.repeatOn |= skipRepeat;
                     if (!passStart || !passEnd)
-                        ++loopSkipStats.refusedEntries;
+                        ++loopSkipStats.refusedNoStamp;
                     else if (passStart->generation != passEnd->generation)
                         ++loopSkipStats.refusedGeneration;
                     else if (passStart->gep != passEnd->gep)
