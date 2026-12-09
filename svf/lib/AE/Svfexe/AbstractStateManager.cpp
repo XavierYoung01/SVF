@@ -1676,8 +1676,16 @@ void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFG
         representWalkValue(*object, state);
         recordMemoryDefinition(*object, node);
     }
+    // v2.4.2: a global zero-filled whole at its initialization node holds
+    // exactly zero in every cell, including an array whose base cell
+    // canStrongStore refuses (it summarizes the elements). Later fields of
+    // it then take the zero walk value (Reviewer #3752 cond. 1).
+    const bool globalWhole = !extent && base.isGlobalObj() && !base.isHeap() &&
+                             !base.isFieldInsensitive() &&
+                             !preAnalysis->getPointerAnalysis()->isLocalVarInRecursiveFun(base.getId());
     const bool strongZero = whole &&
-                            canStrongStore(AddressSet::singleton(adapter_.location(base)), base, state);
+                            (globalWhole ||
+                             canStrongStore(AddressSet::singleton(adapter_.location(base)), base, state));
     recordWalk(state, base, strongZero ? State::ZeroWalk : State::WeakWalk, fields, strongZero);
 }
 
