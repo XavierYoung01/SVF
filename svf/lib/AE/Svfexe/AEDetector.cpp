@@ -233,14 +233,14 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     // Calculate access offset and check for potential overflow. v2.4.4: loads and stores
                     // through this GEP's result access `width` bytes, so the last byte offset + width - 1
                     // must lie below the size (Boss #4381).
-                    Interval accessOffset = add(accessOffsetForObject(*this, object, gepOffset),
-                                                integerInterval(width - 1));
+                    const Interval startOffset = accessOffsetForObject(*this, object, gepOffset);
+                    Interval accessOffset = add(startOffset, integerInterval(width - 1));
                     if (std::getenv("AE_RELATIONAL_SIZE_DEBUG") && upperAtLeast(accessOffset, lower))
                         SVFUtil::errs() << "AE_SIZE_CAND gep=" << gep->getEdgeID() << " node=" << node->getId()
                                         << " alloc=" << (allocation ? 1 : 0) << " base=" << SVFUtil::isa<BaseObjVar>(object)
                                         << " size=" << size << " off=" << accessOffset.toString() << '\n';
                     const bool badStart = (ctypeTable || RelationalOptions::UnclampedDetectorOffsets()) &&
-                                          mayStartBeforeAllocation(accessOffset);
+                                          mayStartBeforeAllocation(startOffset);  // the first byte (Reviewer #4409)
                     bool outOfBounds = badStart || upperAtLeast(accessOffset, lower);
                     if (allocation && allocation->isHostedArgv())
                     {
