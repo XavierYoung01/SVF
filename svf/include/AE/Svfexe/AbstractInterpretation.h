@@ -367,6 +367,8 @@ protected:
     /// Virtual so full-sparse can layer per-MRSVFGNode obj pulls on top of the
     /// base ICFG-edge merge.
     virtual bool mergeStatesFromPredecessors(const ICFGNode* node);
+    /// mergeStatesFromPredecessors timed per node under AE_NODE_COST (Room #4728 diagnostic).
+    bool timedMerge(const ICFGNode* node);
 
     /// Representation-independent feasibility query used by shared transfer
     /// code.  Native dense domains apply the constraint directly.

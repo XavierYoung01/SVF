@@ -466,7 +466,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                 nestedSame = now[i].has_value() == nestedStart[i].has_value() &&
                              (!now[i] || now[i]->isIdenticalTo(*nestedStart[i]));
         }
-        if (mergeStatesFromPredecessors(cycle_head))
+        if (timedMerge(cycle_head))
             handleICFGNode(cycle_head);
 
         // AE_READ_CHECK: the iteration's snapshots and comparisons read for
@@ -683,7 +683,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                         // the read check's head scope (a call head's callee
                         // reads count against their own nodes).
                         atHead.reset();
-                        if (mergeStatesFromPredecessors(cycle_head))
+                        if (timedMerge(cycle_head))
                             handleICFGNode(cycle_head);
                         break;
                     }

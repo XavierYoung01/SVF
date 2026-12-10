@@ -29,6 +29,7 @@
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/ReadCheck.h"
 #include <chrono>
+#include <array>
 #include <cstring>
 #include "AE/Svfexe/RelationalOptions.h"
 #include "AE/Svfexe/AbsExtAPI.h"
@@ -61,7 +62,8 @@ namespace
 // prints the totals at exit. Names and locations are captured on a node's first visit.
 struct VisitCounts
 {
-    struct Entry { unsigned long long n = 0; std::string fun, loc; unsigned id = 0; };
+    struct Entry { unsigned long long n = 0, merges = 0, probes = 0; std::string fun, loc; unsigned id = 0;
+                   double transfer = 0, merge = 0, probe = 0; };
     std::unordered_map<const SVF::ICFGNode*, Entry> nodes;
     ~VisitCounts()
     {
@@ -77,6 +79,18 @@ struct VisitCounts
         std::sort(all.begin(), all.end(), [](const Entry* a, const Entry* b) { return a->n > b->n; });
         for (const auto& [fun, n] : funs)
             fprintf(stderr, "AE_VISIT_FUN %s %llu\n", fun.c_str(), n);
+        // AE_NODE_COST (Room #4728): seconds in the transfer, the predecessor merge and the memo probe, per function.
+        std::map<std::string, std::array<double, 6>> cost;
+        for (const auto& [node, entry] : nodes)
+        {
+            auto& c = cost[entry.fun];
+            c[0] += entry.n; c[1] += entry.transfer; c[2] += entry.merge; c[3] += entry.probe;
+            c[4] += entry.merges; c[5] += entry.probes;
+        }
+        for (const auto& [fun, c] : cost)
+            if (c[1] + c[2] + c[3] > 0)
+                fprintf(stderr, "AE_NODE_COST_FUN %s visits=%.0f transfer=%.4f merge=%.4f probe=%.4f merges=%.0f probes=%.0f\n",
+                        fun.c_str(), c[0], c[1], c[2], c[3], c[4], c[5]);
         for (std::size_t i = 0; i < all.size() && i < 80; ++i)
             fprintf(stderr, "AE_VISIT_NODE %llu %u %s %s\n", all[i]->n, all[i]->id, all[i]->fun.c_str(),
                     all[i]->loc.c_str());
@@ -109,6 +123,53 @@ VisitCounts& visitCounts()
     static VisitCounts counts;
     return counts;
 }
+const bool nodeCostOn = std::getenv("AE_NODE_COST") != nullptr;
+VisitCounts::Entry& visitEntry(const SVF::ICFGNode* node)
+{
+    auto& entry = visitCounts().nodes[node];
+    if (entry.fun.empty())
+    {
+        entry.id = node->getId();
+        entry.fun = node->getFun() ? node->getFun()->getName() : std::string("<global>");
+        entry.loc = node->getSourceLoc();
+    }
+    return entry;
+}
+/// Adds the scope's exclusive duration (nested scopes subtracted) to one cost field of the node (AE_NODE_COST).
+struct NodeCostScope
+{
+    double* field = nullptr;
+    double child = 0;
+    NodeCostScope* parent = nullptr;
+    std::chrono::steady_clock::time_point start;
+    static NodeCostScope*& top()
+    {
+        static thread_local NodeCostScope* current = nullptr;
+        return current;
+    }
+    NodeCostScope(const SVF::ICFGNode* node, double VisitCounts::Entry::*member, unsigned long long VisitCounts::Entry::*count)
+    {
+        if (!nodeCostOn || !node)
+            return;
+        auto& entry = visitEntry(node);
+        if (count)
+            ++(entry.*count);
+        field = &(entry.*member);
+        parent = top();
+        top() = this;
+        start = std::chrono::steady_clock::now();
+    }
+    ~NodeCostScope()
+    {
+        if (!field)
+            return;
+        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        *field += elapsed - child;
+        if (parent)
+            parent->child += elapsed;
+        top() = parent;
+    }
+};
 } // namespace
 
 static const Option<bool> ComponentMemoEnabled(
@@ -1342,6 +1403,7 @@ bool AbstractInterpretation::recordBranchRefinement(
  */
 void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 {
+    NodeCostScope cost(node, &VisitCounts::Entry::transfer, nullptr);
     TransferScope transfer(transferNode_, node);
     if (readcheck::on())
         readcheck::transferStarts(node);
@@ -1606,6 +1668,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
 std::optional<AbstractInterpretation::ComponentInput>
 AbstractInterpretation::probeComponentInput(const ICFGNode* node, bool)
 {
+    NodeCostScope cost(node, &VisitCounts::Entry::probe, &VisitCounts::Entry::probes);
     std::optional<State> output;
     const auto previous = std::as_const(abstractTrace_).find(node);
     if (previous != abstractTrace_.end())
@@ -1617,7 +1680,7 @@ AbstractInterpretation::probeComponentInput(const ICFGNode* node, bool)
         previousDefinitions = definition->second;
 
     std::optional<ComponentInput> input;
-    if (mergeStatesFromPredecessors(node))
+    if (timedMerge(node))
     {
         const auto current = std::as_const(definedValues_).find(node);
         input = ComponentInput{state(node),
@@ -2092,12 +2155,12 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
     if (const ICFGSingletonWTO* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
     {
         const ICFGNode* node = singleton->getICFGNode();
-        if (inputInstalled || mergeStatesFromPredecessors(node))
+        if (inputInstalled || timedMerge(node))
             handleICFGNode(node);
     }
     else if (const ICFGCycleWTO* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
     {
-        if (inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
+        if (inputInstalled || timedMerge(cycle->head()->getICFGNode()))
             handleLoopOrRecursion(cycle, caller);
     }
 }
@@ -2216,6 +2279,12 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
     }
     // Resume return node from caller's state (context-insensitive)
     resumeCall();
+}
+
+bool AbstractInterpretation::timedMerge(const ICFGNode* node)
+{
+    NodeCostScope cost(node, &VisitCounts::Entry::merge, &VisitCounts::Entry::merges);
+    return mergeStatesFromPredecessors(node);
 }
 
 bool AbstractInterpretation::mergeStatesFromPredecessors(
