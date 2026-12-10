@@ -1330,7 +1330,7 @@ bool AbstractInterpretation::recordBranchRefinement(
             for (const SVFStmt* stmt : loadIcfg->getSVFStmts())
                 if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
                     pointer = load->getRHSVar();
-        if (!recursiveLocalMustWritten(*object, pointer, loadIcfg))
+        if (!recursiveLocalMustWritten(*object, pointer, loadIcfg) && !absentDiagnosticSkip(*object, pointer, 1))
             value = Interval::top();
     }
     value.meetWith(narrowed);

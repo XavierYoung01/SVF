@@ -704,6 +704,9 @@ protected:
     /// entry to the node writes it through that alloca. The lazy cache is not thread-safe (open item for C modes).
     bool recursiveLocalMustWritten(const ObjVar& object, const SVFVar* pointer, const ICFGNode* node) const;
     mutable Map<const FunObjVar*, Map<NodeID, NodeBS>> recursiveMustWritten_;
+    /// Diagnostic only (Room #4714, unsound): AE_ABSENT_SKIP=heap|heapsame|multi drops the absent Top join for one
+    /// class of reads, to attribute B's extra Mays by ablation.
+    bool absentDiagnosticSkip(const ObjVar& object, const SVFVar* pointer, size_t pointees) const;
     bool needsWalkValue(const ObjVar& object, const State& state) const;
     void materializeWalkValue(const ObjVar& object, State& state) const;
     void representWalkValue(const ObjVar& object, State& state) const;

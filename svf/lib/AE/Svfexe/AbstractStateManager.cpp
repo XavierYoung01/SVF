@@ -1006,6 +1006,62 @@ bool AbstractInterpretation::recursiveLocalMustWritten(const ObjVar& object, con
     return at != found->second.end() && at->second.test(object.getId());
 }
 
+bool AbstractInterpretation::absentDiagnosticSkip(const ObjVar& object, const SVFVar* pointer, size_t pointees) const
+{
+    static const std::string mode = std::getenv("AE_ABSENT_SKIP") ? std::getenv("AE_ABSENT_SKIP") : "";
+    if (mode.empty())
+        return false;
+    const auto* pta = preAnalysis->getPointerAnalysis();
+    const bool heap = pta->isHeapMemObj(object.getId());
+    if (mode == "heap")
+        return heap;
+    if (mode == "multi")
+        return !heap && pointees > 1;
+    if (mode == "nonheap")
+        return !heap;
+    if (mode != "heapsame" || !heap || !pointer)
+        return false;
+    // Key of a pointer: (slot it is loaded from, or the SSA value itself; constant byte offset of a gep on it).
+    using Key = std::tuple<const FunObjVar*, NodeID, bool, APOffset>;
+    const auto key = [&](const SVFVar* p, const FunObjVar* fun, Key& out)
+    {
+        const SVFVar* base = p;
+        APOffset offset = 0;
+        if (p->hasIncomingEdges(SVFStmt::Gep))
+        {
+            const auto* gep = SVFUtil::cast<GepStmt>(*p->getIncomingEdgesBegin(SVFStmt::Gep));
+            if (!gep->isConstantOffset())
+                return false;
+            base = gep->getRHSVar();
+            offset = gep->accumulateConstantByteOffset();
+        }
+        if (base->hasIncomingEdges(SVFStmt::Load))
+        {
+            const auto* load = SVFUtil::cast<LoadStmt>(*base->getIncomingEdgesBegin(SVFStmt::Load));
+            out = Key(fun, load->getRHSVarID(), true, offset);
+        }
+        else
+            out = Key(fun, base->getId(), false, offset);
+        return true;
+    };
+    static std::set<Key> stores;
+    static bool built = false;
+    if (!built)
+    {
+        built = true;
+        for (const SVFStmt* stmt : svfir->getSVFStmtSet(SVFStmt::Store))
+        {
+            const auto* store = SVFUtil::cast<StoreStmt>(stmt);
+            Key k;
+            if (store->getICFGNode() && key(store->getLHSVar(), store->getICFGNode()->getFun(), k))
+                stores.insert(k);
+        }
+    }
+    const FunObjVar* fun = transferNode_ ? transferNode_->getFun() : nullptr;
+    Key k;
+    return fun && key(pointer, fun, k) && stores.count(k);
+}
+
 SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
         const ICFGNode* node)
 {
@@ -1016,7 +1072,8 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
     const Interval interval = denseState.interval(content);
     // Decision B prototype (Reviewer #4674 item 5): model and detector reads resolve a maybe-uninitialized cell as
     // loadValue does, to the type's full value.
-    if (RelationalOptions::AbsentTop() && reachable && denseState.numericalMayBeUninitialized(content))
+    if (RelationalOptions::AbsentTop() && reachable && denseState.numericalMayBeUninitialized(content) &&
+            !absentDiagnosticSkip(*var, nullptr, 1))
     {
         Interval joined = interval;
         joined.joinWith(unroutedInterval(boxMemoryCellType(*var)));
@@ -1080,7 +1137,8 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     SVF::AddressSet contents = denseState.addressSet(content);
     if (RelationalOptions::AbsentTop() && reachable &&
             (static_cast<unsigned>(denseState.addressInitialization().value(content)) &
-             static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
+             static_cast<unsigned>(InitializationState::Uninitialized)) != 0 &&
+            !absentDiagnosticSkip(*var, nullptr, 1))
         return AddressSet::top();
     // A sparse route can start at a later write, and subobjects may use
     // separate cells. The vector summary still includes its startup values.
@@ -1396,7 +1454,8 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
             // Decision B prototype (Reviewer #4574 part (b)): a cell that may be uninitialized on some path reads as
             // the type's full value, as the unrouted branch above does; the Box getter returns only the initialized
             // payload.
-            if (RelationalOptions::AbsentTop() && !recursiveLocalMustWritten(*object, pointer, node))
+            if (RelationalOptions::AbsentTop() && !recursiveLocalMustWritten(*object, pointer, node) &&
+                    !absentDiagnosticSkip(*object, pointer, pointees.size()))
             {
                 const bool addressMayBeUninitialized =
                     (static_cast<unsigned>(denseState.addressInitialization().value(content)) &
