@@ -2042,8 +2042,11 @@ bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const
             {
                 if (shared)
                     break;
-                // Under C an entry joins only its activating call site, which the
-                // component's own key covers; recursive functions still join all.
+                // Under C a non-recursive entry joins only its activating call site,
+                // which the component's own key covers. A recursive entry joins its
+                // activating site and the sites in its own SCC (entryJoins, Room
+                // #4050); this check still treats it as joining every site outside
+                // the component, which only forces more misses (conservative).
                 if (entryCallerOnly() && !isRecursiveFun(fun))
                     continue;
                 for (const ICFGEdge* edge : icfg->getFunEntryICFGNode(fun)->getInEdges())
