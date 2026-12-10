@@ -381,22 +381,28 @@ struct MergeShape
 {
     struct Row { unsigned long long merges = 0, preds = 0, num = 0, addr = 0, cells = 0, markers = 0, sizes = 0;
                  double seconds = 0, refine = 0, join = 0, scan = 0, self = 0, routes = 0, routeRefine = 0, full = 0;
+                 double import = 0, value = 0, bounds = 0;
+                 unsigned long long edges = 0, bases = 0, fields = 0, absent = 0, held = 0, walked = 0;
                  std::string fun, loc; };
     std::unordered_map<NodeID, Row> rows;
     ~MergeShape()
     {
         std::vector<std::pair<NodeID, const Row*>> all;
-        std::map<std::string, std::array<double, 8>> funs;
+        std::map<std::string, std::array<double, 17>> funs;
         for (const auto& [id, row] : rows)
         {
             all.emplace_back(id, &row);
             auto& f = funs[row.fun];
             f[0] += row.full; f[1] += row.seconds; f[2] += row.refine; f[3] += row.join; f[4] += row.scan;
             f[5] += row.self; f[6] += row.routes; f[7] += row.routeRefine;
+            f[8] += row.import; f[9] += row.value; f[10] += row.bounds; f[11] += row.edges; f[12] += row.bases;
+            f[13] += row.fields; f[14] += row.absent; f[15] += row.held; f[16] += row.walked;
         }
         for (const auto& [fun, f] : funs)
-            fprintf(stderr, "AE_MERGE_SHAPE_FUN %s full=%.4f icfg=%.4f refine=%.4f join=%.4f scan=%.4f self=%.4f routes=%.4f routeRefine=%.4f\n",
-                    fun.c_str(), f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+            fprintf(stderr, "AE_MERGE_SHAPE_FUN %s full=%.4f icfg=%.4f refine=%.4f join=%.4f scan=%.4f self=%.4f routes=%.4f routeRefine=%.4f "
+                    "import=%.4f value=%.4f bounds=%.4f edges=%.0f bases=%.0f fields=%.0f absent=%.0f held=%.0f walked=%.0f\n",
+                    fun.c_str(), f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14],
+                    f[15], f[16]);
         std::sort(all.begin(), all.end(), [](const auto& a, const auto& b)
         { return a.second->full + a.second->seconds > b.second->full + b.second->seconds; });
         for (std::size_t i = 0; i < all.size() && i < 40; ++i)
@@ -433,6 +439,13 @@ struct ShapeLap
             row.loc = node->getSourceLoc();
         }
         field = &(row.*member);
+        start = std::chrono::steady_clock::now();
+    }
+    ShapeLap(MergeShape::Row* row, double MergeShape::Row::*member)
+    {
+        if (!row)
+            return;
+        field = &(row->*member);
         start = std::chrono::steady_clock::now();
     }
     ~ShapeLap()
@@ -814,6 +827,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
     ShapeLap routesLap(node, &MergeShape::Row::routes);
+    MergeShape::Row* routeRow = mergeShapeOn ? &mergeShape().rows[node->getId()] : nullptr;
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
@@ -847,9 +861,12 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         State::ObjectInitialization initialization(*input);
         NodeBS pendingBounds;
         std::optional<State> walkSource;
+        if (routeRow)
+            ++routeRow->edges;
         const auto importFresh = [&](Variable content,
                                      State::CoordinateInitialization guards, bool batch)
         {
+            ShapeLap lap(routeRow, &MergeShape::Row::import);
             if (merged.importFreshBoxCoordinate(content, *values, guards, batch) && batch)
                 pendingBounds.set(content.id());
         };
@@ -863,8 +880,12 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                                 << " base=" << base
                                 << " marker=" << (values->walkMarker(base) != nullptr) << '\n';
             const bool batch = canImportFresh && fields.count() >= 16;
+            if (routeRow)
+                ++routeRow->bases;
             for (NodeID id : fields)
             {
+                if (routeRow)
+                    ++routeRow->fields;
                 if (id >= fieldCoordinates_.size())
                     fieldCoordinates_.resize(std::max<std::size_t>(id + std::size_t{1},
                                                                     fieldCoordinates_.size() * 2));
@@ -877,7 +898,12 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     field = {object, adapter_.contentVariable(*object)};
                 }
                 const auto [object, content] = field;
-                const auto skip = [&] { if (absentTop && !values->walkMarker(base)) skipped.set(id); };
+                const auto skip = [&]
+                {
+                    if (routeRow)
+                        ++routeRow->absent;
+                    if (absentTop && !values->walkMarker(base)) skipped.set(id);
+                };
                 if (!absentTop && needsWalkValue(*object, *values))
                 {
                     // Materialize in a local source so a late field affects
@@ -887,6 +913,8 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     materializeWalkValue(*object, *walkSource);
                     const Variable from = memoryVariable(*object, *walkSource);
                     const Variable to = memoryVariable(*object, merged);
+                    if (routeRow)
+                        ++routeRow->walked;
                     if (pulled.test_and_set(id))
                         merged.assignValueFrom(to, *walkSource, from);
                     else
@@ -901,11 +929,17 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                         skip();
                         continue;
                     }
+                    if (routeRow)
+                        ++routeRow->held;
                     if (pulled.test_and_set(id))
                         importFresh(content, guards, batch);
-                    else if (!pendingBounds.test(id) &&
-                             !merged.retainsCanonicalBoxCoordinate(content, *input, guards))
-                        merged.joinBoxCoordinateFrom(content, *input, content, guards);
+                    else
+                    {
+                        ShapeLap lap(routeRow, &MergeShape::Row::value);
+                        if (!pendingBounds.test(id) &&
+                                !merged.retainsCanonicalBoxCoordinate(content, *input, guards))
+                            merged.joinBoxCoordinateFrom(content, *input, content, guards);
+                    }
                     continue;
                 }
 
@@ -921,8 +955,11 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     return state.lifetimes().mayBeFreed(location)
                            ? memoryVariable(*object, state) : content;
                 };
+                if (routeRow)
+                    ++routeRow->held;
                 const Variable from = sourceAllLive ? content : routedContent(*values);
                 const Variable to = targetAllLive ? content : routedContent(merged);
+                ShapeLap valueLap(routeRow, &MergeShape::Row::value);
                 if (pulled.test_and_set(id))
                 {
                     // CFG propagation starts with scalars and lifetimes. A
@@ -956,6 +993,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             boundIds.reserve(pendingBounds.count());
             for (NodeID id : pendingBounds)
                 boundIds.push_back(id);
+            ShapeLap lap(routeRow, &MergeShape::Row::bounds);
             merged.importFreshObjectBounds(*values, boundIds);
         }
     }
