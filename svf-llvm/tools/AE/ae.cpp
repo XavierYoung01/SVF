@@ -162,7 +162,7 @@ int main(int argc, char** argv)
                             << " pointer=" << pointer << " memtype=" << AEDetector::memoryApiType(call)
                             << " bo=" << AEDetector::extCallClassName(AEDetector::classifyExtCall(call, AEDetector::BUF_OVERFLOW))
                             << " nd=" << AEDetector::extCallClassName(AEDetector::classifyExtCall(call, AEDetector::NULL_DEREF))
-                            << " node=" << call->getId() << '\n';
+                            << " node=" << call->getId() << " loc=" << call->getSourceLoc() << '\n';
         }
         SVFUtil::outs() << "AE_EXTCALL_INDIRECT_SITES total=" << indirect << " with_external=" << indirectExt << '\n';
         return 0;

@@ -76,6 +76,10 @@ AEDetector::ExtCallClass AEDetector::classifyExtCall(const CallICFGNode* call, D
     if (kind == BUF_OVERFLOW && call->getCalledFunction() &&
             call->getCalledFunction()->getName() == "strlen" && call->arg_size() >= 1)
         return ExtCallClass::Checked;
+    // The PAG gives llvm.va_start/va_end/va_copy no actual parameters, but each
+    // takes a va_list pointer.
+    if (call->getCalledFunction() && call->getCalledFunction()->getName().compare(0, 8, "llvm.va_") == 0)
+        return ExtCallClass::UncheckedPointer;
     // Decided from the actual operands, so variadic and function pointers count (#4110.2).
     for (u32_t i = 0; i < call->arg_size(); ++i)
         if (const ValVar* arg = call->getArgument(i))
