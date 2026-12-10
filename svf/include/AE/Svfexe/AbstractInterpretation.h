@@ -466,6 +466,8 @@ protected:
         std::uint64_t gepOffsetRevision = 0;
         std::uint64_t layoutGeneration = 0;
         bool coversRoutes(const ComponentInput& current) const;
+        /// Decision A: every current route source is in the stored input and its state is <= the stored one.
+        bool coversRoutesLe(const ComponentInput& current) const;
     };
     /// Exact equality for summary-cache inputs: every facet of the state,
     /// including lifetimes and initialization guards.
@@ -526,8 +528,14 @@ protected:
     struct CallClosure
     {
         std::vector<const FunObjVar*> functions;
+        /// Every node of the closure's functions (decision A, Room #4614/#4618: route sources into callees).
+        std::vector<const ICFGNode*> nodes;
         bool recursive = false;
     };
+    /// Decision A (Room #4614): while set, collectComponentScalarInputs keeps only operands defined outside this set.
+    const Set<const ICFGNode*>* memoScalarInside_ = nullptr;
+    /// The memo key: head only under -ae-component-memo-le, else head and call string.
+    summary::Cache::Key memoKey(const ICFGNode* head) const;
     const CallClosure& memoCallClosure(const ICFGWTOComp* comp);
     bool memoCallRuleMiss(const ICFGWTOComp* comp, const ICFGNode* head);
     void memoCallRuleRecord(const ICFGWTOComp* comp, const ICFGNode* head);

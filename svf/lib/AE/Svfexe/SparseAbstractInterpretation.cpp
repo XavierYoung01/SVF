@@ -356,6 +356,7 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
     {
         const auto* var = SVFUtil::dyn_cast<ValVar>(operand);
         if (var && adapter_.contains(*var) && getICFGNode(var) != node &&
+                (!memoScalarInside_ || !memoScalarInside_->count(getICFGNode(var))) &&
                 hasAbsValue(var, node))
         {
             const Variable key = adapter_.variable(*var);

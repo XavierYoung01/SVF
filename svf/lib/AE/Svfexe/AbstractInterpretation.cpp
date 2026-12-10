@@ -81,6 +81,10 @@ static const Option<bool> ComponentMemoInvalidateReturns(
     "ae-component-memo-invalidate-returns",
     "Invalidate a component's memo result when a call replaces its return state",
     true);
+static const Option<bool> ComponentMemoLe(
+    "ae-component-memo-le",
+    "Decision A (Room #4614): skip a top-level component when every input from outside it (scalars defined outside, routes into it and into its callees, at current values) is <= the stored input; key is the head only",
+    true);
 static const Option<bool> ComponentMemoGEPOffsets(
     "ae-component-memo-gep-offsets",
     "Invalidate component memo hits when detector GEP offsets change",
@@ -1620,6 +1624,23 @@ bool AbstractInterpretation::ComponentInput::coversRoutes(const ComponentInput& 
     return true;
 }
 
+bool AbstractInterpretation::ComponentInput::coversRoutesLe(const ComponentInput& current) const
+{
+    for (const auto& [id, input] : current.routes)
+    {
+        const auto previous = routes.find(id);
+        if (previous == routes.end() || input.state.isSubsetOf(previous->second.state) != CheckResult::True)
+            return false;
+    }
+    return true;
+}
+
+summary::Cache::Key AbstractInterpretation::memoKey(const ICFGNode* head) const
+{
+    static const summary::Cache::Context noContext;
+    return summary::Cache::Key{head, ComponentMemoLe() ? noContext : activeCallContext_};
+}
+
 bool AbstractInterpretation::hasOutsideCalleeCaller(
     const ICFGNode* node, const Set<const ICFGNode*>& inside) const
 {
@@ -1708,7 +1729,8 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     // record and the epochs are compared after every other test below.
     const bool callRule = ComponentMemoCallRule() && !ComponentMemoSkipInternalCalls() &&
                           componentHasInternalCall(comp);
-    const bool exactInput = ComponentMemoExactLoadInputs() &&
+    const bool le = ComponentMemoLe();
+    const bool exactInput = !le && ComponentMemoExactLoadInputs() &&
         std::any_of(visited.begin(), visited.end(), [](const ICFGNode* node)
     {
         // Include models and their stub-function detector reads without
@@ -1726,7 +1748,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     if (exactInput && !singleton)
         return false;
 
-    const summary::Cache::Key key{head, activeCallContext_};
+    const summary::Cache::Key key = memoKey(head);
     auto input = probeComponentInput(head, exactInput);
     if (!input)
     {
@@ -1741,35 +1763,53 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     std::optional<State> mergedState;
     if (Options::AESparsity() == AESparsity::Sparse)
         mergedState = input->state;
+    // Decision A (Room #4614, #4618 notes 1-2): the inside set is the component plus every node of the
+    // functions it can call; scalar inputs are operands defined outside it, routes are those entering it.
+    Set<const ICFGNode*> inside = visited;
+    if (le && componentHasInternalCall(comp))
+        for (const ICFGNode* node : memoCallClosure(comp).nodes)
+            inside.insert(node);
+    memoScalarInside_ = le ? &inside : nullptr;
     collectComponentScalarInputs(head, input->state);
     for (const auto* node : body)
         collectComponentScalarInputs(node, input->state);
-    if (!singleton && ComponentMemoRoutesOption())
-        for (const auto* node : visited)
+    if (le ? inside.size() > 1 : !singleton && ComponentMemoRoutesOption())
+        for (const auto* node : le ? inside : visited)
             if (node != head)
-                collectComponentRouteInputs(node, visited, input->routes);
+                collectComponentRouteInputs(node, le ? inside : visited, input->routes);
+    memoScalarInside_ = nullptr;
     if (exactInput || input->state.hasWalkMarkers() ||
             std::any_of(input->routes.begin(), input->routes.end(),
                         [](const auto& route) { return route.second.state.hasWalkMarkers(); }))
         input->layoutGeneration = summaryGeneration();
-    if (ComponentMemoGEPOffsets())
+    // Decision A: the detector's GEP offset revision only matters to a component with a GEP of its own
+    // (conservative form of "its own GEPs": any offset change anywhere still misses such a component).
+    const bool ownGep = !le || std::any_of(inside.begin(), inside.end(), [](const ICFGNode* node)
+    {
+        const auto& statements = node->getSVFStmts();
+        return std::any_of(statements.begin(), statements.end(),
+                           [](const SVFStmt* statement) { return SVFUtil::isa<GepStmt>(statement); });
+    });
+    if (ComponentMemoGEPOffsets() && ownGep)
         for (const auto& detector : detectors)
             if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
                 input->gepOffsetRevision = overflow->gepOffsetRevision();
     const auto previous = std::as_const(componentMemo_.inputs).find(key);
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
+    // Decision A: lastContexts only says the stored outputs are still this component's last run
+    // (invalidate-returns erases it); no call-string, definedValues or memorySupport equality.
     bool covered = previous != componentMemo_.inputs.end() &&
             lastContexts.find(head) != lastContexts.end() &&
-            lastContexts.at(head) == activeCallContext_ &&
-            input->hasDefinedValues == previous->second.hasDefinedValues &&
-            input->definedValues == previous->second.definedValues &&
-            input->memorySupport == previous->second.memorySupport &&
+            (le || (lastContexts.at(head) == activeCallContext_ &&
+                    input->hasDefinedValues == previous->second.hasDefinedValues &&
+                    input->definedValues == previous->second.definedValues &&
+                    input->memorySupport == previous->second.memorySupport)) &&
             input->gepOffsetRevision == previous->second.gepOffsetRevision &&
             input->layoutGeneration == previous->second.layoutGeneration &&
             (exactInput ? input->state.isIdenticalTo(previous->second.state) :
                           input->state.isSubsetOf(previous->second.state) == CheckResult::True) &&
             (exactInput ? previous->second.routes == input->routes :
-                          previous->second.coversRoutes(*input));
+             le ? previous->second.coversRoutesLe(*input) : previous->second.coversRoutes(*input));
     // Rule (ii) after every other test, so it sees only hits the key allows;
     // a refusal runs the component as an ordinary miss.
     if (covered && callRule && memoCallRuleMiss(comp, head))
@@ -1802,6 +1842,7 @@ const AbstractInterpretation::CallClosure& AbstractInterpretation::memoCallClosu
     const auto& wtos = preAnalysis->getFuncToWTO();
     std::set<const FunObjVar*> reach;
     std::vector<const FunObjVar*> pending;
+    std::vector<const ICFGNode*> closureNodes;
     const auto calls = [&](const ICFGNode* node)
     {
         const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
@@ -1831,9 +1872,11 @@ const AbstractInterpretation::CallClosure& AbstractInterpretation::memoCallClosu
             componentNodes(top, body);
         for (const ICFGNode* node : body)
             calls(node);
+        closureNodes.insert(closureNodes.end(), body.begin(), body.end());
     }
     CallClosure closure;
     closure.functions.assign(reach.begin(), reach.end());
+    closure.nodes = std::move(closureNodes);
     // Order by id so records do not depend on pointer order.
     std::sort(closure.functions.begin(), closure.functions.end(),
               [](const FunObjVar* a, const FunObjVar* b) { return a->getId() < b->getId(); });
@@ -1893,7 +1936,7 @@ void AbstractInterpretation::memoCallRuleRecord(const ICFGWTOComp* comp, const I
 {
     const auto start = std::chrono::steady_clock::now();
     const CallClosure& closure = memoCallClosure(comp);
-    const summary::Cache::Key key{head, activeCallContext_};
+    const summary::Cache::Key key = memoKey(head);
     auto& epochs = callRuleRecords_[key];
     epochs.clear();
     for (const FunObjVar* fun : closure.functions)
@@ -1928,7 +1971,7 @@ bool AbstractInterpretation::memoCallRuleMiss(const ICFGWTOComp* comp, const ICF
         ++callrule::recursive;
         return finish(true);
     }
-    const summary::Cache::Key key{head, activeCallContext_};
+    const summary::Cache::Key key = memoKey(head);
     const auto record = callRuleRecords_.find(key);
     if (record == callRuleRecords_.end() || record->second.size() != closure.functions.size())
     {
