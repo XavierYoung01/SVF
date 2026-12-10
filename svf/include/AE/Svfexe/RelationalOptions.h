@@ -36,6 +36,7 @@ struct RelationalOptions
     static const Option<bool> DynamicExtentCeiling;
     static const Option<bool> WalkMarkers;
     static const Option<bool> UnroutedLoads;
+    static const Option<bool> AbsentTop;
     static const Option<bool> ExternalGlobals;
     static const Option<bool> WidenLoopValues;
     static const Option<u32_t> LoopAddressGrowth;

@@ -44,6 +44,10 @@ const Option<bool> RelationalOptions::WalkMarkers(
     "ae-walk-markers", "Carry whole-object effects to late memory fields", true);
 const Option<bool> RelationalOptions::UnroutedLoads(
     "ae-unrouted-loads", "Use an unknown value for reachable reads missing a memory route", true);
+const Option<bool> RelationalOptions::AbsentTop(
+    "ae-absent-top", "Decision B prototype (Room #4542, #4574, #4671): a field a merge pulls from one route source and finds "
+    "absent in another source without a walk marker may be uninitialized; reads of such cells join the type's full "
+    "value; walk markers are resolved at reads only", false);
 const Option<bool> RelationalOptions::ExternalGlobals(
     "ae-external-globals", "Join the full value into every read of a declaration-only global", true);
 const Option<bool> RelationalOptions::WidenLoopValues(

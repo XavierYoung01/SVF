@@ -1320,6 +1320,10 @@ bool AbstractInterpretation::recordBranchRefinement(
     if (!incoming.hasValue(content))
         return true;
     Interval value = incoming.interval(content);
+    // Decision B prototype (-ae-absent-top): the refined cell is assigned as initialized, so a maybe-uninitialized
+    // cell starts from Top, not only its initialized payload.
+    if (RelationalOptions::AbsentTop() && incoming.numericalMayBeUninitialized(content))
+        value = Interval::top();
     value.meetWith(narrowed);
     assignInterval(incoming, content, value);
     return !value.isBottom();

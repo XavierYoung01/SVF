@@ -752,7 +752,11 @@ void AbstractInterpretation::materializeWalkValue(const ObjVar& object, State& s
         state.assignValueFrom(content, incoming, content);
     else
         state.joinValueFrom(content, incoming, content);
-    if (weak || (effect & State::NoWalk))
+    // Decision B prototype (-ae-absent-top): with lazy markers a NoWalk path that holds the field is already
+    // in the payload, and a route source without the field and without a marker is marked by the merge, so NoWalk
+    // adds the uninitialized alternative only when the field has no value.
+    const bool noWalkUninitialized = (effect & State::NoWalk) && (!RelationalOptions::AbsentTop() || absent);
+    if (weak || noWalkUninitialized)
     {
         state.addUninitializedNumericalAlternative(content);
         state.addUninitializedAddressAlternative(content);
@@ -902,6 +906,14 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
     materializeWalkValue(*var, denseState);
     const SVF::Variable content = memoryVariable(*var, denseState);
     const Interval interval = denseState.interval(content);
+    // Decision B prototype (Reviewer #4674 item 5): model and detector reads resolve a maybe-uninitialized cell as
+    // loadValue does, to the type's full value.
+    if (RelationalOptions::AbsentTop() && reachable && denseState.numericalMayBeUninitialized(content))
+    {
+        Interval joined = interval;
+        joined.joinWith(unroutedInterval(boxMemoryCellType(*var)));
+        return joined;
+    }
     // Room #2709 U2: widen the requested facet whatever the declared type.
     if (reachable && interval.isBottom() &&
             observeUnroutedRead(*var, false, node, denseState))
@@ -958,6 +970,10 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     materializeWalkValue(*var, denseState);
     const SVF::Variable content = memoryVariable(*var, denseState);
     SVF::AddressSet contents = denseState.addressSet(content);
+    if (RelationalOptions::AbsentTop() && reachable &&
+            (static_cast<unsigned>(denseState.addressInitialization().value(content)) &
+             static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
+        return AddressSet::top();
     // A sparse route can start at a later write, and subobjects may use
     // separate cells. The vector summary still includes its startup values.
     if (hostedArgvAllocation(var))
@@ -1267,8 +1283,25 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         if (hasSlot)
         {
             const SVF::Variable content = memoryVariable(*object, denseState);
-            numericalMayBeUninitialized |=
-                denseState.numericalMayBeUninitialized(content);
+            const bool cellMayBeUninitialized = denseState.numericalMayBeUninitialized(content);
+            numericalMayBeUninitialized |= cellMayBeUninitialized;
+            // Decision B prototype (Reviewer #4574 part (b)): a cell that may be uninitialized on some path reads as
+            // the type's full value, as the unrouted branch above does; the Box getter returns only the initialized
+            // payload.
+            if (RelationalOptions::AbsentTop())
+            {
+                const bool addressMayBeUninitialized =
+                    (static_cast<unsigned>(denseState.addressInitialization().value(content)) &
+                     static_cast<unsigned>(InitializationState::Uninitialized)) != 0;
+                // A pointer store initializes only the address facet, a scalar store only the numerical one.
+                if (pointerResult ? addressMayBeUninitialized : cellMayBeUninitialized)
+                {
+                    if (pointerResult)
+                        addresses.joinWith(AddressSet::top());
+                    else
+                        interval.joinWith(unroutedInterval(accessType));
+                }
+            }
             // The object read includes hosted argv's startup alternatives
             // before joinCell decides whether the pointer is addressless.
             const auto value = denseState.interval(content);

@@ -628,6 +628,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         return false;
     State& merged = ensureState(node);
     NodeBS pulled;
+    // Decision B prototype (Reviewer #4574 part (a)): fields a reached source lacks (no value, no support, no walk
+    // marker for the base). A field both pulled and skipped may be uninitialized; applied after the edge loop.
+    const bool absentTop = RelationalOptions::AbsentTop();
+    NodeBS skipped;
     static const bool traceWalkRoutes = std::getenv("AE_WALK_VALUES") != nullptr;
     const auto& statements = node->getSVFStmts();
     const bool traceLoad = traceWalkRoutes && std::any_of(statements.begin(), statements.end(),
@@ -694,7 +698,8 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     field = {object, adapter_.contentVariable(*object)};
                 }
                 const auto [object, content] = field;
-                if (needsWalkValue(*object, *values))
+                const auto skip = [&] { if (absentTop && !values->walkMarker(base)) skipped.set(id); };
+                if (!absentTop && needsWalkValue(*object, *values))
                 {
                     // Materialize in a local source so a late field affects
                     // this predecessor even when another already defined it.
@@ -713,7 +718,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 {
                     const auto guards = initialization.initialization(content);
                     if (!guards.hasInitializedFacet() && !support.test(id))
+                    {
+                        skip();
                         continue;
+                    }
                     if (pulled.test_and_set(id))
                         importFresh(content, guards, batch);
                     else if (!pendingBounds.test(id) &&
@@ -723,7 +731,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 }
 
                 if (!input->hasValue(content) && !support.test(id))
+                {
+                    skip();
                     continue;
+                }
                 // Live objects use the same typed coordinate as the presence test.
                 const auto location = adapter_.location(*object);
                 const auto routedContent = [&](const State& state)
@@ -769,6 +780,13 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             merged.importFreshObjectBounds(*values, boundIds);
         }
     }
+    if (absentTop && !merged.isBottom())
+        for (NodeID id : pulled & skipped)
+        {
+            const Variable content = memoryVariable(*fieldCoordinates_[id].first, merged);
+            merged.addUninitializedNumericalAlternative(content);
+            merged.addUninitializedAddressAlternative(content);
+        }
     if (!pulled.empty())
         memoryDefinitionSupport_.insert_or_assign(node, std::move(pulled));
     return true;
