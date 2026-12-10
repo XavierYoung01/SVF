@@ -44,7 +44,7 @@ std::string stableIdentity(const ICFGNode* node, const SVFStmt* stmt)
 }
 
 const Option<std::string> QueryLedger::Path(
-    "ae-query-ledger", "Write every detector query and its outcome (Safe, May) as TSV", "");
+    "ae-query-ledger", "Write every detector query and its outcome (Safe, Unknown, May) as TSV", "");
 
 bool QueryLedger::enabled()
 {
@@ -124,6 +124,18 @@ void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* k
         sites_[key] = stableIdentity(node, stmt) + "\t" + node->getSourceLoc();
 }
 
+void QueryLedger::markUnchecked(const ICFGNode* node, const SVFStmt* stmt, const char* kind)
+{
+    if (!enabled() || !node)
+        return;
+    recordLedgerEffect([node, stmt, kind]
+    {
+        QueryLedger::instance().markUnchecked(node, stmt, kind);
+    }, 'u', node, stmt, kind);
+    // The mark depends only on the callee, so passes and resets leave it alone.
+    unchecked_.insert(Key{node->getId(), stmt ? stmt->getEdgeID() : 0, kind});
+}
+
 std::vector<QueryLedger::Key> QueryLedger::alarmed() const
 {
     std::vector<Key> keys;
@@ -141,5 +153,5 @@ void QueryLedger::write() const
     out << "node\tstatement\tkind\toutcome\tstable\tsite\n";
     for (const auto& [key, alarmed] : queries_)
         out << std::get<0>(key) << '\t' << std::get<1>(key) << '\t' << std::get<2>(key) << '\t'
-            << (alarmed ? "May" : "Safe") << '\t' << sites_.at(key) << '\n';
+            << (alarmed ? "May" : unchecked_.count(key) ? "Unknown" : "Safe") << '\t' << sites_.at(key) << '\n';
 }

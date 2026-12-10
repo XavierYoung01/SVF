@@ -30,6 +30,7 @@
 #include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/SummaryCache.h"
 #include <functional>
+#include <atomic>
 #include <Graphs/PAG.h>
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/NumericalDomain.h"
@@ -58,6 +59,22 @@ public:
         NULL_DEREF,  ///< Detector for nullptr dereference issues.
         UNKNOWN,    ///< Default type if the kind is not specified.
     };
+
+    /// v2.4.3 (Boss #4106): how a detector treats an external call. Checked:
+    /// the detector's check runs (Safe or May). UncheckedPointer: a pointer is
+    /// passed but nothing checks it (Unknown). NoPointer: no query, no row.
+    enum class ExtCallClass
+    {
+        Checked,
+        UncheckedPointer,
+        NoPointer,
+    };
+    /// The detector's class for an external call; the census uses the same test.
+    static ExtCallClass classifyExtCall(const CallICFGNode* call, DetectorKind kind);
+    /// MEMCPY, MEMSET, STRCPY, STRCAT or UNCLASSIFIED (AbsExtAPI::ExtAPIType),
+    /// from the ExtAPI annotations and, for LLVM's memory intrinsics, the name.
+    static int memoryApiType(const CallICFGNode* call);
+    static const char* extCallClassName(ExtCallClass c);
 
     /**
      * @brief Constructor initializes the detector kind to UNKNOWN.
@@ -141,6 +158,9 @@ public:
         const ObjVar* target = nullptr;
     };
     using RangeObserver = std::function<void(const RangeObservation&)>;
+    /// v2.4.3: MEMCPY/MEMSET calls left unchecked (no rule, or a rule index past
+    /// the call's arguments). Each records May in a ledger detector.
+    static std::size_t unresolvedMemRules() { return unresolvedMemRules_.load(); }
     BufOverflowDetector(AbstractInterpretation& analysis, RangeObserver observer)
         : BufOverflowDetector()
     {
@@ -336,6 +356,7 @@ public:
                                const SVFVar* count = nullptr);
 
 private:
+    static inline std::atomic<std::size_t> unresolvedMemRules_{0};
     /**
      * @brief Detects buffer overflow in 'strcat' function calls.
      * @param call Pointer to the call ICFG node.

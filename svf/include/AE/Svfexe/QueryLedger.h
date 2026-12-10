@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Records every detector check (T-107 N6): a query is May if any visit raised
-// an alarm, Safe if visited without one, Unreachable if never visited. The
+// an alarm, Unknown if visited without a check (v2.4.3), Safe if visited
+// without an alarm, Unreachable if never visited. The
 // ledger only records; it never changes detection. It is written only when
 // -ae-query-ledger is given.
 #ifndef SVF_AE_QUERY_LEDGER_H
@@ -32,6 +33,9 @@ public:
     static QueryLedger& instance();
     void visit(const ICFGNode* node, const SVFStmt* stmt, const char* kind);
     void alarm(const ICFGNode* node, const SVFStmt* stmt, const char* kind);
+    /// v2.4.3 (Boss #4106): the query was visited but no check ran (an external
+    /// call with a pointer operand and no model). Written Unknown unless alarmed.
+    void markUnchecked(const ICFGNode* node, const SVFStmt* stmt, const char* kind);
     /// Write one row per query: node, statement, kind, outcome.
     void write() const;
     /// Start a new analysis pass: a query visited again takes the new pass's
@@ -49,6 +53,7 @@ public:
 
 private:
     std::map<Key, bool> queries_; // value: alarmed
+    std::set<Key> unchecked_; // outcome order: May > Unknown > Safe
     std::map<Key, unsigned> passOf_;
     /// Pass in which a query was first visited.
     std::map<Key, unsigned> firstPass_;
