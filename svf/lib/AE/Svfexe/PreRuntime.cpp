@@ -14,6 +14,10 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#include <ctime>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 namespace SVF
 {
@@ -75,8 +79,9 @@ const double processStart = now();
 struct alignas(64) Prof
 {
     double start = 0, end = 0, idle = 0, spin = 0, exclWait = 0, exclRun = 0;
-    double foreign = 0, cont = 0, contMax = 0;
+    double foreign = 0, cont = 0, contMax = 0, cpu0 = 0, cpu = 0;
     std::uint64_t visits = 0, tasks = 0, foreignTasks = 0, contOver1ms = 0;
+    long vcsw0 = 0, ivcsw0 = 0, vcsw = 0, ivcsw = 0;
     std::atomic<int> busy{0};
 };
 std::unique_ptr<Prof[]> profs;
@@ -85,9 +90,47 @@ std::atomic<bool> samplerStop{false};
 std::vector<std::uint64_t> busyHist;
 double phaseStart = 0, phaseEnd = 0;
 thread_local unsigned tlsIndex = 0;
+double threadCpu()
+{
+    timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return ts.tv_sec + 1e-9 * ts.tv_nsec;
+}
+// Context switches of the calling thread (Linux only; 0 elsewhere).
+void threadSwitches(long& voluntary, long& involuntary)
+{
+#ifdef __linux__
+    rusage usage{};
+    getrusage(RUSAGE_THREAD, &usage);
+    voluntary = usage.ru_nvcsw;
+    involuntary = usage.ru_nivcsw;
+#else
+    voluntary = involuntary = 0;
+#endif
+}
+struct Prof;
+void profBegin(Prof& p);
+void profEnd(Prof& p);
 Prof* myProf()
 {
     return profs ? &profs[tlsIndex] : nullptr;
+}
+void profBegin(Prof& p)
+{
+    p.start = now();
+    p.cpu0 = threadCpu();
+    threadSwitches(p.vcsw0, p.ivcsw0);
+    p.busy.store(1, std::memory_order_relaxed);
+}
+void profEnd(Prof& p)
+{
+    p.end = now();
+    p.cpu = threadCpu() - p.cpu0;
+    long v = 0, i = 0;
+    threadSwitches(v, i);
+    p.vcsw = v - p.vcsw0;
+    p.ivcsw = i - p.ivcsw0;
+    p.busy.store(0, std::memory_order_relaxed);
 }
 struct ProfWait
 {
@@ -309,10 +352,7 @@ void workerMain(unsigned index)
     tlsIndex = index;
     Runtime& r = rt();
     if (Prof* p = myProf())
-    {
-        p->start = now();
-        p->busy.store(1, std::memory_order_relaxed);
-    }
+        profBegin(*p);
     for (;;)
     {
         Item item;
@@ -325,10 +365,7 @@ void workerMain(unsigned index)
             if (r.ready.empty())
             {
                 if (Prof* p = myProf())
-                {
-                    p->end = now();
-                    p->busy.store(0, std::memory_order_relaxed);
-                }
+                    profEnd(*p);
                 return;
             }
             item = r.ready.back();
@@ -362,9 +399,8 @@ void beginPhase()
     {
         profs.reset(new Prof[r.threads]);
         busyHist.assign(r.threads + 1, 0);
-        phaseStart = now();
-        profs[0].start = phaseStart;
-        profs[0].busy.store(1, std::memory_order_relaxed);
+        profBegin(profs[0]);
+        phaseStart = profs[0].start;
         samplerStop = false;
         sampler = std::thread([threads = r.threads] {
             while (!samplerStop.load(std::memory_order_relaxed))
@@ -400,8 +436,8 @@ void endPhase()
     r.phase = false;
     if (profs)
     {
-        phaseEnd = now();
-        profs[0].end = phaseEnd;
+        profEnd(profs[0]);
+        phaseEnd = profs[0].end;
         samplerStop = true;
         sampler.join();
     }
@@ -634,7 +670,8 @@ void printStats()
     if (profs)
     {
         const double wall = phaseEnd - phaseStart;
-        double busy = 0, idle = 0, spin = 0, exclWait = 0, exclRun = 0, foreign = 0, cont = 0, contMax = 0;
+        double busy = 0, idle = 0, spin = 0, exclWait = 0, exclRun = 0, foreign = 0, cont = 0, contMax = 0, cpu = 0;
+        long vcsw = 0, ivcsw = 0;
         std::uint64_t visits = 0, tasks = 0, foreignTasks = 0, contOver = 0;
         for (unsigned i = 0; i < r.threads; ++i)
         {
@@ -642,6 +679,9 @@ void printStats()
             const double life = p.end - p.start;
             const double b = life - p.idle - p.spin - p.exclWait;
             busy += b;
+            cpu += p.cpu;
+            vcsw += p.vcsw;
+            ivcsw += p.ivcsw;
             idle += p.idle;
             spin += p.spin;
             exclWait += p.exclWait;
@@ -653,14 +693,16 @@ void printStats()
             tasks += p.tasks;
             foreignTasks += p.foreignTasks;
             contOver += p.contOver1ms;
-            std::fprintf(stderr, "AE_PRE_PROF_THREAD i=%u life=%.3f busy=%.3f idle=%.3f spin=%.3f excl_wait=%.3f "
-                         "excl_run=%.3f tasks=%llu visits=%llu\n", i, life, b, p.idle, p.spin, p.exclWait, p.exclRun,
-                         (unsigned long long)p.tasks, (unsigned long long)p.visits);
+            std::fprintf(stderr, "AE_PRE_PROF_THREAD i=%u life=%.3f busy=%.3f cpu=%.3f idle=%.3f spin=%.3f "
+                         "excl_wait=%.3f excl_run=%.3f tasks=%llu visits=%llu vcsw=%ld ivcsw=%ld\n", i, life, b, p.cpu,
+                         p.idle, p.spin, p.exclWait, p.exclRun, (unsigned long long)p.tasks,
+                         (unsigned long long)p.visits, p.vcsw, p.ivcsw);
         }
-        std::fprintf(stderr, "AE_PRE_PROF threads=%u phase_start=%.3f phase_wall=%.3f busy=%.3f avg_busy=%.2f "
-                     "idle=%.3f spin=%.3f excl_wait=%.3f excl_run=%.3f growths=%llu visits=%llu tasks=%llu "
+        std::fprintf(stderr, "AE_PRE_PROF threads=%u phase_start=%.3f phase_wall=%.3f busy=%.3f cpu=%.3f vcsw=%ld "
+                     "ivcsw=%ld avg_busy=%.2f idle=%.3f spin=%.3f excl_wait=%.3f excl_run=%.3f growths=%llu visits=%llu tasks=%llu "
                      "us_per_visit=%.3f foreign_tasks=%llu foreign=%.3f cont=%.3f cont_over_1ms=%llu cont_max=%.3f\n",
-                     r.threads, phaseStart - processStart, wall, busy, wall > 0 ? busy / wall : 0.0, idle, spin,
+                     r.threads, phaseStart - processStart, wall, busy, cpu, vcsw, ivcsw, wall > 0 ? busy / wall : 0.0,
+                     idle, spin,
                      exclWait, exclRun, (unsigned long long)r.growths.load(), (unsigned long long)visits,
                      (unsigned long long)tasks, visits ? 1e6 * busy / visits : 0.0,
                      (unsigned long long)foreignTasks, foreign, cont, (unsigned long long)contOver, contMax);
