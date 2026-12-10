@@ -1512,6 +1512,7 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 
     __atomic_fetch_add(&stat->getBlockTrace(), 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&stat->getICFGNodeTrace(), 1, __ATOMIC_RELAXED);
+    pre::countVisit();
     static const bool countVisits = std::getenv("AE_VISIT_COUNTS") != nullptr;
     if (countVisits && !(pre::inPhase() && pre::threads() > 1)) // a plain map: one thread only
     {
