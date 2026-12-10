@@ -32,6 +32,8 @@ struct GraphRun
     std::vector<double> span, spanSite, spanLocal;
     // The same with large merges split over unbounded threads (route b).
     std::vector<double> spanB, spanSiteB;
+    // AE_PRE_PROF: when the last task finished (continuation delay).
+    std::atomic<double> doneAt{0};
 };
 
 // AE_PRE_SPAN (meaningful at one thread): a task's span is its own time
@@ -56,6 +58,59 @@ double now()
 }
 double rootWall = 0, rootSpan = 0, rootSite = 0, rootLocal = 0, rootSpanB = 0, rootSiteB = 0, rootSplittable = 0;
 double rootOwnSplittable = 0; // splittable time outside any task
+
+// AE_PRE_PROF (Boss #4843): where each thread's phase time goes. idle: waiting
+// for a ready task; spin: a task start held back by a pending growth;
+// excl_wait: a growth waiting for the running tasks to stop; excl_run: the
+// growth itself. busy = lifetime - idle - spin - excl_wait. foreign: tasks of
+// another DAG run by a thread waiting for its nested DAG; cont: time from a
+// nested DAG's last task to its caller resuming. A sampler thread records the
+// number of busy threads every millisecond.
+bool profOn()
+{
+    static const bool on = std::getenv("AE_PRE_PROF") != nullptr;
+    return on;
+}
+const double processStart = now();
+struct alignas(64) Prof
+{
+    double start = 0, end = 0, idle = 0, spin = 0, exclWait = 0, exclRun = 0;
+    double foreign = 0, cont = 0, contMax = 0;
+    std::uint64_t visits = 0, tasks = 0, foreignTasks = 0, contOver1ms = 0;
+    std::atomic<int> busy{0};
+};
+std::unique_ptr<Prof[]> profs;
+std::thread sampler;
+std::atomic<bool> samplerStop{false};
+std::vector<std::uint64_t> busyHist;
+double phaseStart = 0, phaseEnd = 0;
+thread_local unsigned tlsIndex = 0;
+Prof* myProf()
+{
+    return profs ? &profs[tlsIndex] : nullptr;
+}
+struct ProfWait
+{
+    Prof* p;
+    double Prof::*field;
+    double t0 = 0;
+    explicit ProfWait(double Prof::*f) : p(myProf()), field(f)
+    {
+        if (p)
+        {
+            t0 = now();
+            p->busy.store(0, std::memory_order_relaxed);
+        }
+    }
+    ~ProfWait()
+    {
+        if (p)
+        {
+            p->*field += now() - t0;
+            p->busy.store(1, std::memory_order_relaxed);
+        }
+    }
+};
 
 struct Item
 {
@@ -98,7 +153,6 @@ Runtime& rt()
 
 thread_local int tlsShared = 0;
 thread_local int tlsExclusive = 0;
-thread_local unsigned tlsIndex = 0;
 
 void acquireShared()
 {
@@ -108,8 +162,12 @@ void acquireShared()
     std::atomic<int>& held = r.flags[tlsIndex].held;
     for (;;)
     {
-        while (r.growthPending.load(std::memory_order_acquire) != 0)
-            std::this_thread::yield();
+        if (r.growthPending.load(std::memory_order_acquire) != 0)
+        {
+            ProfWait wait(&Prof::spin);
+            while (r.growthPending.load(std::memory_order_acquire) != 0)
+                std::this_thread::yield();
+        }
         held.store(1, std::memory_order_seq_cst);
         if (r.growthPending.load(std::memory_order_seq_cst) == 0)
             return;
@@ -205,6 +263,8 @@ void execute(GraphRun* graph, std::uint32_t index)
             (*graph->body)(index);
         releaseShared();
         r.tasks.fetch_add(1, std::memory_order_relaxed);
+        if (Prof* p = myProf())
+            ++p->tasks;
         std::uint32_t next = UINT32_MAX;
         if (shuffleSeed())
         {
@@ -232,6 +292,8 @@ void execute(GraphRun* graph, std::uint32_t index)
         {
             if (graph->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
             {
+                if (profs)
+                    graph->doneAt.store(now(), std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(r.mutex);
                 r.cv.notify_all();
             }
@@ -246,14 +308,29 @@ void workerMain(unsigned index)
 {
     tlsIndex = index;
     Runtime& r = rt();
+    if (Prof* p = myProf())
+    {
+        p->start = now();
+        p->busy.store(1, std::memory_order_relaxed);
+    }
     for (;;)
     {
         Item item;
         {
             std::unique_lock<std::mutex> lock(r.mutex);
-            r.cv.wait(lock, [&] { return r.stop.load() || !r.ready.empty(); });
+            {
+                ProfWait wait(&Prof::idle);
+                r.cv.wait(lock, [&] { return r.stop.load() || !r.ready.empty(); });
+            }
             if (r.ready.empty())
+            {
+                if (Prof* p = myProf())
+                {
+                    p->end = now();
+                    p->busy.store(0, std::memory_order_relaxed);
+                }
                 return;
+            }
             item = r.ready.back();
             r.ready.pop_back();
         }
@@ -281,6 +358,25 @@ void beginPhase()
     r.stop = false;
     r.flags.reset(new Runtime::Flag[r.threads]);
     tlsIndex = 0;
+    if (profOn())
+    {
+        profs.reset(new Prof[r.threads]);
+        busyHist.assign(r.threads + 1, 0);
+        phaseStart = now();
+        profs[0].start = phaseStart;
+        profs[0].busy.store(1, std::memory_order_relaxed);
+        samplerStop = false;
+        sampler = std::thread([threads = r.threads] {
+            while (!samplerStop.load(std::memory_order_relaxed))
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                unsigned busy = 0;
+                for (unsigned i = 0; i < threads; ++i)
+                    busy += profs[i].busy.load(std::memory_order_relaxed);
+                ++busyHist[busy];
+            }
+        });
+    }
     for (unsigned i = 1; i < r.threads; ++i)
         r.workers.emplace_back(workerMain, i);
     r.phase = true;
@@ -302,6 +398,13 @@ void endPhase()
         worker.join();
     r.workers.clear();
     r.phase = false;
+    if (profs)
+    {
+        phaseEnd = now();
+        profs[0].end = phaseEnd;
+        samplerStop = true;
+        sampler.join();
+    }
 }
 
 void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
@@ -346,13 +449,29 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
         Item item;
         if (tryPop(item))
         {
+            Prof* p = item.graph != &graph ? myProf() : nullptr;
+            const double t0 = p ? now() : 0;
             execute(item.graph, item.index);
+            if (p)
+            {
+                p->foreign += now() - t0;
+                ++p->foreignTasks;
+            }
             continue;
         }
         std::unique_lock<std::mutex> lock(r.mutex);
+        ProfWait wait(&Prof::idle);
         r.cv.wait(lock, [&] {
             return !r.ready.empty() || graph.remaining.load(std::memory_order_acquire) == 0;
         });
+    }
+    if (Prof* p = myProf())
+    {
+        const double doneAt = graph.doneAt.load(std::memory_order_relaxed);
+        const double delay = doneAt > 0 ? now() - doneAt : 0;
+        p->cont += delay;
+        p->contMax = std::max(p->contMax, delay);
+        p->contOver1ms += delay > 1e-3;
     }
     if (spanOn())
     {
@@ -449,7 +568,10 @@ void exclusive(const std::function<bool()>& needed, const std::function<void()>&
     r.growthPending.fetch_add(1, std::memory_order_seq_cst);
     for (int i = 0; i < held; ++i)
         releaseShared();
-    r.growthMutex.lock();
+    {
+        ProfWait wait(&Prof::exclWait);
+        r.growthMutex.lock();
+    }
     // Room #5288: every fn runs under growthMutex, so a growth another thread
     // finished while this one queued is ordered before this test (its unlock,
     // this lock). When the caller's test finds nothing left to do, skip fn and
@@ -463,12 +585,18 @@ void exclusive(const std::function<bool()>& needed, const std::function<void()>&
             acquireShared();
         return;
     }
-    for (unsigned i = 0; i < r.threads; ++i)
-        while (r.flags[i].held.load(std::memory_order_seq_cst) != 0)
-            std::this_thread::yield();
+    {
+        ProfWait wait(&Prof::exclWait);
+        for (unsigned i = 0; i < r.threads; ++i)
+            while (r.flags[i].held.load(std::memory_order_seq_cst) != 0)
+                std::this_thread::yield();
+    }
     ++tlsExclusive;
     r.growths.fetch_add(1, std::memory_order_relaxed);
+    const double runStart = profs ? now() : 0;
     fn();
+    if (Prof* p = myProf())
+        p->exclRun += now() - runStart;
     --tlsExclusive;
     r.growthMutex.unlock();
     r.growthPending.fetch_sub(1, std::memory_order_seq_cst);
@@ -494,9 +622,57 @@ bool inExclusive()
     return tlsExclusive > 0;
 }
 
+void countVisit()
+{
+    if (profs && rt().phase.load(std::memory_order_relaxed))
+        ++profs[tlsIndex].visits;
+}
+
 void printStats()
 {
     Runtime& r = rt();
+    if (profs)
+    {
+        const double wall = phaseEnd - phaseStart;
+        double busy = 0, idle = 0, spin = 0, exclWait = 0, exclRun = 0, foreign = 0, cont = 0, contMax = 0;
+        std::uint64_t visits = 0, tasks = 0, foreignTasks = 0, contOver = 0;
+        for (unsigned i = 0; i < r.threads; ++i)
+        {
+            const Prof& p = profs[i];
+            const double life = p.end - p.start;
+            const double b = life - p.idle - p.spin - p.exclWait;
+            busy += b;
+            idle += p.idle;
+            spin += p.spin;
+            exclWait += p.exclWait;
+            exclRun += p.exclRun;
+            foreign += p.foreign;
+            cont += p.cont;
+            contMax = std::max(contMax, p.contMax);
+            visits += p.visits;
+            tasks += p.tasks;
+            foreignTasks += p.foreignTasks;
+            contOver += p.contOver1ms;
+            std::fprintf(stderr, "AE_PRE_PROF_THREAD i=%u life=%.3f busy=%.3f idle=%.3f spin=%.3f excl_wait=%.3f "
+                         "excl_run=%.3f tasks=%llu visits=%llu\n", i, life, b, p.idle, p.spin, p.exclWait, p.exclRun,
+                         (unsigned long long)p.tasks, (unsigned long long)p.visits);
+        }
+        std::fprintf(stderr, "AE_PRE_PROF threads=%u phase_start=%.3f phase_wall=%.3f busy=%.3f avg_busy=%.2f "
+                     "idle=%.3f spin=%.3f excl_wait=%.3f excl_run=%.3f growths=%llu visits=%llu tasks=%llu "
+                     "us_per_visit=%.3f foreign_tasks=%llu foreign=%.3f cont=%.3f cont_over_1ms=%llu cont_max=%.3f\n",
+                     r.threads, phaseStart - processStart, wall, busy, wall > 0 ? busy / wall : 0.0, idle, spin,
+                     exclWait, exclRun, (unsigned long long)r.growths.load(), (unsigned long long)visits,
+                     (unsigned long long)tasks, visits ? 1e6 * busy / visits : 0.0,
+                     (unsigned long long)foreignTasks, foreign, cont, (unsigned long long)contOver, contMax);
+        std::uint64_t samples = 0;
+        for (std::uint64_t n : busyHist)
+            samples += n;
+        std::fprintf(stderr, "AE_PRE_PROF_HIST samples=%llu", (unsigned long long)samples);
+        for (unsigned k = 0; k < busyHist.size(); ++k)
+            if (busyHist[k])
+                std::fprintf(stderr, " busy%u=%.1f%%", k, samples ? 100.0 * busyHist[k] / samples : 0.0);
+        std::fprintf(stderr, "\n");
+    }
     std::fprintf(stderr, "AE_PRE_STATS threads=%u tasks=%llu dags=%llu edges=%llu growths=%llu gate_skips=%llu steals=%llu pushes=%llu\n",
                  r.threads, (unsigned long long)r.tasks.load(), (unsigned long long)r.dags.load(),
                  (unsigned long long)r.edges.load(), (unsigned long long)r.growths.load(),
