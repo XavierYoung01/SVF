@@ -23,6 +23,7 @@
 #ifndef SVF_AE_SPARSE_ABSTRACT_INTERPRETATION_H
 #define SVF_AE_SPARSE_ABSTRACT_INTERPRETATION_H
 
+#include <mutex>
 #include <map>
 #include <memory>
 #include <optional>
@@ -95,6 +96,10 @@ protected:
 
 private:
     Map<const ValVar*, std::vector<std::pair<const SVFBasicBlock*, bool>>> nullGuards_;
+    /// Cycle heads keep their cycle's scalars (the widening snapshot); updateFlowState preserves them.
+    Map<const ICFGNode*, std::vector<const ValVar*>> cycleHeadValVars_;
+    std::once_flag cycleHeadOnce_;
+    const std::vector<const ValVar*>* cycleHeadValVars(const ICFGNode* node);
 };
 
 class FullSparseAbstractInterpretation : public SemiSparseAbstractInterpretation

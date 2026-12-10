@@ -289,13 +289,69 @@ SemiSparseAbstractInterpretation::propagatedState(const State& source) const
     return result;
 }
 
+const std::vector<const ValVar*>* SemiSparseAbstractInterpretation::cycleHeadValVars(const ICFGNode* node)
+{
+    std::call_once(cycleHeadOnce_, [&]
+    {
+        std::vector<const ICFGWTOComp*> todo;
+        for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+            for (const ICFGWTOComp* comp : wto->getWTOComponents())
+                todo.push_back(comp);
+        while (!todo.empty())
+        {
+            const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(todo.back());
+            todo.pop_back();
+            if (!cycle)
+                continue;
+            const auto vars = preAnalysis->getCycleValVars(cycle);
+            cycleHeadValVars_[cycle->head()->getICFGNode()].assign(vars.begin(), vars.end());
+            for (const ICFGWTOComp* sub : cycle->getWTOComponents())
+                todo.push_back(sub);
+        }
+    });
+    const auto found = cycleHeadValVars_.find(node);
+    return found == cycleHeadValVars_.end() ? nullptr : &found->second;
+}
+
 void SemiSparseAbstractInterpretation::updateFlowState(const ICFGNode* node, State incoming)
 {
-    // SSA values remain at their definition sites when memory is replaced.
+    // SSA values remain at their definition sites when memory is replaced. Every ValVar write records its
+    // definition node in definedValues_, so only those scalars are kept; the old state's memory coordinates are
+    // not scanned (Room #4744 item 6, #4752).
     const auto old = std::as_const(abstractTrace_).find(node);
+    const auto defined = std::as_const(definedValues_).find(node);
     if (old != abstractTrace_.end())
-        for (SVF::Variable var : scalarVariables(old->second))
+    {
+        static const bool checkScan = std::getenv("AE_SCAN_CHECK") != nullptr;
+        std::set<SVF::Variable> kept;
+        const auto keep = [&](const ValVar* value)
+        {
+            if (!value || !adapter_.contains(*value))
+                return;
+            const SVF::Variable var = adapter_.variable(*value);
+            if (!adapter_.isScalar(var))
+                return;
             incoming.assignValueFrom(var, old->second, var);
+            if (checkScan)
+                kept.insert(var);
+        };
+        if (defined != definedValues_.end())
+            for (NodeID id : defined->second)
+                keep(SVFUtil::dyn_cast<ValVar>(svfir->getSVFVar(id)));
+        if (const auto* cycleVars = cycleHeadValVars(node))
+            for (const ValVar* value : *cycleVars)
+                keep(value);
+        if (checkScan)
+            for (SVF::Variable var : scalarVariables(old->second))
+                if (!kept.count(var))
+                {
+                    const ValVar* v = adapter_.value(var);
+                    const ICFGNode* def = v ? v->getICFGNode() : nullptr;
+                    SVFUtil::errs() << "AE_SCAN_MISS node=" << node->getId() << " kind=" << node->getNodeKind()
+                                    << " var=" << (v ? v->getId() : 0) << " defnode=" << (def ? (int)def->getId() : -1)
+                                    << " val=" << (v ? v->toString().substr(0, 80) : std::string("?")) << '\n';
+                }
+    }
     abstractTrace_.insert_or_assign(node, std::move(incoming));
 }
 
