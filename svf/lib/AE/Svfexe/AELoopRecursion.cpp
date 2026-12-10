@@ -1,3 +1,8 @@
+#include <string>
+#include <vector>
+#include <cstdio>
+#include <algorithm>
+#include <map>
 //===- AELoopRecursion.cpp -- Loop / recursion handling for AE ---------//
 //
 //                     SVF: Static Value-Flow Analysis
@@ -398,9 +403,57 @@ AbstractInterpretation::LoopPassStamp AbstractInterpretation::loopPassStamp() co
     return stamp;
 }
 
+// HEAD_COUNTS (diagnostic, Room #4570): per WTO cycle head, how often the cycle is entered, how many
+// iterations, widenings and narrowings it runs; printed at exit when HEAD_COUNTS is set. Same format as our
+// engine's AE_HEAD_COUNTS so the two tables line up by function and source line.
+namespace
+{
+struct HeadCountRow
+{
+    std::string fun, loc;
+    unsigned long long entries = 0, iterations = 0, maxIterations = 0, widen = 0, narrow = 0;
+};
+struct HeadCounts
+{
+    std::map<SVF::NodeID, HeadCountRow> rows;
+    ~HeadCounts()
+    {
+        if (rows.empty())
+            return;
+        std::vector<std::pair<SVF::NodeID, HeadCountRow>> v(rows.begin(), rows.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.iterations > b.second.iterations; });
+        unsigned long long total = 0;
+        for (const auto& r : v)
+            total += r.second.iterations;
+        std::fprintf(stderr, "HEAD_COUNTS heads=%zu iterations=%llu\n", v.size(), total);
+        for (const auto& [id, r] : v)
+            std::fprintf(stderr, "HEAD_COUNTS head %u fun=%s entries=%llu iterations=%llu max=%llu widen=%llu narrow=%llu loc=%s\n",
+                         id, r.fun.c_str(), r.entries, r.iterations, r.maxIterations, r.widen, r.narrow, r.loc.c_str());
+    }
+};
+HeadCountRow* headCountRow(const SVF::ICFGNode* head)
+{
+    static const bool on = std::getenv("HEAD_COUNTS") != nullptr;
+    if (!on)
+        return nullptr;
+    static HeadCounts counts;
+    HeadCountRow& r = counts.rows[head->getId()];
+    if (r.fun.empty())
+    {
+        r.fun = head->getFun() ? head->getFun()->getName() : "?";
+        r.loc = head->getSourceLoc();
+    }
+    return &r;
+}
+} // namespace
+
 void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, const CallICFGNode* caller)
 {
     const ICFGNode* cycle_head = cycle->head()->getICFGNode();
+    HeadCountRow* headRow = headCountRow(cycle_head);
+    if (headRow)
+        ++headRow->entries;
+    unsigned long long headIterations = 0;
 
     // TOP mode for recursive function cycles: set all stores and return value to TOP
     if (Options::HandleRecur() == TOP && isRecursiveFun(cycle_head->getFun()))
@@ -457,6 +510,12 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
     std::unique_ptr<SVF::AbstractDomain> previous;
     for (u32_t iteration = 0;; ++iteration)
     {
+        if (headRow)
+        {
+            ++headRow->iterations;
+            if (++headIterations > headRow->maxIterations)
+                headRow->maxIterations = headIterations;
+        }
         if (passStart)
         {
             passEnd = loopPassStamp();
@@ -629,7 +688,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             std::unique_ptr<SVF::AbstractDomain> merged;
             if (skipRepeat || skipCheck)
                 merged = cloneCycleHeadState(cycle);
-            if (widenCycleState(*previous, *current, cycle))
+            if ((headRow && ++headRow->widen, widenCycleState(*previous, *current, cycle)))
             {
                 increasing = false;
                 // The previous body pass ran with the same widened head.
@@ -676,7 +735,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                 {
                     ++loopSkipStats.skipped;
                     previous = cloneCycleHeadState(cycle);
-                    if (narrowCycleState(*previous, *merged, cycle))
+                    if ((headRow && ++headRow->narrow, narrowCycleState(*previous, *merged, cycle)))
                     {
                         // Exits read the merged head on a stable narrowing.
                         // The head runs as at the top of an iteration, outside
@@ -697,7 +756,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             // Box facet. Virtual dispatch also widens the relational packs.
             if (RelationalOptions::WidenLoopValues() && !widenOnReplay)
                 widenOnReplay = current->isSubsetOf(*previous) != CheckResult::True;
-            const bool stable = widenOnReplay ? widenCycleState(*previous, *current, cycle)
+            const bool stable = (headRow && (widenOnReplay ? ++headRow->widen : ++headRow->narrow), widenOnReplay) ? widenCycleState(*previous, *current, cycle)
                                              : narrowCycleState(*previous, *current, cycle);
             if (stable)
             {
