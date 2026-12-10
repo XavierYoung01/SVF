@@ -36,6 +36,68 @@
 
 using namespace SVF;
 
+int AEDetector::memoryApiType(const CallICFGNode* call)
+{
+    AbsExtAPI::ExtAPIType extType = AbsExtAPI::UNCLASSIFIED;
+    const FunObjVar* fun = call->getCalledFunction();
+    if (!fun)
+        return extType;
+    for (const std::string& annotation : ExtAPI::getExtAPI()->getExtFuncAnnotations(fun))
+    {
+        if (annotation.find("MEMCPY") != std::string::npos)
+            extType = AbsExtAPI::MEMCPY;
+        if (annotation.find("MEMSET") != std::string::npos)
+            extType = AbsExtAPI::MEMSET;
+        if (annotation.find("STRCPY") != std::string::npos)
+            extType = AbsExtAPI::STRCPY;
+        if (annotation.find("STRCAT") != std::string::npos)
+            extType = AbsExtAPI::STRCAT;
+    }
+    // v2.4.3 (Reviewer #4103 a): an LLVM memory intrinsic is a memory API by
+    // name, whether or not extapi.c lists its spelling.
+    if (extType == AbsExtAPI::UNCLASSIFIED)
+    {
+        const std::string& name = fun->getName();
+        if (name.compare(0, 11, "llvm.memcpy") == 0 || name.compare(0, 12, "llvm.memmove") == 0)
+            extType = AbsExtAPI::MEMCPY;
+        else if (name.compare(0, 11, "llvm.memset") == 0)
+            extType = AbsExtAPI::MEMSET;
+    }
+    return extType;
+}
+
+AEDetector::ExtCallClass AEDetector::classifyExtCall(const CallICFGNode* call, DetectorKind kind)
+{
+    const int extType = memoryApiType(call);
+    const bool modelled = extType == AbsExtAPI::MEMCPY || extType == AbsExtAPI::MEMSET ||
+                          extType == AbsExtAPI::STRCPY || extType == AbsExtAPI::STRCAT;
+    if (modelled)
+        return ExtCallClass::Checked;
+    if (kind == BUF_OVERFLOW && call->getCalledFunction() &&
+            call->getCalledFunction()->getName() == "strlen" && call->arg_size() >= 1)
+        return ExtCallClass::Checked;
+    // Decided from the actual operands, so variadic and function pointers count (#4110.2).
+    for (u32_t i = 0; i < call->arg_size(); ++i)
+        if (const ValVar* arg = call->getArgument(i))
+            if (arg->isPointer())
+                return ExtCallClass::UncheckedPointer;
+    return ExtCallClass::NoPointer;
+}
+
+const char* AEDetector::extCallClassName(ExtCallClass c)
+{
+    switch (c)
+    {
+    case ExtCallClass::Checked:
+        return "checked";
+    case ExtCallClass::UncheckedPointer:
+        return "unchecked-pointer";
+    case ExtCallClass::NoPointer:
+        return "no-pointer";
+    }
+    return "?";
+}
+
 namespace
 {
 Interval integerInterval(s64_t value)
@@ -214,9 +276,23 @@ void BufOverflowDetector::detect(const ICFGNode* node)
         const CallICFGNode* callNode = SVFUtil::cast<CallICFGNode>(node);
         if (SVFUtil::isExtCall(callNode->getCalledFunction()))
         {
-            if (!observer_)
-                QueryLedger::instance().visit(node, nullptr, "buffer-overflow");
-            detectExtAPI(callNode);
+            if (observer_)
+                detectExtAPI(callNode);
+            else
+                switch (classifyExtCall(callNode, BUF_OVERFLOW))
+                {
+                case ExtCallClass::Checked:
+                    QueryLedger::instance().visit(node, nullptr, "buffer-overflow");
+                    detectExtAPI(callNode);
+                    break;
+                case ExtCallClass::UncheckedPointer:
+                    // v2.4.3 (Boss #4106): no check runs, so the row is Unknown, never Safe.
+                    QueryLedger::instance().visit(node, nullptr, "buffer-overflow");
+                    QueryLedger::instance().markUnchecked(node, nullptr, "buffer-overflow");
+                    break;
+                case ExtCallClass::NoPointer:
+                    break;
+                }
         }
     }
 }
@@ -331,46 +407,58 @@ void BufOverflowDetector::detectExtAPI(const CallICFGNode* call)
     assert(call->getCalledFunction() && "FunObjVar* is nullptr");
     auto& ae = analysis();
 
-    AbsExtAPI::ExtAPIType extType = AbsExtAPI::UNCLASSIFIED;
+    // Determine the type of external memory API (annotation, or the intrinsic's name).
+    const auto extType = static_cast<AbsExtAPI::ExtAPIType>(memoryApiType(call));
 
-    // Determine the type of external memory API
-    for (const std::string &annotation : ExtAPI::getExtAPI()->getExtFuncAnnotations(call->getCalledFunction()))
-    {
-        if (annotation.find("MEMCPY") != std::string::npos)
-            extType = AbsExtAPI::MEMCPY;
-        if (annotation.find("MEMSET") != std::string::npos)
-            extType = AbsExtAPI::MEMSET;
-        if (annotation.find("STRCPY") != std::string::npos)
-            extType = AbsExtAPI::STRCPY;
-        if (annotation.find("STRCAT") != std::string::npos)
-            extType = AbsExtAPI::STRCAT;
-    }
-
-    // The observer resolves the same rule for LLVM's intrinsic spelling.
-    // The existing alarm path keeps its original exact-name lookup.
+    // v2.4.3: both paths resolve LLVM's intrinsic spelling (llvm.memcpy.p0.p0.i64)
+    // to the rule table's underscore names, then to the family rule. Before, only
+    // the observer did, so every ledger run recorded these calls Safe unchecked.
     const auto& name = call->getCalledFunction()->getName();
     auto rule = extAPIBufOverflowCheckRules.find(name);
-    if (observer_ && rule == extAPIBufOverflowCheckRules.end())
+    if (rule == extAPIBufOverflowCheckRules.end())
     {
-        if (name.compare(0, 12, "llvm.memcpy.") == 0)
-            rule = extAPIBufOverflowCheckRules.find("llvm_memcpy");
-        else if (name.compare(0, 13, "llvm.memmove.") == 0)
-            rule = extAPIBufOverflowCheckRules.find("llvm_memmove");
-        else if (name.compare(0, 12, "llvm.memset.") == 0)
-            rule = extAPIBufOverflowCheckRules.find("llvm_memset");
+        std::string underscored = name;
+        std::replace(underscored.begin(), underscored.end(), '.', '_');
+        rule = extAPIBufOverflowCheckRules.find(underscored);
+        if (rule == extAPIBufOverflowCheckRules.end())
+        {
+            if (name.compare(0, 12, "llvm.memcpy.") == 0)
+                rule = extAPIBufOverflowCheckRules.find("llvm_memcpy");
+            else if (name.compare(0, 13, "llvm.memmove.") == 0)
+                rule = extAPIBufOverflowCheckRules.find("llvm_memmove");
+            else if (name.compare(0, 12, "llvm.memset.") == 0)
+                rule = extAPIBufOverflowCheckRules.find("llvm_memset");
+        }
     }
     BufferOverflowInfo info;
     if (extType == AbsExtAPI::MEMCPY || extType == AbsExtAPI::MEMSET)
     {
+        if (std::getenv("AE_MEMRULE_TRACE"))
+        {
+            std::string chosen = "none";
+            for (const auto& [key, pairs] : extAPIBufOverflowCheckRules)
+                if (rule != extAPIBufOverflowCheckRules.end() && &pairs == &rule->second)
+                    chosen = key;
+            SVFUtil::outs() << "AE_MEMRULE callee=" << name << " rule=" << chosen << '\n';
+        }
+        // An unchecked memory API is May, never a silent Safe.
+        auto unresolved = [&]()
+        {
+            ++unresolvedMemRules_;
+            addBugToReporter(call, {Interval::top(), Interval::top()});
+        };
         if (rule == extAPIBufOverflowCheckRules.end())
         {
-            SVFUtil::errs() << "Warning: " << name << " is not in the rules, please implement it\n";
+            unresolved();
             return;
         }
         for (const auto& [buffer, size] : rule->second)
         {
-            if (observer_ && (buffer >= call->arg_size() || size >= call->arg_size()))
+            if (buffer >= call->arg_size() || size >= call->arg_size())
+            {
+                unresolved();
                 continue;
+            }
             const auto* count = call->getArgument(size);
             const Interval offset = subtract(ae.getInterval(count, call), integerInterval(1));
             const auto* arg = call->getArgument(buffer);
@@ -722,8 +810,20 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
         const CallICFGNode* callNode = SVFUtil::cast<CallICFGNode>(node);
         if (SVFUtil::isExtCall(callNode->getCalledFunction()))
         {
-            QueryLedger::instance().visit(node, nullptr, "null-dereference");
-            detectExtAPI(callNode);
+            switch (classifyExtCall(callNode, NULL_DEREF))
+            {
+            case ExtCallClass::Checked:
+                QueryLedger::instance().visit(node, nullptr, "null-dereference");
+                detectExtAPI(callNode);
+                break;
+            case ExtCallClass::UncheckedPointer:
+                // v2.4.3 (Boss #4106): no check runs, so the row is Unknown, never Safe.
+                QueryLedger::instance().visit(node, nullptr, "null-dereference");
+                QueryLedger::instance().markUnchecked(node, nullptr, "null-dereference");
+                break;
+            case ExtCallClass::NoPointer:
+                break;
+            }
         }
     }
     else
@@ -814,46 +914,45 @@ void NullptrDerefDetector::handleStubFunctions(const CallICFGNode* callNode)
 void NullptrDerefDetector::detectExtAPI(const CallICFGNode* call)
 {
     assert(call->getCalledFunction() && "FunObjVar* is nullptr");
-    // get ext type
     // get argument index which are nullptr deref checkpoints for extapi
     std::vector<u32_t> tmp_args;
-    for (const std::string &annotation: ExtAPI::getExtAPI()->getExtFuncAnnotations(call->getCalledFunction()))
+    switch (memoryApiType(call))
     {
-        if (annotation.find("MEMCPY") != std::string::npos)
+    case AbsExtAPI::MEMCPY:
+        // v2.4.3: choose by callee, not by argument count. The 4-argument
+        // intrinsics (dst, src, len, isvolatile), __memcpy_chk and memccpy
+        // took iconv's branch, so dst went unchecked and len was checked as a pointer.
+        if (call->getCalledFunction()->getName() != "iconv")
         {
-            if (call->arg_size() < 4)
-            {
-                // for memcpy(void* dest, const void* src, size_t n)
-                tmp_args.push_back(0);
-                tmp_args.push_back(1);
-            }
-            else
-            {
-                // for unsigned long iconv(void* cd, char **restrict inbuf, unsigned long *restrict inbytesleft, char **restrict outbuf, unsigned long *restrict outbytesleft)
-                tmp_args.push_back(1);
-                tmp_args.push_back(2);
-                tmp_args.push_back(3);
-                tmp_args.push_back(4);
-            }
-        }
-        else if (annotation.find("MEMSET") != std::string::npos)
-        {
-            // for memset(void* dest, elem, sz)
-            tmp_args.push_back(0);
-        }
-        else if (annotation.find("STRCPY") != std::string::npos)
-        {
-            // for strcpy(void* dest, void* src)
+            // for memcpy(void* dest, const void* src, ...); bcopy(src, dest, n)
             tmp_args.push_back(0);
             tmp_args.push_back(1);
         }
-        else if (annotation.find("STRCAT") != std::string::npos)
+        else
         {
-            // for strcat(void* dest, const void* src)
-            // for strncat(void* dest, const void* src, size_t n)
-            tmp_args.push_back(0);
+            // for unsigned long iconv(void* cd, char **restrict inbuf, unsigned long *restrict inbytesleft, char **restrict outbuf, unsigned long *restrict outbytesleft)
             tmp_args.push_back(1);
+            tmp_args.push_back(2);
+            tmp_args.push_back(3);
+            tmp_args.push_back(4);
         }
+        break;
+    case AbsExtAPI::MEMSET:
+        // for memset(void* dest, elem, sz)
+        tmp_args.push_back(0);
+        break;
+    case AbsExtAPI::STRCPY:
+        // for strcpy(void* dest, void* src)
+        tmp_args.push_back(0);
+        tmp_args.push_back(1);
+        break;
+    case AbsExtAPI::STRCAT:
+        // for strcat(void* dest, const void* src); strncat(void* dest, const void* src, size_t n)
+        tmp_args.push_back(0);
+        tmp_args.push_back(1);
+        break;
+    default:
+        break;
     }
 
     for (const auto &arg: tmp_args)

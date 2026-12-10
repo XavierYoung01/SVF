@@ -126,6 +126,47 @@ int main(int argc, char** argv)
     // The Andersen singleton will be reused inside AbstractInterpretation::runOnModule().
     AndersenWaveDiff* ander = AndersenWaveDiff::createAndersenWaveDiff(pag);
     builder.updateCallGraph(ander->getCallGraph());
+    // v2.4.3 census (Boss #4106, Reviewer #4119): every external call node with
+    // the detectors' classes, plus indirect sites whose targets include external
+    // functions (detect() sees only direct callees). Exits after printing.
+    if (std::getenv("AE_EXTCALL_CENSUS"))
+    {
+        std::size_t indirect = 0, indirectExt = 0;
+        for (auto it = pag->getICFG()->begin(); it != pag->getICFG()->end(); ++it)
+        {
+            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second);
+            if (!call)
+                continue;
+            if (call->isIndirectCall())
+            {
+                ++indirect;
+                std::string ext;
+                for (const FunObjVar* callee : ander->getCallGraph()->getIndCSCallees(call))
+                    if (SVFUtil::isExtCall(callee))
+                        ext += (ext.empty() ? "" : ",") + callee->getName();
+                if (!ext.empty())
+                {
+                    ++indirectExt;
+                    SVFUtil::outs() << "AE_EXTCALL_INDIRECT loc=" << call->getSourceLoc() << " ext=" << ext << '\n';
+                }
+                continue;
+            }
+            const FunObjVar* callee = call->getCalledFunction();
+            if (!callee || !SVFUtil::isExtCall(callee))
+                continue;
+            bool pointer = false;
+            for (u32_t i = 0; i < call->arg_size(); ++i)
+                if (call->getArgument(i) && call->getArgument(i)->isPointer())
+                    pointer = true;
+            SVFUtil::outs() << "AE_EXTCALL callee=" << callee->getName() << " args=" << call->arg_size()
+                            << " pointer=" << pointer << " memtype=" << AEDetector::memoryApiType(call)
+                            << " bo=" << AEDetector::extCallClassName(AEDetector::classifyExtCall(call, AEDetector::BUF_OVERFLOW))
+                            << " nd=" << AEDetector::extCallClassName(AEDetector::classifyExtCall(call, AEDetector::NULL_DEREF))
+                            << " node=" << call->getId() << '\n';
+        }
+        SVFUtil::outs() << "AE_EXTCALL_INDIRECT_SITES total=" << indirect << " with_external=" << indirectExt << '\n';
+        return 0;
+    }
     AbstractInterpretation& ae = AbstractInterpretation::getAEInstance();
     if (Options::BufferOverflowCheck())
         ae.addDetector(std::make_unique<BufOverflowDetector>());
@@ -157,6 +198,8 @@ int main(int argc, char** argv)
                         QueryLedger::instance().alarm(call, nullptr, "assert");
                 }
     }
+    if (Options::BufferOverflowCheck())
+        SVFUtil::outs() << "AE_MEMRULE_UNRESOLVED n=" << BufOverflowDetector::unresolvedMemRules() << "\n";
     QueryLedger::instance().write();
 
     AndersenWaveDiff::releaseAndersenWaveDiff();
