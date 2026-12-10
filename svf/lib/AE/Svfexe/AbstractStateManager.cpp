@@ -403,6 +403,22 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
             const ObjVar* base = object;
             if (isFreedMemory(location, node))
                 base = SVFUtil::cast<ObjVar>(svfir->getGNode(svfir->getBlackHoleNode()));
+            // A pointer into an unfolded summary field (offsets >= N) that
+            // steps back by k may reach any offset >= N - k (Room #4816).
+            if (index < 0 && isUnknownSizeSummary(base))
+                if (const auto* summary = SVFUtil::dyn_cast<GepObjVar>(base))
+                {
+                    const APOffset cap = static_cast<APOffset>(RelationalOptions::UnknownSizeCap());
+                    if (summary->getConstantFieldIdx() == cap)
+                    {
+                        const NodeID root = svfir->getBaseObject(base->getId())->getId();
+                        for (APOffset back = std::max<APOffset>(0, cap + index); back < cap; ++back)
+                            result.insert(locationOf(SVFUtil::cast<ObjVar>(
+                                svfir->getGNode(svfir->getGepObjVar(root, back)))));
+                        result.insert(locationOf(base));
+                        continue;
+                    }
+                }
             const NodeID field = cappedGepObjVar(base, index);
             result.insert(locationOf(SVFUtil::cast<ObjVar>(svfir->getGNode(field))));
         }
