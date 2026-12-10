@@ -140,6 +140,7 @@ void QueryLedger::markUnchecked(const ICFGNode* node, const SVFStmt* stmt, const
 {
     if (!enabled() || !node)
         return;
+    std::lock_guard<std::recursive_mutex> lock(ledgerMutex());
     recordLedgerEffect([node, stmt, kind]
     {
         QueryLedger::instance().markUnchecked(node, stmt, kind);
