@@ -1915,8 +1915,20 @@ bool AbstractInterpretation::entryJoins(const ICFGNode* entry, const ICFGNode* c
     if (!entryCallerOnly())
         return true;
     const ComponentContext& context = callContext();
-    if (context.empty() || !context.back() || isRecursiveFun(entry->getFun()))
+    if (context.empty() || !context.back())
         return true;
+    if (isRecursiveFun(entry->getFun()))
+    {
+        // A recursive callee's entry joins its activating site and the call sites
+        // inside its own call-graph SCC (the recursion's back calls, in shared
+        // tables); other callers' sites are read by their own activations (Room
+        // #4050, #4063, #4075). AE_REC_ENTRY_ALL=1 restores the join over every
+        // call site, which reads frames off the activation chain.
+        static const bool all = std::getenv("AE_REC_ENTRY_ALL") != nullptr;
+        if (all || callSite == context.back())
+            return true;
+        return preAnalysis->getPointerAnalysis()->inSameCallGraphSCC(callSite->getFun(), entry->getFun());
+    }
     return callSite == context.back();
 }
 
