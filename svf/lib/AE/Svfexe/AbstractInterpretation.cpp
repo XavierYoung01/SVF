@@ -676,7 +676,6 @@ void AbstractInterpretation::printExternalWriteCensus()
 
 void AbstractInterpretation::analyzeFromAllProgEntries()
 {
-    initUnknownSizeCap();
     initCountedAllocationBases();
     // Trust assumption (v2.3, Room #2221/#2225): an external function reached
     // only through a function pointer runs no model, so its writes are not

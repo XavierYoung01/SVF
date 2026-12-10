@@ -245,13 +245,6 @@ public:
         const ValVar* pointer, const SVF::Interval& offset,
         const ICFGNode* node);
 
-    /// -ae-unknown-size-cap=N (Room #4780): a base with no constant byte size
-    /// and a non-constant size operand keeps fields below N; every absolute
-    /// field offset >= N names its summary field N, written only weakly.
-    NodeID cappedGepObjVar(const ObjVar* object, APOffset index);
-    bool isUnknownSizeSummary(const ObjVar* object) const;
-    bool unknownSizeCapped(const BaseObjVar* base) const;
-
     /// Virtual so full-sparse can layer the GepObj overlay on top.
     virtual void loadValue(const ValVar* pointer, const SVFType* accessType,
                            SVF::Interval& interval,
@@ -795,16 +788,10 @@ protected:
         size_t widened = 0;
     };
     LoopAddressGrowth* loopAddressGrowth_ = nullptr;
-    /// Bases folded by -ae-unknown-size-cap; fixed before the analysis starts.
-    std::set<NodeID> unknownSizeBases_;
-    /// Each folded base's summary field, as PAG names it (PAG may fold offset
-    /// N itself, e.g. to field 0 for a one-element VLA type).
-    std::set<NodeID> unknownSizeSummaries_;
-    void initUnknownSizeCap();
     /// Non-heap bases allocated with an element count other than the
     /// constant 1 (alloca T, %n): PAG folds every element onto T's fields,
     /// so one field stands for many cells and takes no strong update
-    /// (Room #4816; independent of -ae-unknown-size-cap).
+    /// (Room #4816, #4824).
     std::set<NodeID> countedAllocationBases_;
     void initCountedAllocationBases();
     /// -ae-loop-skip-repeat guard (v2.4.1): what a loop body pass may read

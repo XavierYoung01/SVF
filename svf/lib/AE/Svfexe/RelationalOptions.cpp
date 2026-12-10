@@ -54,10 +54,6 @@ const Option<bool> RelationalOptions::WidenLoopValues(
     "ae-widen-loop-values", "Join every abstract state facet at widening points", true);
 const Option<u32_t> RelationalOptions::LoopAddressGrowth(
     "ae-loop-address-growth", "Address growth steps before widening to all fields (0 keeps joins)", 2);
-const Option<u32_t> RelationalOptions::UnknownSizeCap(
-    "ae-unknown-size-cap",
-    "For objects with no constant size and a non-constant size operand, fold field offsets >= N into one "
-    "weakly updated summary field (0 = off; Room #4780, #4805)", 0);
 const Option<bool> RelationalOptions::HostedArgv(
     "ae-hosted-argv", "Model the hosted main argument vector and its extent", false);
 const Option<bool> RelationalOptions::GetoptBounds(

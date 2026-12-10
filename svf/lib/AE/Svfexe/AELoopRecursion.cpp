@@ -226,9 +226,7 @@ void AbstractInterpretation::widenGrowingAddresses(const State& previous, State&
             const auto fieldLimit = base->getMaxFieldOffsetLimit();
             if (fieldLimit == 0)
                 continue;
-            auto lastField = std::min(fieldLimit - 1, Options::MaxFieldLimit());
-            if (unknownSizeCapped(base))
-                lastField = std::min<u64_t>(lastField, RelationalOptions::UnknownSizeCap());
+            const auto lastField = std::min(fieldLimit - 1, Options::MaxFieldLimit());
             for (u64_t field = 0; field <= lastField; ++field)
                 addresses.insert(locationOf(svfir->getObjVar(svfir->getGepObjVar(base, field))));
         }
