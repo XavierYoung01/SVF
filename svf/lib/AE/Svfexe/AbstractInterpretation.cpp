@@ -41,13 +41,53 @@
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
+#include <algorithm>
+#include <cstdio>
 #include <map>
+#include <string>
+#include <unordered_map>
+#include <vector>
 #include <memory>
 #include <set>
 #include <utility>
 
 using namespace SVF;
 using namespace SVFUtil;
+
+
+namespace
+{
+// Diagnostic only (Room #4516): AE_VISIT_COUNTS=1 counts handleICFGNode calls per node and per function and
+// prints the totals at exit. Names and locations are captured on a node's first visit.
+struct VisitCounts
+{
+    struct Entry { unsigned long long n = 0; std::string fun, loc; unsigned id = 0; };
+    std::unordered_map<const SVF::ICFGNode*, Entry> nodes;
+    ~VisitCounts()
+    {
+        if (nodes.empty())
+            return;
+        std::map<std::string, unsigned long long> funs;
+        std::vector<const Entry*> all;
+        for (const auto& [node, entry] : nodes)
+        {
+            funs[entry.fun] += entry.n;
+            all.push_back(&entry);
+        }
+        std::sort(all.begin(), all.end(), [](const Entry* a, const Entry* b) { return a->n > b->n; });
+        for (const auto& [fun, n] : funs)
+            fprintf(stderr, "AE_VISIT_FUN %s %llu\n", fun.c_str(), n);
+        for (std::size_t i = 0; i < all.size() && i < 80; ++i)
+            fprintf(stderr, "AE_VISIT_NODE %llu %u %s %s\n", all[i]->n, all[i]->id, all[i]->fun.c_str(),
+                    all[i]->loc.c_str());
+    }
+};
+VisitCounts& visitCounts()
+{
+    static VisitCounts counts;
+    return counts;
+}
+} // namespace
 
 static const Option<bool> ComponentMemoEnabled(
     "ae-component-memo",
@@ -1296,6 +1336,17 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 
     stat->getBlockTrace()++;
     stat->getICFGNodeTrace()++;
+    static const bool countVisits = std::getenv("AE_VISIT_COUNTS") != nullptr;
+    if (countVisits)
+    {
+        auto& entry = visitCounts().nodes[node];
+        if (entry.n++ == 0)
+        {
+            entry.id = node->getId();
+            entry.fun = node->getFun() ? node->getFun()->getName() : std::string("<global>");
+            entry.loc = node->getSourceLoc();
+        }
+    }
 
     for (const SVFStmt* stmt : node->getSVFStmts())
         handleSVFStatement(stmt);
