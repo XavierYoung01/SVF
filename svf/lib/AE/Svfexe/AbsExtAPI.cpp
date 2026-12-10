@@ -47,6 +47,22 @@ using namespace SVF;
 
 namespace
 {
+// The strlen read reused by the detector, per thread (pre-scheduled runtime).
+thread_local std::pair<const AbsExtAPI*, std::optional<std::pair<const CallICFGNode*, Interval>>> tlsStrlenRead;
+} // namespace
+
+std::optional<std::pair<const CallICFGNode*, Interval>>& AbsExtAPI::lastStrlenRead()
+{
+    if (tlsStrlenRead.first != this)
+    {
+        tlsStrlenRead.first = this;
+        tlsStrlenRead.second.reset();
+    }
+    return tlsStrlenRead.second;
+}
+
+namespace
+{
 std::string_view externalName(const FunObjVar* fun)
 {
     std::string_view name = fun->getName();
@@ -306,7 +322,7 @@ void AbsExtAPI::initExtFunMap()
         const SVFVar* retVar = callNode->getRetICFGNode()->getActualRet();
         Interval length = getStrlen(callNode->getArgument(0), callNode);
         if (callNode->getCalledFunction()->getName() == "strlen")
-            lastStrlenRead_.emplace(callNode, length);
+            lastStrlenRead().emplace(callNode, length);
         if (RelationalOptions::StrlenBound() && callNode->getCalledFunction()->getName() == "strlen")
             if (const auto cap = checkedStrlenCap(callNode->getArgument(0), callNode, length))
                 length.meetWith(Interval::closed(Rational(0), Rational(*cap)));
@@ -540,7 +556,7 @@ AbsExtAPI::ExtAPIType AbsExtAPI::classifyMemoryTransfer(const FunObjVar* fun)
 
 void AbsExtAPI::handleExtAPI(const CallICFGNode* call)
 {
-    lastStrlenRead_.reset();
+    lastStrlenRead().reset();
     const FunObjVar* fun = call->getCalledFunction();
     assert(fun && "FunObjVar* is nullptr");
     const ExtAPIType extType = classifyMemoryTransfer(fun);
@@ -727,6 +743,7 @@ Location AbsExtAPI::getStringField(const ObjVar& object, u32_t index)
     if (offset < 0 || offset >= base->getNumOfElements() ||
             offset >= base->getMaxFieldOffsetLimit() || offset >= Options::MaxFieldLimit())
         return Location::null();
+    AbstractInterpretation::preCheckAdd(base->getId());
     const NodeID field = svfir->getGepObjVar(object.getId(), index);
     return ae->locationOf(SVFUtil::cast<ObjVar>(svfir->getSVFVar(field)));
 }
@@ -803,16 +820,16 @@ std::optional<s64_t> AbsExtAPI::checkedStrlenCap(const ValVar* value, const ICFG
 
 Interval AbsExtAPI::strlenReadLength(const CallICFGNode* call)
 {
-    if (lastStrlenRead_ && lastStrlenRead_->first == call)
+    if (lastStrlenRead() && lastStrlenRead()->first == call)
     {
         if (std::getenv("AE_VERIFY_STRLEN_SCAN") &&
-                lastStrlenRead_->second != getStrlen(call->getArgument(0), call))
+                lastStrlenRead()->second != getStrlen(call->getArgument(0), call))
         {
             SVFUtil::errs() << "strlen scan changed between transfer and detector at "
                             << call->getId() << '\n';
             std::abort();
         }
-        return lastStrlenRead_->second;
+        return lastStrlenRead()->second;
     }
     return getStrlen(call->getArgument(0), call);
 }

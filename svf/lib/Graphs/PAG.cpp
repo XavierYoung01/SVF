@@ -29,6 +29,7 @@
 
 #include "Util/Options.h"
 #include "Graphs/PAG.h"
+#include "AE/Svfexe/PreRuntime.h"
 #include "Graphs/CHG.h"
 #include "Graphs/CallGraph.h"
 
@@ -536,8 +537,21 @@ NodeID PAG::getGepObjVar(const BaseObjVar* baseObj, const APOffset& apOffset)
     OffsetToGepVarMap::iterator iter = GepObjVarMap.find(std::make_pair(base, newLS));
     if (iter == GepObjVarMap.end())
     {
-        NodeID gepId = NodeIDAllocator::get()->allocateGepObjectId(base, apOffset, Options::MaxFieldLimit());
-        return addGepObjNode(baseObj, newLS, gepId);
+        // Under the pre-scheduled AE runtime a new field is created with every
+        // other task stopped at a task boundary.
+        NodeID result = 0;
+        pre::exclusive([&]
+        {
+            OffsetToGepVarMap::iterator again = GepObjVarMap.find(std::make_pair(base, newLS));
+            if (again != GepObjVarMap.end())
+            {
+                result = again->second;
+                return;
+            }
+            NodeID gepId = NodeIDAllocator::get()->allocateGepObjectId(base, apOffset, Options::MaxFieldLimit());
+            result = addGepObjNode(baseObj, newLS, gepId);
+        });
+        return result;
     }
     else
         return iter->second;
@@ -573,7 +587,12 @@ NodeID PAG::addGepObjNode(const BaseObjVar* baseObj, const APOffset& apOffset, c
 NodeBS& PAG::getAllFieldsObjVars(const BaseObjVar* obj)
 {
     NodeID base = obj->getId();
-    return memToFieldsMap[base];
+    auto found = memToFieldsMap.find(base);
+    if (found != memToFieldsMap.end())
+        return found->second;
+    NodeBS* fields = nullptr;
+    pre::exclusive([&] { fields = &memToFieldsMap[base]; });
+    return *fields;
 }
 
 /*!

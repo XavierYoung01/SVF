@@ -33,14 +33,21 @@
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/ReadCheck.h"
+#include <atomic>
 #include <optional>
 #include <set>
 #include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/PAG.h"
 #include "Util/Options.h"
 #include "WPA/Andersen.h"
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <map>
+#include <mutex>
+#include <vector>
 
 using namespace SVF;
 using namespace SVFUtil;
@@ -164,6 +171,73 @@ cloneCycleHeadState(const ICFGCycleWTO* cycle)
     return cloneAbstractState(cycle->head()->getICFGNode());
 }
 
+// AE_LOOP_PROFILE (diagnostic): activations per function and iterations per
+// cycle head, printed at exit.
+namespace
+{
+struct LoopProfile
+{
+    struct Row
+    {
+        std::string fun;
+        std::uint64_t runs = 0, iterations = 0, maxIterations = 0;
+        std::uint64_t widenSteps = 0, addrGrowth = 0, newVars = 0, intervalGrowth = 0;
+    };
+    std::mutex lock;
+    std::map<SVF::NodeID, Row> heads;
+    std::map<std::string, std::uint64_t> activations;
+    ~LoopProfile()
+    {
+        if (heads.empty() && activations.empty())
+            return;
+        std::vector<std::pair<std::string, std::uint64_t>> funs(activations.begin(), activations.end());
+        std::sort(funs.begin(), funs.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        // AE_LOOP_PROFILE=2 prints every function, else the 25 most activated.
+        const char* level = std::getenv("AE_LOOP_PROFILE");
+        const std::size_t shown = level && std::strcmp(level, "2") == 0 ? funs.size() : 25;
+        for (std::size_t i = 0; i < funs.size() && i < shown; ++i)
+            std::fprintf(stderr, "AE_LOOP_PROFILE fun %s activations=%llu\n", funs[i].first.c_str(),
+                         (unsigned long long)funs[i].second);
+        std::vector<std::pair<SVF::NodeID, Row>> rows(heads.begin(), heads.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.iterations > b.second.iterations; });
+        std::uint64_t total = 0;
+        for (const auto& row : rows)
+            total += row.second.iterations;
+        std::fprintf(stderr, "AE_LOOP_PROFILE heads=%zu iterations=%llu\n", rows.size(), (unsigned long long)total);
+        for (std::size_t i = 0; i < rows.size() && i < 40; ++i)
+        {
+            const Row& r = rows[i].second;
+            std::fprintf(stderr, "AE_LOOP_PROFILE head %u %s runs=%llu iterations=%llu max=%llu widen=%llu addr_growth=%llu new_vars=%llu interval_growth=%llu\n",
+                         rows[i].first, r.fun.c_str(), (unsigned long long)r.runs, (unsigned long long)r.iterations,
+                         (unsigned long long)r.maxIterations, (unsigned long long)r.widenSteps,
+                         (unsigned long long)r.addrGrowth, (unsigned long long)r.newVars,
+                         (unsigned long long)r.intervalGrowth);
+        }
+    }
+};
+LoopProfile& loopProfile()
+{
+    static LoopProfile profile;
+    return profile;
+}
+bool loopProfileOn()
+{
+    static const bool on = std::getenv("AE_LOOP_PROFILE") != nullptr;
+    return on;
+}
+} // namespace
+
+namespace SVF
+{
+void aeLoopProfileActivation(const FunObjVar* fun)
+{
+    if (!loopProfileOn())
+        return;
+    std::lock_guard<std::mutex> guard(loopProfile().lock);
+    ++loopProfile().activations[fun->getName()];
+}
+} // namespace SVF
+
 bool AbstractInterpretation::widenCycleState(
     const SVF::AbstractDomain& previous,
     const SVF::AbstractDomain& current, const ICFGCycleWTO* cycle)
@@ -192,12 +266,52 @@ bool AbstractInterpretation::widenCycleState(
             next.setInterval(variable, value);
         }
     }
+    // AE_WIDEN_ADDR (experiment, not a v2.2 change): join address sets and
+    // variables first seen in the current iteration, so the fixpoint test
+    // sees address growth. Address sets are finite over objects and fields.
+    static const bool widenAddresses = std::getenv("AE_WIDEN_ADDR") != nullptr;
+    std::uint64_t addrGrowth = 0, newVars = 0;
+    if (widenAddresses)
+        for (SVF::Variable variable : currentDense.initializedVariables())
+        {
+            if (!previousDense.hasValue(variable))
+            {
+                next.joinValueFrom(variable, currentDense, variable);
+                ++newVars;
+                continue;
+            }
+            const SVF::AddressSet incoming = currentDense.addressSet(variable);
+            if (incoming.isBottom())
+                continue;
+            SVF::AddressSet joined = previousDense.addressSet(variable);
+            joined.joinWith(incoming);
+            if (!(joined == previousDense.addressSet(variable)))
+            {
+                next.setAddressSet(variable, joined);
+                ++addrGrowth;
+            }
+        }
+    if (loopProfileOn())
+    {
+        std::uint64_t intervalGrowth = 0;
+        for (SVF::Variable variable : previousDense.initializedVariables())
+            if (!(next.interval(variable) == previousDense.interval(variable)))
+                ++intervalGrowth;
+        std::lock_guard<std::mutex> guard(loopProfile().lock);
+        LoopProfile::Row& row = loopProfile().heads[cycle->head()->getICFGNode()->getId()];
+        ++row.widenSteps;
+        row.addrGrowth += addrGrowth;
+        row.newVars += newVars;
+        row.intervalGrowth += intervalGrowth;
+    }
 
     const bool fixpoint =
         equivalentValues(next, previousDense);
     abstractTrace_.insert_or_assign(head, std::move(next));
     return fixpoint;
 }
+
+thread_local AbstractInterpretation::LoopAddressGrowth* AbstractInterpretation::loopAddressGrowth_ = nullptr;
 
 void AbstractInterpretation::widenGrowingAddresses(const State& previous, State& joined)
 {
@@ -327,33 +441,35 @@ namespace
 // loops the guard lets skip.
 struct LoopSkipStats
 {
-    u64_t checked = 0, above = 0, replay = 0, below = 0;
-    u64_t guardedChecked = 0, guardedAbove = 0, guardedReplay = 0, guardedBelow = 0, printed = 0;
+    // Atomic: paper 2's pre-scheduled runtime handles loops on several threads.
+    using Count = std::atomic<u64_t>;
+    Count checked{0}, above{0}, replay{0}, below{0};
+    Count guardedChecked{0}, guardedAbove{0}, guardedReplay{0}, guardedBelow{0}, printed{0};
     // Cases the comparison on the stored address maps classed differently
     // (above, replay or below there, not here): paged/small layout artifacts.
-    u64_t artifactAbove = 0, artifactReplay = 0, artifactBelow = 0;
-    u64_t guardedArtifactAbove = 0, guardedArtifactReplay = 0, guardedArtifactBelow = 0;
-    u64_t candidates = 0, skipped = 0, refusedGeneration = 0, refusedGep = 0, refusedGrowth = 0,
-          refusedEntries = 0, refusedInner = 0, refusedNoStamp = 0;
-    bool repeatOn = false;
+    Count artifactAbove{0}, artifactReplay{0}, artifactBelow{0};
+    Count guardedArtifactAbove{0}, guardedArtifactReplay{0}, guardedArtifactBelow{0};
+    Count candidates{0}, skipped{0}, refusedGeneration{0}, refusedGep{0}, refusedGrowth{0},
+          refusedEntries{0}, refusedInner{0}, refusedNoStamp{0};
+    std::atomic<bool> repeatOn{false};
     ~LoopSkipStats()
     {
         // Static destruction order across files is unspecified, so no option read here.
-        if (checked)
-            std::cerr << "AE_LOOP_SKIP_CHECK checked=" << checked << " above=" << above << " replay=" << replay
-                      << " below=" << below << " guarded_checked=" << guardedChecked
-                      << " guarded_above=" << guardedAbove << " guarded_replay=" << guardedReplay
-                      << " guarded_below=" << guardedBelow << " artifact_above=" << artifactAbove
-                      << " artifact_replay=" << artifactReplay << " artifact_below=" << artifactBelow
-                      << " guarded_artifact_above=" << guardedArtifactAbove
-                      << " guarded_artifact_replay=" << guardedArtifactReplay
-                      << " guarded_artifact_below=" << guardedArtifactBelow << "\n";
-        if (candidates)
-            std::cerr << "AE_LOOP_SKIP_GUARD candidates=" << candidates << " skipped=" << skipped
-                      << " refused_generation=" << refusedGeneration << " refused_gep=" << refusedGep
-                      << " refused_growth=" << refusedGrowth << " refused_entries=" << refusedEntries
-                      << " refused_inner=" << refusedInner << " refused_no_stamp=" << refusedNoStamp
-                      << " repeat=" << repeatOn << "\n";
+        if (checked.load())
+            std::cerr << "AE_LOOP_SKIP_CHECK checked=" << checked.load() << " above=" << above.load() << " replay=" << replay.load()
+                      << " below=" << below.load() << " guarded_checked=" << guardedChecked.load()
+                      << " guarded_above=" << guardedAbove.load() << " guarded_replay=" << guardedReplay.load()
+                      << " guarded_below=" << guardedBelow.load() << " artifact_above=" << artifactAbove.load()
+                      << " artifact_replay=" << artifactReplay.load() << " artifact_below=" << artifactBelow.load()
+                      << " guarded_artifact_above=" << guardedArtifactAbove.load()
+                      << " guarded_artifact_replay=" << guardedArtifactReplay.load()
+                      << " guarded_artifact_below=" << guardedArtifactBelow.load() << "\n";
+        if (candidates.load())
+            std::cerr << "AE_LOOP_SKIP_GUARD candidates=" << candidates.load() << " skipped=" << skipped.load()
+                      << " refused_generation=" << refusedGeneration.load() << " refused_gep=" << refusedGep.load()
+                      << " refused_growth=" << refusedGrowth.load() << " refused_entries=" << refusedEntries.load()
+                      << " refused_inner=" << refusedInner.load() << " refused_no_stamp=" << refusedNoStamp.load()
+                      << " repeat=" << repeatOn.load() << "\n";
     }
 } loopSkipStats;
 }
@@ -455,8 +571,26 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         return states;
     };
     std::unique_ptr<SVF::AbstractDomain> previous;
+    u32_t iterations = 0;
+    struct ProfileRun
+    {
+        const ICFGNode* head;
+        u32_t& iterations;
+        ~ProfileRun()
+        {
+            if (!loopProfileOn())
+                return;
+            std::lock_guard<std::mutex> guard(loopProfile().lock);
+            LoopProfile::Row& row = loopProfile().heads[head->getId()];
+            row.fun = head->getFun()->getName();
+            ++row.runs;
+            row.iterations += iterations;
+            row.maxIterations = std::max<std::uint64_t>(row.maxIterations, iterations);
+        }
+    } profileRun{cycle_head, iterations};
     for (u32_t iteration = 0;; ++iteration)
     {
+        ++iterations;
         if (passStart)
         {
             passEnd = loopPassStamp();
@@ -639,7 +773,8 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                 if (skipRepeat || skipCheck)
                 {
                     ++loopSkipStats.candidates;
-                    loopSkipStats.repeatOn |= skipRepeat;
+                    if (skipRepeat)
+                        loopSkipStats.repeatOn = true;
                     if (!passStart || !passEnd)
                         ++loopSkipStats.refusedNoStamp;
                     else if (passStart->generation != passEnd->generation)
@@ -719,7 +854,21 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             nestedStart = nestedStates();
         }
         passEnd.reset();
-        for (const ICFGWTOComp* comp : cycle->getWTOComponents())
-            handleWTOComponent(comp, caller);
+        if (pre::inPhase())
+        {
+            const PreList& list = preList(cycle);
+            const ComponentContext base = callContext();
+            const ActTask actTask = actTaskCapture();
+            pre::run(list.dag, [&](std::uint32_t index)
+            {
+                ActTaskScope task(actTask);
+                ContextScope scope(base);
+                KeyScope keys(list.keyReads[index], list.keyAdds[index]);
+                handleWTOComponent(list.comps[index], caller);
+            });
+        }
+        else
+            for (const ICFGWTOComp* comp : cycle->getWTOComponents())
+                handleWTOComponent(comp, caller);
     }
 }

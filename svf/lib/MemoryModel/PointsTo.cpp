@@ -153,6 +153,19 @@ bool PointsTo::test(u32_t n) const
     }
 }
 
+bool PointsTo::testShared(u32_t n) const
+{
+    n = getInternalNode(n);
+    if (type == SBV) return SparseBitVector<>::Reader(sbv).test(n);
+    else if (type == CBV) return cbv.test(n);
+    else if (type == BV) return bv.test(n);
+    else
+    {
+        assert(false && "PointsTo::testShared: unknown type");
+        abort();
+    }
+}
+
 bool PointsTo::test_and_set(u32_t n)
 {
     n = getInternalNode(n);

@@ -54,8 +54,10 @@ std::string SparseObjNode::toString() const
 }
 
 SparseObjGraph::SparseObjGraph(const SVFG& svfg, ICFG& graph,
-                               PointerAnalysis& pta, const PAG& ir)
-    : icfg(graph), pag(ir)
+                               PointerAnalysis& pointers, const PAG& ir,
+                               bool passBranches, Set<const ICFGNode*> exits)
+    : icfg(graph), pag(ir), pta(pointers), passBranches(passBranches),
+      loopExits(std::move(exits))
 {
     // Step 1: collect, for each base Obj, the ICFG locations of its events.
     Map<NodeID, Set<const ICFGNode*>> eventsByBase;
@@ -227,6 +229,80 @@ bool SparseObjGraph::isControlBoundary(const ICFGNode* node) const
            SVFUtil::isa<RetICFGNode>(node);
 }
 
+namespace
+{
+/// The load behind a value, directly or through one copy (as
+/// AbstractInterpretation's findBackingLoad).
+const LoadStmt* backingLoad(const SVFVar* var)
+{
+    if (var->getInEdges().empty())
+        return nullptr;
+    const SVFStmt* in = *var->getInEdges().begin();
+    if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(in))
+        return load;
+    if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(in))
+    {
+        const SVFVar* src = copy->getRHSVar();
+        if (!src->getInEdges().empty())
+            return SVFUtil::dyn_cast<LoadStmt>(*src->getInEdges().begin());
+    }
+    return nullptr;
+}
+} // namespace
+
+const NodeBS& SparseObjGraph::getRefinable(const ICFGNode* node)
+{
+    auto [it, fresh] = refinable.try_emplace(node);
+    if (!fresh)
+        return it->second;
+    NodeBS& out = it->second;
+    for (const ICFGEdge* edge : node->getOutEdges())
+    {
+        const auto* intra = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
+        if (!intra || !intra->getCondition())
+            continue;
+        const SVFVar* cond = intra->getCondition();
+        std::vector<const SVFVar*> values;
+        if (!cond->getInEdges().empty())
+        {
+            if (const auto* cmp = SVFUtil::dyn_cast<CmpStmt>(*cond->getInEdges().begin()))
+            {
+                values.push_back(cmp->getOpVar(0));
+                values.push_back(cmp->getOpVar(1));
+            }
+            else
+                values.push_back(cond);
+        }
+        for (const SVFVar* value : values)
+            if (const LoadStmt* load = backingLoad(value))
+                for (NodeID obj : pta.getPts(load->getRHSVar()->getId()))
+                    if (!pag.isNullOrBlkObj(obj))
+                        out.set(pag.getBaseObject(obj)->getId());
+    }
+    return out;
+}
+
+void SparseObjGraph::noteArrival(const NodeBS& bases, const ICFGNode* source,
+                                 const ICFGNode* target,
+                                 const IntraCFGEdge* branch,
+                                 const IntraCFGEdge* passedEdge)
+{
+    if (bases.empty())
+        return;
+    const NodeKey head = branch ? NodeKey{source, branch} : NodeKey{source, nullptr};
+    Arrivals& entry = arrivalLabels[ {head, NodeKey{target, nullptr}}];
+    if (passedEdge)
+        entry.passed[passedEdge] |= bases;
+    else
+        entry.direct |= bases;
+}
+
+const SparseObjGraph::Arrivals* SparseObjGraph::getArrivals(const Edge* edge) const
+{
+    const auto it = arrivals.find(edge);
+    return it == arrivals.end() ? nullptr : &it->second;
+}
+
 void SparseObjGraph::addRoute(NodeID base, const ICFGNode* source,
                               const ICFGNode* target,
                               const IntraCFGEdge* branch)
@@ -360,27 +436,79 @@ void SparseObjGraph::connectSegment(
 {
     // Cross ordinary ICFG nodes between events, carrying the set of bases
     // still travelling. A base stops at its next event; every base stops at
-    // a branch, call, or return.
-    Map<const ICFGNode*, NodeBS> arrived;
-    std::deque<std::pair<const ICFGNode*, NodeBS>> walk;
-    walk.emplace_back(start, bases);
+    // a call or return, and at a branch unless passBranches holds, the branch
+    // cannot refine it, and the walk has not passed a branch yet. A walk that
+    // passed a branch carries that branch edge and notes it at each stop (J1).
+    // A node is walked once per base without a passed edge, and once per base
+    // and passed edge for bases that have not arrived there without one.
+    struct Step
+    {
+        const ICFGNode* node;
+        NodeBS travelling;
+        const IntraCFGEdge* passedEdge;
+    };
+    std::map<std::pair<const ICFGNode*, const IntraCFGEdge*>, NodeBS> arrived;
+    std::deque<Step> walk;
+    walk.push_back({start, bases, nullptr});
     while (!walk.empty())
     {
-        const ICFGNode* current = walk.front().first;
-        NodeBS travelling = std::move(walk.front().second);
+        Step step = std::move(walk.front());
         walk.pop_front();
+        const ICFGNode* current = step.node;
+        NodeBS travelling = std::move(step.travelling);
         if (!current || current->getFun() != fun)
             continue;
-        NodeBS& seen = arrived[current];
-        travelling.intersectWithComplement(seen);
+        const bool boundary = isControlBoundary(current);
+        // A loop's exit test stays a stop: a base passing it would carry a
+        // definition from the end of the loop's last iteration past the loop,
+        // where v2.2 reads the exit branch's state from that iteration's start.
+        const bool passable = boundary && passBranches && !step.passedEdge &&
+                              isBranch(current) && !loopExits.count(current) &&
+                              !SVFUtil::isa<CallICFGNode>(current) &&
+                              !SVFUtil::isa<RetICFGNode>(current);
+        if (passBranches)
+        {
+            // Record every arrival at a stop, before the per-node dedup.
+            NodeBS stops = travelling & getEvents(eventsAt, current);
+            if (passable)
+                stops |= travelling & getRefinable(current);
+            else if (boundary)
+                stops |= travelling;
+            noteArrival(stops, source, current, branch, step.passedEdge);
+        }
+        travelling.intersectWithComplement(arrived[{current, nullptr}]);
+        if (step.passedEdge)
+        {
+            NodeBS& seen = arrived[{current, step.passedEdge}];
+            travelling.intersectWithComplement(seen);
+            seen |= travelling;
+        }
+        else
+            arrived[{current, nullptr}] |= travelling;
         if (travelling.empty())
             continue;
-        seen |= travelling;
 
-        if (isControlBoundary(current))
+        if (boundary)
         {
-            addRoute(travelling, source, current, branch);
-            addSource(current, travelling);
+            NodeBS stop = travelling;
+            if (passable)
+            {
+                stop &= getRefinable(current);
+                stop |= travelling & getEvents(eventsAt, current);
+            }
+            if (!stop.empty())
+            {
+                addRoute(stop, source, current, branch);
+                addSource(current, stop);
+                travelling.intersectWithComplement(stop);
+            }
+            if (travelling.empty())
+                continue;
+            // Only a passable branch keeps bases travelling: they leave it
+            // on each conditional edge, labelled with that edge.
+            for (const ICFGEdge* next : current->getOutEdges())
+                if (const IntraCFGEdge* intra = SVFUtil::dyn_cast<IntraCFGEdge>(next))
+                    walk.push_back({intra->getDstNode(), travelling, intra});
             continue;
         }
         NodeBS stop = travelling & getEvents(eventsAt, current);
@@ -393,7 +521,7 @@ void SparseObjGraph::connectSegment(
             continue;
         for (const ICFGEdge* next : current->getOutEdges())
             if (const IntraCFGEdge* intra = SVFUtil::dyn_cast<IntraCFGEdge>(next))
-                walk.emplace_back(intra->getDstNode(), travelling);
+                walk.push_back({intra->getDstNode(), travelling, step.passedEdge});
     }
 }
 
@@ -445,8 +573,13 @@ void SparseObjGraph::finalize()
         incEdgeNum();
         if (!target->branch)
             inputs[target->location].push_back(edge);
+        // J1: keep the arrival record of an edge with a passed base.
+        const auto noted = arrivalLabels.find(key);
+        if (noted != arrivalLabels.end() && !noted->second.passed.empty())
+            arrivals.emplace(edge, std::move(noted->second));
     }
     routeLabels.clear();
+    arrivalLabels.clear();
 }
 
 const std::vector<const SparseObjGraph::Edge*>&

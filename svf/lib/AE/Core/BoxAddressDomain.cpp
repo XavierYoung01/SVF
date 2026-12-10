@@ -318,8 +318,10 @@ void BoxAddressDomain::observeWalk(std::uint32_t base, WalkEffect effect,
 
 void BoxAddressDomain::representWalkField(std::uint32_t base, std::uint32_t field)
 {
+    // Markers are shared between states copy-on-write, and other threads may
+    // test the same set: read it with a private cursor (TSan 92562).
     const auto* marker = walkMarker(base);
-    if (marker && !marker->represented.test(field))
+    if (marker && !WalkFields::Reader(marker->represented).test(field))
         writableWalkMarkers().at(base).represented.set(field);
 }
 

@@ -83,8 +83,34 @@ public:
     typedef SparseObjEdge Edge;
 
     /// Construction uses static graphs and points-to results, not AE state.
+    /// With passBranches (-ae-sparse-routes), a base passes a conditional
+    /// branch that cannot refine it instead of stopping there; see Arrivals.
+    /// loopExits: nodes with an edge out of their innermost loop (the
+    /// caller's WTO); they stay stops for every base, as in v2.2.
     SparseObjGraph(const SVFG& svfg, ICFG& icfg,
-                   PointerAnalysis& pta, const PAG& pag);
+                   PointerAnalysis& pta, const PAG& pag,
+                   bool passBranches = false,
+                   Set<const ICFGNode*> loopExits = {});
+
+    /// For a route edge whose bases may have passed a conditional branch
+    /// without stopping: the bases that also arrive on a path with no passed
+    /// branch (direct), and, per branch edge passed, the bases that arrive
+    /// after passing it. A segment passes at most one branch; a walk that
+    /// passed one stops every base at the next branch, as v2.2 does. A passed
+    /// base counts at the target only if it is direct or one of its passed
+    /// edges is feasible at its branch, which is the test v2.2 applies to the
+    /// route leaving that branch (review.md J1).
+    struct Arrivals
+    {
+        NodeBS direct;
+        Map<const IntraCFGEdge*, NodeBS> passed;
+    };
+    /// nullptr when no base of the edge passed a branch.
+    const Arrivals* getArrivals(const Edge* edge) const;
+    bool passesBranches() const
+    {
+        return passBranches;
+    }
     ~SparseObjGraph() override;
     SparseObjGraph(const SparseObjGraph&) = delete;
     SparseObjGraph& operator=(const SparseObjGraph&) = delete;
@@ -107,6 +133,15 @@ private:
 
     bool isBranch(const ICFGNode* node) const;
     bool isControlBoundary(const ICFGNode* node) const;
+    /// Bases the branch at `node` may refine on any of its edges: the
+    /// points-to targets of the load behind a cmp operand (directly or through
+    /// one copy) or behind a switch value, as collectBranchRefinement finds it.
+    const NodeBS& getRefinable(const ICFGNode* node);
+    /// Note that `bases` arrive at `target` on the route from (source, branch),
+    /// through predecessor `from`, after passing a branch iff `passed`.
+    void noteArrival(const NodeBS& bases, const ICFGNode* source,
+                     const ICFGNode* target, const IntraCFGEdge* branch,
+                     const IntraCFGEdge* passedEdge);
     /// Record that `bases` travel from source (via branch, if non-null) to
     /// target. Labels accumulate in routeLabels and become edges in finalize.
     void addRoute(const NodeBS& bases, const ICFGNode* source,
@@ -135,6 +170,12 @@ private:
 
     ICFG& icfg;
     const PAG& pag;
+    PointerAnalysis& pta;
+    bool passBranches;
+    Set<const ICFGNode*> loopExits;
+    Map<const ICFGNode*, NodeBS> refinable;
+    std::map<EdgeKey, Arrivals> arrivalLabels;
+    Map<const Edge*, Arrivals> arrivals;
     Map<NodeKey, Node*> nodes;
     std::map<EdgeKey, NodeBS> routeLabels;
     Map<const ICFGNode*, std::vector<const Edge*>> inputs;

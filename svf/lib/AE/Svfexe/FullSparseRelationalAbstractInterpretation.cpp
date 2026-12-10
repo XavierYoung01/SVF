@@ -843,9 +843,9 @@ RelationPacking FullSparseRelationalAbstractInterpretation::runImpactBoxAndPack(
         addDetector(std::make_unique<BufOverflowDetector>(*this, [&](const auto& access)
         {
             if (summary::Journal::recording())
-                observe(access, activeCallContext_);
+                observe(access, callContext());
             else
-                accesses.observe(access, activeCallContext_);
+                accesses.observe(access, callContext());
         }));
 
     if (eager)

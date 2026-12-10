@@ -38,23 +38,33 @@
 #include <optional>
 #include <set>
 #include <utility>
+#include <atomic>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <string>
 
 namespace SVF
 {
 
 // AE_READ_CHECK (diagnostic, Room #3045/#3049/#3193; scopes, task rule and line
-// format in ReadCheck.h, shared with the pre-scheduled runtime, d494ec15): each
+// format in ReadCheck.h, shared with the release interpreter, d494ec15): each
 // scalar a node's transfer or merge reads must be defined at the node, written
 // earlier in the current memo task, or be on the node's NodeScalarReads list,
-// the list the memo key is built from. Reads while probing, collecting or
+// the list the memo key and preNodeSets are built from; a site actual counts
+// only for the site the entry joins. Reads while probing, collecting or
 // installing a memo input are not checked. It sees only reads through the five
 // SemiSparse getters (getInterval, getDefinedInterval, getAddressSet,
 // hasAbsValue, numericalValueMayBeUninitialized). Prints AE_READ_MISS once per
-// (node, variable, refused) and the totals at exit.
+// (node, variable, refused) and the totals at exit, with the misses by kind and
+// the reads across functions (AE_READ_CROSS).
 namespace readcheck
 {
+static std::mutex mutex;
 static Tally scalars("AE_READ_CHECK");
 static std::map<std::string, std::size_t> kinds;
+static std::set<std::pair<NodeID, NodeID>> crossSeen;
+static std::map<std::string, std::size_t> crossKinds;
 static const char* statementName(const SVFStmt* statement)
 {
     static const char* const names[] = {"addr", "copy", "store", "load", "callpe", "retpe", "gep", "phi",
@@ -81,6 +91,9 @@ struct Report
         scalars.print();
         for (const auto& [kind, count] : kinds)
             std::fprintf(stderr, "AE_READ_CHECK_KIND %s distinct=%zu\n", kind.c_str(), count);
+        std::fprintf(stderr, "AE_READ_CROSS_TOTAL distinct=%zu\n", crossSeen.size());
+        for (const auto& [kind, count] : crossKinds)
+            std::fprintf(stderr, "AE_READ_CROSS_KIND %s distinct=%zu\n", kind.c_str(), count);
     }
 };
 static Report report;
@@ -120,15 +133,42 @@ void SemiSparseAbstractInterpretation::readCheck(const ValVar* var, const ICFGNo
             return;
     if (readcheck::ranInTask(stored))
         return;
+    auto* self = const_cast<SemiSparseAbstractInterpretation*>(this);
     bool listed = false;
-    forEachScalarRead(*icfg, node, readHooks(), [&](const SVFVar* read, ScalarRead kind, const ICFGNode*)
+    ScalarRead listedKind = ScalarRead::Operand;
+    forEachScalarRead(*icfg, node, readHooks(),
+                      [&](const SVFVar* read, ScalarRead kind, const ICFGNode* site)
     {
         if (listed || read != var)
+            return;
+        if (kind == ScalarRead::SiteActual && !self->entryJoins(node, site))
             return;
         if (kind == ScalarRead::AllocationSize && !allocationSizeStateEnabled())
             return;
         listed = true;
+        listedKind = kind;
     });
+    // Reads of a value defined in another function, other than the entry's
+    // activating actuals and the return site's callee output (Writer #3139:
+    // which reads cross activations).
+    const FunObjVar* definedIn = stored->getFun();
+    if (listed && definedIn && node->getFun() && definedIn != node->getFun() &&
+            listedKind != ScalarRead::SiteActual && listedKind != ScalarRead::CalleeOutput)
+    {
+        static const char* const kindNames[] = {"operand", "edge", "site", "callee-output", "store-target",
+                                                "call-argument", "allocation-size", "exit-return", "route",
+                                                "model", "call-target"};
+        std::lock_guard<std::mutex> lock(readcheck::mutex);
+        if (readcheck::crossSeen.emplace(node->getId(), var->getId()).second)
+        {
+            ++readcheck::crossKinds[std::string(kindNames[static_cast<int>(listedKind)]) + " " +
+                                    readcheck::nodeShape(node) + " <- " + definedIn->getName()];
+            std::fprintf(stderr, "AE_READ_CROSS node=%u fun=%s kind=%s var=%u def_node=%u def_fun=%s\n",
+                         node->getId(), node->getFun()->getName().c_str(),
+                         kindNames[static_cast<int>(listedKind)], var->getId(), stored->getId(),
+                         definedIn->getName().c_str());
+        }
+    }
     if (listed)
         return;
     const bool refused = readcheck::taskRefused();
@@ -139,6 +179,7 @@ void SemiSparseAbstractInterpretation::readCheck(const ValVar* var, const ICFGNo
                               readcheck::nodeShape(node);
     const std::string kind = shape + " <- " + (definition ? readcheck::statementName(definition) : "none") +
                              (reader == node ? "" : " (reader elsewhere)") + (refused ? " refused" : "");
+    std::lock_guard<std::mutex> lock(readcheck::mutex);
     ++readcheck::kinds[kind];
     const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
     const FunObjVar* callee = call ? call->getCalledFunction() : nullptr;
@@ -151,6 +192,11 @@ void SemiSparseAbstractInterpretation::readCheck(const ValVar* var, const ICFGNo
     readcheck::printPath("AE_READ_MISS");
 }
 
+static const Option<bool> SparseRoutesOption(
+    "ae-sparse-routes",
+    "Let a memory route pass a conditional branch that cannot refine its object; "
+    "a definition that passed one counts at its target only through a live arm",
+    false);
 static const Option<bool> PreserveFeasibleBranchMemory(
     "ae-preserve-feasible-branch-memory",
     "Keep unrefined memory when flow enters an arm whose memory refinement fails",
@@ -205,12 +251,14 @@ const ICFGNode* SemiSparseAbstractInterpretation::getICFGNode(const ValVar* var)
 
 SVF::Interval SemiSparseAbstractInterpretation::getInterval(const ValVar* var, const ICFGNode* reader)
 {
+    preCensusValue(var, reader, getICFGNode(var));
     readCheck(var, reader);
     return Base::getInterval(var, getICFGNode(var));
 }
 
 SVF::Interval SemiSparseAbstractInterpretation::getDefinedInterval(const ValVar* var, const ICFGNode* reader)
 {
+    preCensusValue(var, reader, getICFGNode(var));
     readCheck(var, reader);
     return Base::getDefinedInterval(var, getICFGNode(var));
 }
@@ -218,6 +266,7 @@ SVF::Interval SemiSparseAbstractInterpretation::getDefinedInterval(const ValVar*
 SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* var,
         const ICFGNode* use)
 {
+    preCensusValue(var, use, getICFGNode(var));
     readCheck(var, use);
     AddressSet value = Base::getAddressSet(var, getICFGNode(var));
     if (!var->isPointer() || !use->getBB() || value.isBottom() ||
@@ -233,12 +282,14 @@ SVF::AddressSet SemiSparseAbstractInterpretation::getAddressSet(const ValVar* va
 
 bool SemiSparseAbstractInterpretation::hasAbsValue(const ValVar* var, const ICFGNode* reader) const
 {
+    preCensusValue(var, reader, getICFGNode(var));
     readCheck(var, reader);
     return Base::hasAbsValue(var, getICFGNode(var));
 }
 
 bool SemiSparseAbstractInterpretation::numericalValueMayBeUninitialized(const ValVar* var, const ICFGNode* reader) const
 {
+    preCensusValue(var, reader, getICFGNode(var));
     readCheck(var, reader);
     return Base::numericalValueMayBeUninitialized(var, getICFGNode(var));
 }
@@ -246,6 +297,7 @@ bool SemiSparseAbstractInterpretation::numericalValueMayBeUninitialized(const Va
 void SemiSparseAbstractInterpretation::updateValue(const ValVar* var,
         const SVF::Interval& interval, const SVF::AddressSet& addresses, const ICFGNode* node)
 {
+    preCensusWrite(var, var->getICFGNode() ? var->getICFGNode() : node);
     Base::updateValue(var, interval, addresses, var->getICFGNode() ? var->getICFGNode() : node);
 }
 
@@ -319,6 +371,7 @@ void SemiSparseAbstractInterpretation::updateFlowState(const ICFGNode* node, Sta
     {
         static const bool checkScan = std::getenv("AE_SCAN_CHECK") != nullptr;
         std::set<SVF::Variable> kept;
+        std::vector<NodeID> carried; // C census: the scalars kept here
         const auto keep = [&](const ValVar* value)
         {
             if (!value || !adapter_.contains(*value))
@@ -329,6 +382,8 @@ void SemiSparseAbstractInterpretation::updateFlowState(const ICFGNode* node, Sta
             incoming.assignValueFrom(var, old->second, var);
             if (checkScan)
                 kept.insert(var);
+            if (preCensusOn())
+                carried.push_back(var.id());
         };
         if (defined != definedValues_.end())
             for (NodeID id : defined->second)
@@ -346,6 +401,7 @@ void SemiSparseAbstractInterpretation::updateFlowState(const ICFGNode* node, Sta
                                     << " var=" << (v ? v->getId() : 0) << " defnode=" << (def ? (int)def->getId() : -1)
                                     << " val=" << (v ? v->toString().substr(0, 80) : std::string("?")) << '\n';
                 }
+        preCensusCarry(node, carried);
     }
     abstractTrace_.insert_or_assign(node, std::move(incoming));
 }
@@ -355,6 +411,69 @@ void SemiSparseAbstractInterpretation::copyAbstractState(const ICFGNode* source,
     State incoming = state(source);
     forgetScalarValues(incoming);
     updateFlowState(destination, std::move(incoming));
+}
+
+void SemiSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads,
+                                                   NodeBS& writes)
+{
+    Base::preNodeSets(node, reads, writes);
+    // A value lives at its definition node; updateValue writes at the raw
+    // definition node and reads use getICFGNode, so both are named.
+    const auto add = [&](const SVFVar* operand, bool write)
+    {
+        const auto* var = operand ? SVFUtil::dyn_cast<ValVar>(operand) : nullptr;
+        if (!var)
+            return;
+        const ICFGNode* mapped = getICFGNode(var);
+        const ICFGNode* raw = var->getICFGNode() ? var->getICFGNode() : node;
+        reads.set(mapped->getId());
+        reads.set(raw->getId());
+        if (write)
+            writes.set(raw->getId());
+    };
+    // Reads: the list the memo key is built from (NodeScalarReads.h).
+    forEachScalarRead(*icfg, node, readHooks(),
+                      [&](const SVFVar* operand, ScalarRead kind, const ICFGNode*)
+    {
+        if (kind == ScalarRead::SiteActual && preEntryCallerSets_)
+            return; // the activating site's actuals: preEntrySiteReads
+        add(operand, false);
+    });
+    for (const SVFStmt* statement : node->getSVFStmts())
+        add(statement->getDstNode(), !SVFUtil::isa<StoreStmt>(statement));
+    if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+    {
+        if (call->getRetICFGNode()->getActualRet())
+            add(call->getRetICFGNode()->getActualRet(), true);
+    }
+    else if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+    {
+        if (ret->getActualRet())
+            add(ret->getActualRet(), true);
+    }
+    else if (const auto* entry = SVFUtil::dyn_cast<FunEntryICFGNode>(node))
+    {
+        for (const SVFVar* parameter : entry->getFormalParms())
+            add(parameter, true);
+    }
+}
+
+void SemiSparseAbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site,
+                                                         NodeBS& reads)
+{
+    Base::preEntrySiteReads(entry, site, reads);
+    for (const SVFStmt* statement : entry->getSVFStmts())
+        if (const auto* callPE = SVFUtil::dyn_cast<CallPE>(statement))
+            for (u32_t index = 0; index < callPE->getOpVarNum(); ++index)
+            {
+                if (callPE->getOpCallICFGNode(index) != site)
+                    continue;
+                const auto* var = SVFUtil::dyn_cast<ValVar>(callPE->getOpVar(index));
+                if (!var)
+                    continue;
+                reads.set(getICFGNode(var)->getId());
+                reads.set((var->getICFGNode() ? var->getICFGNode() : entry)->getId());
+            }
 }
 
 SemiSparseAbstractInterpretation::BranchMemory SemiSparseAbstractInterpretation::refineBranchMemory(
@@ -371,16 +490,23 @@ SemiSparseAbstractInterpretation::BranchMemory SemiSparseAbstractInterpretation:
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
     readcheck::MergeScope merging(node);
+    OvlAt ovlAt(node);
+    CensusAt censusAt(node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
     for (const ICFGEdge* edge : node->getInEdges())
     {
         const ICFGNode* predecessor = edge->getSrcNode();
+        // C: other call sites are not read at all (overlays keep them elsewhere).
+        if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor)) continue;
         if (!hasAbsState(predecessor)) continue;
         const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
         if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
+        if (SVFUtil::isa<RetCFGEdge>(edge))
+            preCensusRead(node, SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode(), CensusRead::Flow);
         if (SVFUtil::isa<RetCFGEdge>(edge) && Options::HandleRecur() != TOP &&
                 !hasAbsState(SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode())) continue;
+        preCensusRead(node, predecessor, CensusRead::Flow);
         if (branch && branch->getCondition())
         {
             const State& input = state(predecessor);
@@ -408,6 +534,7 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
     const ICFGNode* node, State& input)
 {
     readcheck::Mute mute;
+    OvlAt ovlAt(node);
     const auto copyValue = [&](const SVFVar* operand)
     {
         const auto* var = SVFUtil::dyn_cast<ValVar>(operand);
@@ -420,16 +547,38 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
         }
     };
     // The key holds every scalar the node's transfer reads (NodeScalarReads.h,
-    // shared with the pre-scheduled runtime's read sets), filtered by kind. A
-    // select's condition and a phi's edge guards were missing (Room #3033).
+    // the list preNodeSets also uses), filtered by kind. A select's condition
+    // and a phi's edge guards were missing (Room #3033).
     const bool includeTransferOperands = ComponentMemoTransferOperands();
     forEachScalarRead(*icfg, node, readHooks(),
-                      [&](const SVFVar* operand, ScalarRead kind, const ICFGNode*)
+                      [&](const SVFVar* operand, ScalarRead kind, const ICFGNode* site)
     {
-        if ((kind == ScalarRead::StoreTarget || kind == ScalarRead::CallArgument) && !includeTransferOperands)
+        switch (kind)
+        {
+        case ScalarRead::SiteActual:
+            // C: the entry's key holds the actuals its transfer reads.
+            if (entryJoins(node, site))
+            {
+                CensusVia via(site);
+                copyValue(operand);
+            }
             return;
-        if (kind == ScalarRead::AllocationSize && !allocationSizeStateEnabled())
-            return;
+        case ScalarRead::CalleeOutput:
+            if (cKeySkipsCalleeOutput(node))
+                return; // C: produced by the component's own call
+            break;
+        case ScalarRead::StoreTarget:
+        case ScalarRead::CallArgument:
+            if (!includeTransferOperands)
+                return;
+            break;
+        case ScalarRead::AllocationSize:
+            if (!allocationSizeStateEnabled())
+                return;
+            break;
+        default:
+            break;
+        }
         copyValue(operand);
     });
 }
@@ -437,6 +586,7 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
 std::unique_ptr<SVF::AbstractDomain>
 SemiSparseAbstractInterpretation::cloneCycleHeadState(const ICFGCycleWTO* cycle)
 {
+    CensusAt censusAt(cycle->head()->getICFGNode());
     State snapshot = state(cycle->head()->getICFGNode());
     forgetScalarValues(snapshot);
     for (const ValVar* var : preAnalysis->getCycleValVars(cycle))
@@ -475,7 +625,24 @@ void SemiSparseAbstractInterpretation::scatterCycleValues(const State& snapshot,
     }
     for (SVF::Variable variable : snapshot.initializedVariables())
         if (const ValVar* var = adapter_.value(variable))
-            updateValue(var, snapshot.interval(variable), snapshot.addressSet(variable), node);
+        {
+            const SVF::Interval interval = snapshot.interval(variable);
+            const SVF::AddressSet addresses = snapshot.addressSet(variable);
+            const ICFGNode* target = var->getICFGNode() ? var->getICFGNode() : node;
+            // Pre-scheduled runtime: a value defined outside the cycle is not
+            // in the cycle's write set and other tasks may read or write it.
+            // Write it only when the write changes it (counted; Room #1714).
+            // Under C the one-thread baseline skips the same writes (Boss #4180).
+            const bool skipRule = pre::inPhase() || cSameRules();
+            if ((skipRule || preCountScatter()) && !preInCycle(node, target))
+            {
+                const bool unchanged = preValueUnchanged(var, interval, addresses, target);
+                preNoteOutsideWrite(!unchanged);
+                if (unchanged && skipRule)
+                    continue;
+            }
+            updateValue(var, interval, addresses, node);
+        }
 }
 
 bool SemiSparseAbstractInterpretation::widenCycleState(const SVF::AbstractDomain& previous,
@@ -501,13 +668,103 @@ bool SemiSparseAbstractInterpretation::narrowCycleState(const SVF::AbstractDomai
     return fixpoint;
 }
 
+namespace
+{
+void collectCycleNodes(const ICFGCycleWTO* cycle, Set<const ICFGNode*>& nodes)
+{
+    nodes.insert(cycle->head()->getICFGNode());
+    for (const ICFGWTOComp* component : cycle->getWTOComponents())
+        if (const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(component))
+            nodes.insert(singleton->getICFGNode());
+        else
+            collectCycleNodes(SVFUtil::cast<ICFGCycleWTO>(component), nodes);
+}
+
+/// Nodes with an intra-procedural edge out of a WTO cycle they belong to.
+void collectLoopExits(const ICFGWTOComp* component, Set<const ICFGNode*>& exits)
+{
+    const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(component);
+    if (!cycle)
+        return;
+    Set<const ICFGNode*> nodes;
+    collectCycleNodes(cycle, nodes);
+    for (const ICFGNode* node : nodes)
+        for (const ICFGEdge* edge : node->getOutEdges())
+            if (SVFUtil::isa<IntraCFGEdge>(edge) && !nodes.count(edge->getDstNode()))
+                exits.insert(node);
+    for (const ICFGWTOComp* inner : cycle->getWTOComponents())
+        collectLoopExits(inner, exits);
+}
+} // namespace
+
 FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
 {
     SVFGBuilder builder(true);
     builder.buildFullSVFG(preAnalysis->getPointerAnalysis());
+    Set<const ICFGNode*> loopExits;
+    if (SparseRoutesOption())
+        for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+        {
+            (void)fun;
+            for (const ICFGWTOComp* component : wto->getWTOComponents())
+                collectLoopExits(component, loopExits);
+        }
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
-                     *svfir);
+                     *svfir, SparseRoutesOption(), std::move(loopExits));
+    // AE_ROUTE_SHAPE (diagnostic): route edges by where they cross functions.
+    // body_from_other counts routes from another function's node straight
+    // into a body node (neither entry nor return site), the C1 body class.
+    if (std::getenv("AE_ROUTE_SHAPE"))
+    {
+        std::uint64_t self = 0, intra = 0, global = 0, entryFromCall = 0, entryOther = 0,
+                      retFromCallee = 0, retOther = 0, bodyOther = 0;
+        unsigned shown = 0;
+        for (const auto& [id, node] : *icfg)
+        {
+            (void)id;
+            for (const auto* edge : objRoutes_->getInputs(node))
+            {
+                const ICFGNode* source = edge->getSrcNode()->getICFGNode();
+                if (source == node)
+                    ++self;
+                else if (!source->getFun())
+                    ++global;
+                else if (source->getFun() == node->getFun())
+                    ++intra;
+                else if (SVFUtil::isa<FunEntryICFGNode>(node))
+                    ++(SVFUtil::isa<CallICFGNode>(source) ? entryFromCall : entryOther);
+                else if (SVFUtil::isa<RetICFGNode>(node))
+                    ++(SVFUtil::isa<FunExitICFGNode>(source) ? retFromCallee : retOther);
+                else
+                {
+                    ++bodyOther;
+                    if (shown++ < 8)
+                        SVFUtil::errs() << "AE_ROUTE_SHAPE body_from_other node=" << node->getId()
+                                        << " fun=" << node->getFun()->getName() << " source=" << source->getId()
+                                        << " source_fun=" << source->getFun()->getName() << '\n';
+                }
+            }
+        }
+        SVFUtil::errs() << "AE_ROUTE_SHAPE self=" << self << " intra=" << intra << " global=" << global
+                        << " entry_from_call=" << entryFromCall << " entry_other=" << entryOther
+                        << " ret_from_exit=" << retFromCallee << " ret_other=" << retOther
+                        << " body_from_other=" << bodyOther << '\n';
+    }
+}
+
+bool FullSparseAbstractInterpretation::isArmLive(const IntraCFGEdge* passed)
+{
+    // The test the merge applies to a route leaving this branch on this edge.
+    const ICFGNode* branch = passed->getSrcNode();
+    if (!hasAbsState(branch))
+        return false;
+    if (!passed->getCondition())
+        return !state(branch).isBottom();
+    if (!isBranchEdgeFeasibleAt(passed, branch))
+        return false;
+    State refined = state(branch);
+    return collectBranchRefinement(passed, refined);
 }
 
 FullSparseAbstractInterpretation::~FullSparseAbstractInterpretation() = default;
@@ -537,11 +794,14 @@ void FullSparseAbstractInterpretation::storeValue(const ValVar* pointer,
             recordMemoryDefinition(*object, node);
     };
     if (targets.hasUnknownObject())
+    {
+        preCheckAll();
         for (const auto& [location, variable] : adapter_.memoryLayout().cells())
         {
             (void)variable;
             record(location);
         }
+    }
     else
         for (Location location : targets)
             record(location);
@@ -574,6 +834,12 @@ FullSparseAbstractInterpretation::probeComponentInput(const ICFGNode* node, bool
     return input;
 }
 
+std::uint64_t FullSparseAbstractInterpretation::newCoordinateSerial()
+{
+    static std::atomic<std::uint64_t> next{0};
+    return ++next;
+}
+
 bool FullSparseAbstractInterpretation::entryOutputSame(const ICFGNode* entry)
 {
     bool same = Base::entryOutputSame(entry);
@@ -601,14 +867,55 @@ void FullSparseAbstractInterpretation::installComponentInput(const ICFGNode* nod
     Base::installComponentInput(node, std::move(input));
 }
 
+void FullSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads,
+                                                   NodeBS& writes)
+{
+    Base::preNodeSets(node, reads, writes);
+    // Memory reaches the node along its routes; J1 reads each passed branch.
+    const bool callerOnly = preEntryCallerSets_ && SVFUtil::isa<FunEntryICFGNode>(node);
+    for (const auto* edge : objRoutes_->getInputs(node))
+    {
+        const ICFGNode* source = edge->getSrcNode()->getICFGNode();
+        if (callerOnly && source != node && SVFUtil::isa<CallICFGNode>(source))
+            continue; // the activating site's routes: preEntrySiteReads
+        reads.set(source->getId());
+        if (const auto* arrivals = objRoutes_->getArrivals(edge))
+            for (const auto& [passed, bases] : arrivals->passed)
+            {
+                (void)bases;
+                reads.set(passed->getSrcNode()->getId());
+            }
+    }
+}
+
+void FullSparseAbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site,
+                                                         NodeBS& reads)
+{
+    Base::preEntrySiteReads(entry, site, reads);
+    for (const auto* edge : objRoutes_->getInputs(entry))
+    {
+        if (edge->getSrcNode()->getICFGNode() != site)
+            continue;
+        if (const auto* arrivals = objRoutes_->getArrivals(edge))
+            for (const auto& [passed, bases] : arrivals->passed)
+            {
+                (void)bases;
+                reads.set(passed->getSrcNode()->getId());
+            }
+    }
+}
+
 void FullSparseAbstractInterpretation::routeBranchEdges(const ICFGNode* node,
                                                         std::vector<const IntraCFGEdge*>& edges) const
 {
-    // The release refines a route only at the branch it starts from
-    // (mergeStatesFromPredecessors: refineBranchMemory(sourceNode->branch)).
     for (const auto* edge : objRoutes_->getInputs(node))
+    {
         if (edge->getSrcNode()->branch)
             edges.push_back(edge->getSrcNode()->branch);
+        if (const auto* arrivals = objRoutes_->getArrivals(edge))
+            for (const auto& passed : arrivals->passed)
+                edges.push_back(passed.first);
+    }
     std::sort(edges.begin(), edges.end());
     edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
 }
@@ -616,9 +923,18 @@ void FullSparseAbstractInterpretation::routeBranchEdges(const ICFGNode* node,
 void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNode* node,
         const Set<const ICFGNode*>& inside, ComponentRoutes& inputs)
 {
+    readcheck::Mute mute;
+    OvlAt ovlAt(node);
     for (const auto* edge : objRoutes_->getInputs(node))
     {
         const auto* source = edge->getSrcNode()->getICFGNode();
+        // C: a callee output at a return site whose call is in the component
+        // comes from the component's own run (tested first: under overlays
+        // that callee has no record before the component runs).
+        if (entryCallerOnly() && source->getFun() != node->getFun())
+            if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+                if (inside.count(ret->getCallICFGNode()))
+                    continue;
         if (inside.count(source) || inputs.count(source->getId()) || !hasAbsState(source))
             continue;
         auto sourceState = state(source);
@@ -637,20 +953,26 @@ bool FullSparseAbstractInterpretation::lacksMemoryRoute(
         return false;
     const auto& supports = std::as_const(memoryDefinitionSupport_);
     const auto accepted = supports.find(node);
-    if (accepted != supports.end() && accepted->second.test(object.getId()))
+    // Other threads may read the same sets: test with a private cursor.
+    if (accepted != supports.end() && accepted->second.testShared(object.getId()))
         return false;
     // A missing cell at a sparse read can also be ordinary uninitialized
     // storage. Require an incoming route that could supply its definition.
     const auto* base = staticMemoryCell(object).base;
     if (!base)
         return false;
+    const bool entry = SVFUtil::isa<FunEntryICFGNode>(node);
+    auto* self = const_cast<FullSparseAbstractInterpretation*>(this);
     for (const auto* edge : objRoutes_->getInputs(node))
     {
         const auto* origin = edge->getSrcNode()->getICFGNode();
-        if (origin == node || !edge->getBases().test(base->getId()))
+        if (origin == node || !edge->getBases().testShared(base->getId()))
+            continue;
+        // C: the merge reads an entry's routes only from its activating site.
+        if (entry && SVFUtil::isa<CallICFGNode>(origin) && !self->entryJoins(node, origin))
             continue;
         const auto source = supports.find(origin);
-        if (source != supports.end() && source->second.test(object.getId()))
+        if (source != supports.end() && source->second.testShared(object.getId()))
             return true;
         // Room #2709 U1: model writes (updateMemoryValue: string and scanf
         // models, hosted argv, loop and recursion Top) leave a value without
@@ -669,6 +991,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
     readcheck::MergeScope merging(node);
+    OvlAt ovlAt(node);
     std::optional<State> previous;
     NodeBS previousSupport;
     const auto& edges = objRoutes_->getInputs(node);
@@ -682,6 +1005,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     memoryDefinitionSupport_.erase(node);
     if (!Base::mergeStatesFromPredecessors(node))
         return false;
+    const double memoryStart = pre::spanClock();
     State& merged = ensureState(node);
     NodeBS pulled;
     // Decision B prototype (Reviewer #4574 part (a)): fields a reached source lacks (no value, no support, no walk
@@ -695,10 +1019,28 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     std::vector<std::uint32_t> boundIds;
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
+    Map<const IntraCFGEdge*, bool> armLive;
+    CensusAt censusAt(node);
+    const bool entry = SVFUtil::isa<FunEntryICFGNode>(node);
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
         const ICFGNode* source = sourceNode->getICFGNode();
+        // C: memory enters a callee only through its activating call site.
+        if (entry && source != node && SVFUtil::isa<CallICFGNode>(source) && !entryJoins(node, source))
+            continue;
+        // Overlays: a return site's routes from another function come from
+        // the callee exit its call ran (Room #2095 P2).
+        if (ovlOn() && source != node && source->getFun() && source->getFun() != node->getFun() &&
+                !SVFUtil::isa<FunEntryICFGNode>(node) &&
+                !(SVFUtil::isa<RetICFGNode>(node) && SVFUtil::isa<FunExitICFGNode>(source)))
+        {
+            SVFUtil::errs() << "AE_OVL: route from another function into node " << node->getId()
+                            << " from " << source->getId() << "\n";
+            std::abort();
+        }
+        if (source != node || previous)
+            preCensusRead(node, source, CensusRead::Route);
         const State* input =
             source == node ? (previous ? &*previous : nullptr)
             : (hasAbsState(source) ? &state(source) : nullptr);
@@ -715,8 +1057,50 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             if (decision == BranchMemory::Refined)
                 values = &*refined;
         }
-        const auto& support =
-            source == node ? previousSupport : memoryDefinitionSupport_[source];
+        // J1: a base that reached this node only by passing a branch counts
+        // only if one of the branch edges it passed is feasible there.
+        NodeBS dropped;
+        if (const auto* arrivals = objRoutes_->getArrivals(edge))
+        {
+            NodeBS live;
+            for (const auto& [passed, bases] : arrivals->passed)
+            {
+                NodeBS pending = bases;
+                pending.intersectWithComplement(arrivals->direct);
+                if (pending.empty())
+                    continue;
+                dropped |= pending;
+                auto known = armLive.find(passed);
+                if (known == armLive.end())
+                {
+                    preCensusRead(node, passed->getSrcNode(), CensusRead::Arm);
+                    known = armLive.emplace(passed, isArmLive(passed)).first;
+                }
+                if (known->second)
+                    live |= pending;
+            }
+            dropped.intersectWithComplement(live);
+        }
+        static const char* probeNode = std::getenv("AE_PROBE_MERGE");
+        if (probeNode && node->getId() == (NodeID)std::atoi(probeNode))
+        {
+            std::string bases, drops;
+            for (NodeID base : edge->getBases())
+                bases += std::to_string(base) + ",";
+            for (NodeID base : dropped)
+                drops += std::to_string(base) + ",";
+            SVFUtil::errs() << "AE_PROBE_MERGE node=" << node->getId() << " source=" << source->getId()
+                            << " live=" << hasAbsState(source) << " branch=" << (sourceNode->branch != nullptr)
+                            << " arrivals=" << (objRoutes_->getArrivals(edge) != nullptr)
+                            << " bases=" << bases << " dropped=" << drops << '\n';
+        }
+        static const NodeBS noSupport;
+        const auto sourceSupport = std::as_const(memoryDefinitionSupport_).find(source);
+        const NodeBS& support = source == node ? previousSupport
+                                : sourceSupport != memoryDefinitionSupport_.end() ? sourceSupport->second
+                                : noSupport;
+        // Other merges may read the same source's support (no shared cursor).
+        NodeBS::Reader supportReader(support);
         const bool sourceAllLive = values->lifetimes().isBottom();
         bool canImportFresh = merged.canImportFreshBoxFrom(*values);
         const bool reuseGuards = canImportFresh && values == input &&
@@ -730,8 +1114,24 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             if (merged.importFreshBoxCoordinate(content, *values, guards, batch) && batch)
                 pendingBounds.set(content.id());
         };
+        // The type of each PAG object, cached per thread: the pre-scheduled
+        // runtime merges on several threads. Fields added during analysis
+        // get their own entries; field membership is still read live.
+        thread_local std::uint64_t coordinateOwner = 0;
+        thread_local std::vector<std::pair<const ObjVar*, Variable>> fieldCoordinates;
+        if (coordinateOwner != coordinateSerial_)
+        {
+            fieldCoordinates.clear();
+            coordinateOwner = coordinateSerial_;
+        }
         for (NodeID base : edge->getBases())
         {
+            if (dropped.test(base))
+                continue;
+            // No field-set key (E1): a field created by a concurrent task has
+            // no value and no definition at the source, which the DAG orders
+            // before this merge, so the loop below skips it. Batched and
+            // single imports copy the same bounds.
             const auto& fields = svfir->getAllFieldsObjVars(svfir->getBaseObject(base));
             if (traceLoad)
                 SVFUtil::errs() << "AE_WALK_ROUTE read=" << node->getId()
@@ -742,10 +1142,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             const bool batch = canImportFresh && fields.count() >= 16;
             for (NodeID id : fields)
             {
-                if (id >= fieldCoordinates_.size())
-                    fieldCoordinates_.resize(std::max<std::size_t>(id + std::size_t{1},
-                                                                    fieldCoordinates_.size() * 2));
-                auto& field = fieldCoordinates_[id];
+                if (id >= fieldCoordinates.size())
+                    fieldCoordinates.resize(std::max<std::size_t>(id + std::size_t{1},
+                                                                    fieldCoordinates.size() * 2));
+                auto& field = fieldCoordinates[id];
                 if (!field.first)
                 {
                     const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getSVFVar(id));
@@ -773,7 +1173,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 if (reuseGuards)
                 {
                     const auto guards = initialization.initialization(content);
-                    if (!guards.hasInitializedFacet() && !support.test(id))
+                    if (!guards.hasInitializedFacet() && !supportReader.test(id))
                     {
                         skip();
                         continue;
@@ -786,7 +1186,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     continue;
                 }
 
-                if (!input->hasValue(content) && !support.test(id))
+                if (!input->hasValue(content) && !supportReader.test(id))
                 {
                     skip();
                     continue;
@@ -839,13 +1239,60 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     if (absentTop && !merged.isBottom())
         for (NodeID id : pulled & skipped)
         {
-            const Variable content = memoryVariable(*fieldCoordinates_[id].first, merged);
+            // C: the coordinate cache is per thread and scoped to the loop above; look the field up again.
+            const auto* object = SVFUtil::cast<ObjVar>(svfir->getSVFVar(id));
+            const Variable content = memoryVariable(*object, merged);
             merged.addUninitializedNumericalAlternative(content);
             merged.addUninitializedAddressAlternative(content);
         }
+    // AE_PRE_SPAN: memory merges over 64 or more objects could be split by
+    // object (route b); their time is reported separately.
+    if (memoryStart > 0 && pulled.count() >= 64)
+        pre::addSplittable(pre::spanClock() - memoryStart);
     if (!pulled.empty())
         memoryDefinitionSupport_.insert_or_assign(node, std::move(pulled));
     return true;
 }
 
 } // namespace SVF
+
+void SVF::FullSparseAbstractInterpretation::ovlEnableTables()
+{
+    Base::ovlEnableTables();
+    memoryDefinitionSupport_.enableOverlay();
+}
+
+void SVF::FullSparseAbstractInterpretation::actTake(const ICFGNode* node, ActTables& out)
+{
+    Base::actTake(node, out);
+    const auto found = memoryDefinitionSupport_.find(node);
+    if (found != memoryDefinitionSupport_.end())
+    {
+        out.support.emplace(std::move(found->second));
+        memoryDefinitionSupport_.erase(node);
+    }
+}
+
+void SVF::FullSparseAbstractInterpretation::actPut(const ICFGNode* node, ActTables& in)
+{
+    Base::actPut(node, in);
+    if (in.support)
+        memoryDefinitionSupport_.insert_or_assign(node, std::move(*in.support));
+}
+
+void SVF::FullSparseAbstractInterpretation::preDigestNode(const ICFGNode* node,
+        std::vector<std::string>& lines) const
+{
+    Base::preDigestNode(node, lines);
+    const auto found = std::as_const(memoryDefinitionSupport_).find(node);
+    if (found == memoryDefinitionSupport_.end())
+        return;
+    std::vector<std::string> names;
+    for (NodeID id : found->second)
+        names.push_back(preObjectName(id));
+    std::sort(names.begin(), names.end());
+    std::string line = "M";
+    for (const std::string& name : names)
+        line += " " + name;
+    lines.push_back(line);
+}

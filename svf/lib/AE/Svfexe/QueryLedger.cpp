@@ -1,5 +1,6 @@
 //===- QueryLedger.cpp -- Per-query outcomes of the AE detectors ---------===//
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <mutex>
 #include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/SummaryCache.h"
 #include "Graphs/ICFG.h"
@@ -73,10 +74,20 @@ void recordLedgerEffect(Run&& run, char what, const ICFGNode* node, const SVFStm
 }
 }
 
+namespace
+{
+std::recursive_mutex& ledgerMutex()
+{
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+} // namespace
+
 void QueryLedger::visit(const ICFGNode* node, const SVFStmt* stmt, const char* kind)
 {
     if (!enabled() || !node)
         return;
+    std::lock_guard<std::recursive_mutex> lock(ledgerMutex());
     recordLedgerEffect([node, stmt, kind]
     {
         QueryLedger::instance().visit(node, stmt, kind);
@@ -99,6 +110,7 @@ void QueryLedger::alarm(const ICFGNode* node, const SVFStmt* stmt, const char* k
 {
     if (!enabled() || !node)
         return;
+    std::lock_guard<std::recursive_mutex> lock(ledgerMutex());
     recordLedgerEffect([node, stmt, kind]
     {
         QueryLedger::instance().alarm(node, stmt, kind);
@@ -128,6 +140,7 @@ void QueryLedger::markUnchecked(const ICFGNode* node, const SVFStmt* stmt, const
 {
     if (!enabled() || !node)
         return;
+    std::lock_guard<std::recursive_mutex> lock(ledgerMutex());
     recordLedgerEffect([node, stmt, kind]
     {
         QueryLedger::instance().markUnchecked(node, stmt, kind);

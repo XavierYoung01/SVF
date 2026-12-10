@@ -26,6 +26,7 @@
 //      Author: Xiao Cheng, Jiawei Wang, Mingxiu Wang
 //
 #pragma once
+#include <mutex>
 #include <optional>
 #include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/SummaryCache.h"
@@ -39,6 +40,27 @@
 
 namespace SVF
 {
+/// Bug reports and ledger alarms from tasks of the pre-scheduled runtime.
+inline std::recursive_mutex& detectorReportMutex()
+{
+    static std::recursive_mutex mutex;
+    return mutex;
+}
+
+/// The GEP-offset table is keyed by field object, which the task DAG does not
+/// order; under the pre-scheduled runtime every access holds this lock, and a
+/// value is copied out under it.
+struct GepOffsetLock
+{
+    std::unique_lock<std::recursive_mutex> lock;
+    GepOffsetLock()
+    {
+        static std::recursive_mutex mutex;
+        if (pre::inPhase())
+            lock = std::unique_lock<std::recursive_mutex>(mutex);
+    }
+};
+
 
 class AbstractInterpretation;
 
@@ -225,6 +247,7 @@ public:
      */
     void addToGepObjOffsetFromBase(const GepObjVar* obj, const Interval& offset)
     {
+        GepOffsetLock lock;
         const auto& offsets = std::as_const(gepObjOffsetFromBase);
         const auto old = offsets.find(obj);
         if (old != offsets.end() && old->second == offset)
@@ -233,7 +256,12 @@ public:
         gepOffsetRevision_ = static_cast<std::uint64_t>(gepOffsetRevision_) + 1;
     }
 
-    std::uint64_t gepOffsetRevision() const { return gepOffsetRevision_; }
+    std::uint64_t gepOffsetRevision() const
+    {
+        // Memo checks read the revision while other tasks add offsets.
+        GepOffsetLock lock;
+        return gepOffsetRevision_;
+    }
 
     /**
      * @brief Checks if a GEP object has an associated offset.
@@ -242,6 +270,7 @@ public:
      */
     bool hasGepObjOffsetFromBase(const GepObjVar* obj) const
     {
+        GepOffsetLock lock;
         return gepObjOffsetFromBase.find(obj) != gepObjOffsetFromBase.end();
     }
 
@@ -276,6 +305,7 @@ public:
     {
         if (observer_ || !reportFindings_)
             return;
+        std::lock_guard<std::recursive_mutex> reportLock(detectorReportMutex());
         // A summary-cache effect; the ledger alarm below is part of it.
         summary::Journal::effect([this, node, info, stmt]
         {
@@ -378,7 +408,6 @@ private:
                         const Interval& offset);
     AbstractInterpretation* analysis_ = nullptr;
     RangeObserver observer_;
-    std::vector<const GepObjVar*> gepTargets_;
     summary::JournaledMap<Map<const GepObjVar*, Interval>> gepObjOffsetFromBase{"gep-offsets", 25};
     summary::JournaledMap<Map<const GepObjVar*, u32_t>> gepOffsetGrowth{"gep-offset-growth", 25};
     summary::JournaledValue<std::uint64_t> gepOffsetRevision_{"gep-offset-revision", 0, 24};
@@ -424,6 +453,7 @@ public:
     {
         if (!reportFindings_)
             return;
+        std::lock_guard<std::recursive_mutex> reportLock(detectorReportMutex());
         summary::Journal::effect([this, node, stmt]
         {
             addBugToReporter(node, stmt);

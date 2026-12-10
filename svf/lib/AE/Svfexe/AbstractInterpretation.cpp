@@ -26,11 +26,13 @@
 //      Author: Xiao Cheng, Jiawei Wang
 //
 
+#include <mutex>
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/ReadCheck.h"
 #include <chrono>
 #include <cstring>
 #include "AE/Svfexe/RelationalOptions.h"
+#include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
 #include "Graphs/CallGraph.h"
@@ -53,6 +55,15 @@
 
 using namespace SVF;
 using namespace SVFUtil;
+namespace SVF { void aeLoopProfileActivation(const FunObjVar* fun); }
+namespace
+{
+std::mutex& componentMemoMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+} // namespace
 
 
 namespace
@@ -447,6 +458,11 @@ void AbstractInterpretation::analyse()
                         << " probe_checks=" << callrule::probeChecks << " probe_disagree=" << callrule::probeDisagree
                         << " probe_grew=" << callrule::probeGrew
                         << " rule_s=" << callrule::ruleSeconds << '\n';
+    // AE_LOOP_SKIP_ENTRIES (Reviewer #3477 item 2): the entry runs the loop-skip
+    // guard saw and the changes it counted; equal counts mean every run counted.
+    if (Options::LoopSkipRepeat() || Options::LoopSkipCheck())
+        SVFUtil::outs() << "AE_LOOP_SKIP_ENTRIES pass=" << label << " runs=" << entryRunsNoted_.load()
+                        << " changes=" << entryChanges_.load() << '\n';
     if (activationCounts())
     {
         for (const auto& [name, count] : activations())
@@ -466,7 +482,8 @@ void AbstractInterpretation::analyse()
             uncovered += check.uncovered;
             outcomes += check.outcomes;
             inventory += check.inventory;
-            if (!check.narrower && !check.uncovered && !check.outcomes && !check.inventory)
+            static const bool all = std::getenv("AE_MEMO_HEADS_ALL") != nullptr;
+            if (!all && !check.narrower && !check.uncovered && !check.outcomes && !check.inventory)
                 continue;
             SVFUtil::outs() << "AE_COMPONENT_MEMO_HEAD pass=" << label
                             << " head=" << head->getId() << " function=" << head->getFun()->getName()
@@ -749,6 +766,26 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     // handle Global ICFGNode of SVFModule
     handleGlobalNode();
     const ICFGNode* globalNode = icfg->getGlobalICFGNode();
+    if (pre::threads() > 0)
+    {
+        preparePreSchedule();
+        pre::beginPhase();
+    }
+    else if (preCountScatter() || cSameRules())
+        preparePreCycles(); // C: the unchanged-write skip applies at one thread too
+    preCensusPrepare();
+    {
+        std::vector<const FunObjVar*> roots;
+        FIFOWorkList<const FunObjVar*> copy = entryFunctions;
+        while (!copy.empty())
+            roots.push_back(copy.pop());
+        ovlPrepare(roots);
+        if (ovlOn() && pre::threads() > 1 && ComponentMemoCheckOption())
+        {
+            SVFUtil::errs() << "AE_OVL: the memo check runs at one thread (its journal and counts are shared)\n";
+            std::exit(2);
+        }
+    }
     while (!entryFunctions.empty())
     {
         const FunObjVar* entryFun = entryFunctions.pop();
@@ -776,10 +813,23 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         copyAbstractState(globalNode, funEntry);
         handleFunction(funEntry, nullptr);
     }
+    if (pre::threads() > 0)
+    {
+        pre::endPhase();
+        pre::printStats();
+        preReportKeys();
+    }
+    else if (preCountScatter())
+        preReportKeys();
+    preCensusReport();
+    actFinish();
+    ovlReport();
+    preDigest();
     SVFUtil::outs() << "AE_EXT_WRITE_FALLBACK unknown_target=" << externalWritesUnknownTarget_
                     << " all_cells=" << externalWritesToAllCells_
                     << " bytecopy=" << byteCopyUnknownTarget_
-                    << " alias_stores=" << externalAliasStores_ << '\n';
+                    << " alias_stores=" << externalAliasStores_
+                    << " alias_call_joins=" << externalAliasCallJoins_ << '\n';
     s1Report();
     reportUnroutedReads();
 }
@@ -1343,9 +1393,89 @@ bool AbstractInterpretation::recordBranchRefinement(
  */
 void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 {
-    TransferScope transfer(transferNode_, node);
+    OvlAt ovlAt(node);
+    struct TransferScope
+    {
+        const ICFGNode* saved;
+        explicit TransferScope(const ICFGNode* node) : saved(transferNode()) { transferNode() = node; }
+        ~TransferScope() { transferNode() = saved; }
+    } transferScope(node);
     if (readcheck::on())
         readcheck::transferStarts(node);
+    // Diagnostics (one thread): AE_TRACE_FIELD_BASE=<object id> names each node
+    // whose handling created a field of that base; AE_TRACE_NODE=<node id>
+    // logs every handling of that node, in order.
+    static const char* traceBaseText = std::getenv("AE_TRACE_FIELD_BASE");
+    static const char* traceNodeText = std::getenv("AE_TRACE_NODE");
+    struct FieldTrace
+    {
+        const BaseObjVar* base = nullptr;
+        const ICFGNode* node = nullptr;
+        std::size_t before = 0;
+        ~FieldTrace()
+        {
+            if (!base)
+                return;
+            const std::size_t after = PAG::getPAG()->getAllFieldsObjVars(base).count();
+            if (after != before)
+                std::fprintf(stderr, "AE_TRACE_FIELD base=%u fields=%zu->%zu at node %u %s\n", base->getId(), before,
+                             after, node->getId(), node->getFun() ? node->getFun()->getName().c_str() : "-");
+        }
+    } fieldTrace;
+    if (traceBaseText)
+    {
+        fieldTrace.base = svfir->getBaseObject(static_cast<NodeID>(std::strtoul(traceBaseText, nullptr, 10)));
+        fieldTrace.node = node;
+        fieldTrace.before = svfir->getAllFieldsObjVars(fieldTrace.base).count();
+    }
+    // AE_WATCH_INIT=<node>:<var> (diagnostic, one thread): names each handled
+    // node that changes whether <var> may be uninitialized at <node>.
+    static const char* watchText = std::getenv("AE_WATCH_INIT");
+    struct WatchInit
+    {
+        AbstractInterpretation* self = nullptr;
+        const ICFGNode* at = nullptr;
+        const ICFGNode* node = nullptr;
+        Variable variable{};
+        int before = 0;
+        int status() const
+        {
+            if (!self->hasAbsState(at))
+                return 0;
+            return self->state(at).numericalMayBeUninitialized(variable) ? 1 : 2;
+        }
+        ~WatchInit()
+        {
+            if (!self)
+                return;
+            const int after = status();
+            if (after != before)
+                std::fprintf(stderr, "AE_WATCH_INIT at=%u %d->%d by node %u kind=%d %s\n%s\n", at->getId(), before,
+                             after, node->getId(), (int)node->getNodeKind(),
+                             node->getFun() ? node->getFun()->getName().c_str() : "-", node->toString().c_str());
+        }
+    } watchInit;
+    if (watchText)
+    {
+        const char* colon = std::strchr(watchText, ':');
+        const auto* var = colon ? SVFUtil::dyn_cast<ValVar>(svfir->getGNode(
+                                      static_cast<NodeID>(std::strtoul(colon + 1, nullptr, 10)))) : nullptr;
+        if (var && adapter_.contains(*var))
+        {
+            watchInit.at = icfg->getICFGNode(static_cast<NodeID>(std::strtoul(watchText, nullptr, 10)));
+            watchInit.node = node;
+            watchInit.variable = adapter_.variable(*var);
+            watchInit.self = this;
+            watchInit.before = watchInit.status();
+        }
+    }
+    if (traceNodeText && node->getId() == std::strtoul(traceNodeText, nullptr, 10))
+    {
+        std::string context;
+        for (const CallICFGNode* call : callContext())
+            context += " " + std::to_string(call ? call->getId() : 0);
+        std::fprintf(stderr, "AE_TRACE_NODE %u ctx%s\n", node->getId(), context.c_str());
+    }
     // Check reachability: pre-state must have been propagated by predecessors
     bool isFunEntry = SVFUtil::isa<FunEntryICFGNode>(node);
     if (!hasAbsState(node))
@@ -1369,12 +1499,16 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
         }
     }
 
+    CensusAt censusAt(node);
     beginAbstractState(node);
+    preNoteNode(node);
+    preCensusComputed(node);
+    actHandled(node);
 
-    stat->getBlockTrace()++;
-    stat->getICFGNodeTrace()++;
+    __atomic_fetch_add(&stat->getBlockTrace(), 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&stat->getICFGNodeTrace(), 1, __ATOMIC_RELAXED);
     static const bool countVisits = std::getenv("AE_VISIT_COUNTS") != nullptr;
-    if (countVisits)
+    if (countVisits && !(pre::inPhase() && pre::threads() > 1)) // a plain map: one thread only
     {
         auto& entry = visitCounts().nodes[node];
         if (entry.n++ == 0)
@@ -1388,6 +1522,35 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     for (const SVFStmt* stmt : node->getSVFStmts())
         handleSVFStatement(stmt);
 
+    // AE_PROBE_FUN / AE_PROBE_OBJ (diagnostic): an object's content at the
+    // entry and call nodes of a function.
+    static const char* probeFun = std::getenv("AE_PROBE_FUN");
+    static const char* probeObj = std::getenv("AE_PROBE_OBJ");
+    if (probeFun && probeObj && node->getFun() && node->getFun()->getName() == probeFun &&
+            (SVFUtil::isa<CallICFGNode>(node) || SVFUtil::isa<FunEntryICFGNode>(node) ||
+             SVFUtil::isa<RetICFGNode>(node)))
+        if (const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(std::atoi(probeObj))))
+            SVFUtil::errs() << "AE_PROBE node=" << node->getId() << " kind="
+                            << (SVFUtil::isa<CallICFGNode>(node) ? "call" : SVFUtil::isa<RetICFGNode>(node) ? "ret" : "entry")
+                            << " site=" << (callContext().empty() || !callContext().back() ? -1L : (long)callContext().back()->getId())
+                            << " loc=" << node->getSourceLoc().substr(0, 60)
+                            << " content=" << getAddressSet(object, node).toString().substr(0, 60) << '\n';
+
+    // Overlays drop callee tables, so the reach-error query (ae.cpp reads the
+    // final call-node state otherwise) is recorded on every visit instead.
+    if (ovlOn() && RelationalOptions::ReachErrorQueries())
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+            if (const auto* callee = call->getCalledFunction())
+            {
+                const std::string& name = callee->getName();
+                if (name == "reach_error" || name == "__VERIFIER_error" || name == "__assert_fail")
+                {
+                    QueryLedger::instance().visit(call, nullptr, "assert");
+                    if (!getAbstractState(call).isBottom())
+                        QueryLedger::instance().alarm(call, nullptr, "assert");
+                }
+            }
+
     // Handle call sites
     if (const CallICFGNode* callNode = SVFUtil::dyn_cast<CallICFGNode>(node))
     {
@@ -1397,20 +1560,17 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
         utils->applyExternalAliasOutputs(retNode);
 
     // Run detectors
-    for (auto& detector : detectors)
-        detector->detect(node);
+    {
+        CensusDetector censusDetector;
+        for (auto& detector : detectors)
+            detector->detect(node);
+    }
 
     // Track this node as analyzed (for coverage statistics across all entry
     // points)
     allAnalyzedNodes.insert(node);
 }
 
-/**
- * Handle a function using worklist algorithm guided by WTO order.
- * All top-level WTO components are pushed into the worklist upfront,
- * so the traversal order is exactly the WTO order — each node is
- * visited once, and cycles are handled as whole components.
- */
 /// The nodes of a WTO component: its head, its nested cycles and their bodies.
 static void componentNodes(const ICFGWTOComp* comp, std::vector<const ICFGNode*>& nodes)
 {
@@ -1425,25 +1585,48 @@ static void componentNodes(const ICFGWTOComp* comp, std::vector<const ICFGNode*>
         componentNodes(child, nodes);
 }
 
+/**
+ * Handle a function using worklist algorithm guided by WTO order.
+ * All top-level WTO components are pushed into the worklist upfront,
+ * so the traversal order is exactly the WTO order — each node is
+ * visited once, and cycles are handled as whole components.
+ */
 void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller)
 {
-    activeCallContext_.push_back(caller);
+    callContext().push_back(caller);
+    OvlAt ovlAt(nullptr);
     const FunObjVar* fun = funEntry->getFun();
     if (activationCounts())
         ++activations()[fun->getName()];
+    // The call rule's epochs, snapshots and records are shared tables written
+    // without a lock (paper 2 runs with -ae-component-memo-call-rule=false).
+    if (ComponentMemoEnabled() && ComponentMemoCallRule() && !ComponentMemoSkipInternalCalls() &&
+            pre::inPhase() && pre::threads() > 1)
+    {
+        SVFUtil::errs() << "AE_PRE_THREADS: the memo call rule needs AE_PRE_THREADS=1 under the pre-scheduled runtime\n";
+        std::abort();
+    }
+    aeLoopProfileActivation(fun);
+    // Plain map: kept at one thread only, and read only with AE_C_SPLIT_LASTCTX=1
+    // (under C split hits on shared-slot callees are refused at every thread count).
+    if (entryCallerOnly() && pre::threads() <= 1 && !cSameRules())
+        lastActivationContext_[fun] = callContext();
+    CensusScope censusScope(fun, preCensusOn() && isRecursiveFun(fun), callContext());
+    ActScope actScope(*this, fun, funEntry, caller == nullptr,
+                      actEmptyOn() && isRecursiveFun(fun));
     if (summary::Journal::recording())
         summary::Journal::get().noteActivation(fun);
 
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
 
-    // Push all top-level WTO components into the worklist in WTO order
-    FIFOWorkList<const ICFGWTOComp*> worklist(it->second->getWTOComponents());
-
+    static const char* traceFun = std::getenv("AE_TRACE_FUN");
+    const bool tracing = traceFun && fun->getName() == traceFun;
     // The memo check's return slots (memoRetPhase): the cells at the return
     // sites of a recomputed component's calls before the recompute, by return
     // site, with the checked head; compared once the return site's own
-    // component has run (one thread).
+    // component has run (one thread; not under empty overlays, where C aligns
+    // the call phase itself).
     auto& retSlots = memoRetSlots_;
     const auto compareRetSlots = [&](const ICFGWTOComp* comp)
     {
@@ -1483,13 +1666,19 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             retSlots.erase(slot);
         }
     };
-
-    while (!worklist.empty())
+    const auto runComponent = [&](const ICFGWTOComp* comp)
     {
-        const ICFGWTOComp* comp = worklist.pop();
-
         bool inputInstalled = false;
         const bool covered = isInputCoveredByPreIteration(comp, inputInstalled);
+        if (tracing)
+        {
+            const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+            const ICFGNode* h = single ? single->getICFGNode()
+                                : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+            SVFUtil::errs() << "AE_TRACE_COMP fun=" << traceFun << " head=" << h->getId()
+                            << (covered ? " covered" : " ran") << " caller=" << (caller ? static_cast<long>(caller->getId()) : -1L)
+                            << " has_state=" << (abstractTrace_.count(h) ? 1 : 0) << '\n';
+        }
         const bool checking = covered && ComponentMemoCheckOption();
         if (!covered || checking)
         {
@@ -1498,10 +1687,13 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             const auto* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
             const ICFGNode* head = singleton ? singleton->getICFGNode()
                                    : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
-            // Return sites outside the component of its calls, with their
-            // cells before the recompute.
+            // Under empty overlays a hit would put back the memo run's tables:
+            // compare the recomputed states with those (Felix, memo-shadow-empty).
+            const auto expected = checking && actEmptyOn() ? actCheckSnapshot(comp) : ActCheckSnapshot{};
+            // AE_MEMO_RET_PHASE: the return sites outside the component of
+            // its calls, with their cells before the recompute.
             std::vector<const ICFGNode*> rets;
-            if (checking && memoRetPhase())
+            if (checking && memoRetPhase() && !actEmptyOn())
             {
                 std::vector<const ICFGNode*> own;
                 componentNodes(comp, own);
@@ -1528,7 +1720,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                                                     componentHasInternalCall(comp));
                 handleWTOComponent(comp, caller, inputInstalled);
             }
-            componentMemo_.lastContexts.insert_or_assign(head, activeCallContext_);
+            componentMemo_.lastContexts.insert_or_assign(head, callContext());
             if (head == funEntry && singleton)
                 noteEntryRun(fun, funEntry);
             if (ComponentMemoEnabled() && ComponentMemoCallRule() && !ComponentMemoSkipInternalCalls() &&
@@ -1536,11 +1728,17 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                 memoCallRuleRecord(comp, head);
             if (!retSlots.empty())
                 compareRetSlots(comp);
+            actRan(head);
+            ovlShadowRan(head);
             if (checking)
             {
                 auto& counts = componentMemoChecks_[head];
                 ++counts.hits;
                 bool stateChanged = false, stateGrew = false;
+                // Under overlays the journal's keys include nodes of callee
+                // activations already committed to records; the outcome comes
+                // from actCheckChanged below, so the per-table counts are skipped.
+                if (!ovlOn())
                 for (const auto& change : journal.changedCells())
                 {
                     const std::string name = change.table;
@@ -1591,6 +1789,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                         }
                     }
                 }
+                if (actEmptyOn())
+                    std::tie(stateChanged, stateGrew) = actCheckChanged(head, expected, counts.changedCells);
                 counts.narrower += stateChanged && !stateGrew;
                 counts.uncovered += stateGrew;
                 counts.outcomes += journal.outcomeChanged();
@@ -1599,9 +1799,35 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             }
         }
         else
+        {
+            actCovered(comp);
+            preCensusCovered(comp);
             componentCovered(comp);
+        }
+    };
+    if (pre::inPhase())
+    {
+        // The body's task DAG: each component after every earlier one whose
+        // read or write set meets its own.
+        const PreList& list = preList(fun);
+        const ComponentContext base = callContext();
+        const ActTask actTask = actTaskCapture();
+        pre::run(list.dag, [&](std::uint32_t index)
+        {
+            ActTaskScope task(actTask);
+            ContextScope scope(base);
+            KeyScope keys(list.keyReads[index], list.keyAdds[index]);
+            runComponent(list.comps[index]);
+        });
     }
-    activeCallContext_.pop_back();
+    else
+    {
+        // Push all top-level WTO components into the worklist in WTO order
+        FIFOWorkList<const ICFGWTOComp*> worklist(it->second->getWTOComponents());
+        while (!worklist.empty())
+            runComponent(worklist.pop());
+    }
+    callContext().pop_back();
 }
 
 std::optional<AbstractInterpretation::ComponentInput>
@@ -1675,13 +1901,16 @@ bool AbstractInterpretation::ComponentInput::coversRoutesLe(const ComponentInput
 
 bool AbstractInterpretation::componentMemoLe()
 {
-    return ComponentMemoLe();
+    // Decision A applies to the merged engine; C keeps its call-string memo (Room #4621: C modes have the skip off).
+    return ComponentMemoLe() && !entryCallerOnly();
 }
 
 summary::Cache::Key AbstractInterpretation::memoKey(const ICFGNode* head) const
 {
     static const summary::Cache::Context noContext;
-    return summary::Cache::Key{head, ComponentMemoLe() ? noContext : activeCallContext_};
+    // C: the per-task call string (callContext); decision A is off under C (componentMemoLe).
+    return summary::Cache::Key{head, componentMemoLe() ? noContext
+                                      : const_cast<AbstractInterpretation*>(this)->callContext()};
 }
 
 bool AbstractInterpretation::hasOutsideCalleeCaller(
@@ -1772,7 +2001,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     // record and the epochs are compared after every other test below.
     const bool callRule = ComponentMemoCallRule() && !ComponentMemoSkipInternalCalls() &&
                           componentHasInternalCall(comp);
-    const bool le = ComponentMemoLe();
+    const bool le = componentMemoLe();
     const bool exactInput = !le && ComponentMemoExactLoadInputs() &&
         std::any_of(visited.begin(), visited.end(), [](const ICFGNode* node)
     {
@@ -1798,6 +2027,9 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         MemoClock::time_point start;
         ~TotalTimer() { if (memoTimingOn) { memoTiming().total += memoSince(start); ++memoTiming().checks; } }
     } totalTimer{memoStart};
+    // Overlay heads keep their memo inputs in the activation frames (step 2):
+    // the previous activation from this call site supplies the input.
+    const bool overlayHead = ovlHead(head);
     auto input = probeComponentInput(head, exactInput);
     if (memoTimingOn)
         memoTiming().probe += memoSince(memoStart);
@@ -1805,8 +2037,11 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     {
         // A relational probe can reject a new pack input before returning
         // its Box input. The next execution supersedes the old Box key too.
-        if (exactInput)
+        if (exactInput && !overlayHead)
+        {
+            std::lock_guard<std::mutex> guard(componentMemoMutex());
             componentMemo_.inputs.erase(key);
+        }
         return false;
     }
 
@@ -1820,11 +2055,22 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     if (le && componentHasInternalCall(comp))
         for (const ICFGNode* node : memoCallClosure(comp).nodes)
             inside.insert(node);
-    memoScalarInside_ = le ? &inside : nullptr;
+    // A member pointer: decision A runs at one thread only (it is off under C, refused above one thread).
+    if (le)
+        memoScalarInside_ = &inside;
     auto phase = MemoClock::now();
-    collectComponentScalarInputs(head, input->state);
+    CensusKey censusKey;
+    cKeyBegin(comp);
+    {
+        CensusAt censusAt(head);
+        collectComponentScalarInputs(head, input->state);
+    }
     for (const auto* node : body)
+    {
+        CensusAt censusAt(node);
         collectComponentScalarInputs(node, input->state);
+    }
+    cKeyInside_.clear();
     if (memoTimingOn)
     {
         memoTiming().scalars += memoSince(phase);
@@ -1835,7 +2081,8 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         for (const auto* node : le ? inside : visited)
             if (node != head)
                 collectComponentRouteInputs(node, le ? inside : visited, input->routes);
-    memoScalarInside_ = nullptr;
+    if (le)
+        memoScalarInside_ = nullptr;
     if (memoTimingOn)
     {
         memoTiming().routes += memoSince(phase);
@@ -1858,22 +2105,54 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         for (const auto& detector : detectors)
             if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
                 input->gepOffsetRevision = overflow->gepOffsetRevision();
-    const auto previous = std::as_const(componentMemo_.inputs).find(key);
+    // Root and recursive heads share the map; tasks of one DAG insert other
+    // heads' keys at once (a key's own entry is touched by one task at a time).
+    const ComponentInput* prior = nullptr;
+    if (overlayHead)
+        prior = ovlMemoPrev(head);
+    else
+    {
+        std::lock_guard<std::mutex> guard(componentMemoMutex());
+        const auto previous = std::as_const(componentMemo_.inputs).find(key);
+        prior = previous != componentMemo_.inputs.end() ? &previous->second : nullptr;
+    }
     const auto& lastContexts = std::as_const(componentMemo_.lastContexts);
-    // Decision A: lastContexts only says the stored outputs are still this component's last run
-    // (invalidate-returns erases it); no call-string, definedValues or memorySupport equality.
-    bool covered = previous != componentMemo_.inputs.end() &&
-            lastContexts.find(head) != lastContexts.end() &&
-            (le || (lastContexts.at(head) == activeCallContext_ &&
-                    input->hasDefinedValues == previous->second.hasDefinedValues &&
-                    input->definedValues == previous->second.definedValues &&
-                    input->memorySupport == previous->second.memorySupport)) &&
-            input->gepOffsetRevision == previous->second.gepOffsetRevision &&
-            input->layoutGeneration == previous->second.layoutGeneration &&
-            (exactInput ? input->state.isIdenticalTo(previous->second.state) :
-                          input->state.isSubsetOf(previous->second.state) == CheckResult::True) &&
-            (exactInput ? previous->second.routes == input->routes :
-             le ? previous->second.coversRoutesLe(*input) : previous->second.coversRoutes(*input));
+    // AE_NO_MEMO (experiment): never reuse a component run, so every check runs.
+    static const bool noMemo = std::getenv("AE_NO_MEMO") != nullptr;
+    // AE_NO_MEMO_HEADS=<id,id,...> (experiment): no hits for these component heads.
+    static const std::set<NodeID> noMemoHeads = []
+    {
+        std::set<NodeID> heads;
+        if (const char* text = std::getenv("AE_NO_MEMO_HEADS"))
+            for (const char* p = text; *p;)
+            {
+                char* end = nullptr;
+                const unsigned long id = std::strtoul(p, &end, 10);
+                if (end == p)
+                    break;
+                heads.insert(static_cast<NodeID>(id));
+                p = *end ? end + 1 : end;
+            }
+        return heads;
+    }();
+    // Decision A (-ae-component-memo-le, off under C): lastContexts only says the stored outputs are still this
+    // component's last run (invalidate-returns erases it); no call-string, definedValues or memorySupport equality.
+    // actHitUsable comes last: it refuses hits that put-back cannot serve
+    // under empty overlays, before any put-back or lastContexts write.
+    bool covered = !noMemo && !noMemoHeads.count(head->getId()) &&
+            prior != nullptr &&
+            (overlayHead ? ovlHitPossible(head)
+             : lastContexts.find(head) != lastContexts.end() && (le || lastContexts.at(head) == callContext())) &&
+            (le || (input->hasDefinedValues == prior->hasDefinedValues &&
+                    input->definedValues == prior->definedValues &&
+                    input->memorySupport == prior->memorySupport)) &&
+            input->gepOffsetRevision == prior->gepOffsetRevision &&
+            input->layoutGeneration == prior->layoutGeneration &&
+            (exactInput ? input->state.isIdenticalTo(prior->state) :
+                          input->state.isSubsetOf(prior->state) == CheckResult::True) &&
+            (exactInput ? prior->routes == input->routes :
+             le ? prior->coversRoutesLe(*input) : prior->coversRoutes(*input)) &&
+            !memoSharedCalleeMiss(comp, head) && actHitUsable(comp, head);
     // Rule (ii) after every other test, so it sees only hits the key allows;
     // a refusal runs the component as an ordinary miss.
     if (covered && callRule && memoCallRuleMiss(comp, head))
@@ -1883,12 +2162,46 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         memoTiming().compare += memoSince(phase);
         memoTiming().hits += covered;
     }
+    // AE_MEMO_COUNTER_MISSES (diagnostic, Reviewer #2990 item 1): probes that
+    // missed only because the global layout generation or GEP-offset
+    // revision moved since the prior run. Under threads these counters depend
+    // on other tasks' growth, so these misses are where timing decides.
+    // AE_MEMO_HEAD_HITS adds per-head hit and miss counts, so the hit sets of
+    // two runs (one thread in WTO order, 16 threads) can be compared head by
+    // head in both directions (Reviewer #3017).
+    static const bool counterMisses = std::getenv("AE_MEMO_COUNTER_MISSES") != nullptr ||
+                                      std::getenv("AE_MEMO_HEAD_HITS") != nullptr;
+    bool counterOnly = false;
+    if (counterMisses && !covered && prior != nullptr && !noMemo &&
+            (input->gepOffsetRevision != prior->gepOffsetRevision ||
+             input->layoutGeneration != prior->layoutGeneration) &&
+            input->hasDefinedValues == prior->hasDefinedValues &&
+            input->definedValues == prior->definedValues &&
+            input->memorySupport == prior->memorySupport &&
+            (exactInput ? input->state.isIdenticalTo(prior->state) :
+                          input->state.isSubsetOf(prior->state) == CheckResult::True) &&
+            (exactInput ? prior->routes == input->routes : prior->coversRoutes(*input)))
+    {
+        counterOnly = true;
+        memoCounterMiss(input->gepOffsetRevision != prior->gepOffsetRevision,
+                        input->layoutGeneration != prior->layoutGeneration);
+    }
+    if (counterMisses)
+        memoHeadProbe(head->getId(), covered, counterOnly);
     if (covered)
     {
         // Verification keeps the fresh output. Associate it with the input
         // that produced it, just as an ordinary miss does.
         if (ComponentMemoCheckOption())
-            componentMemo_.inputs.insert_or_assign(key, std::move(*input));
+        {
+            if (overlayHead)
+                ovlMemoStore(head, std::move(*input));
+            else
+            {
+                std::lock_guard<std::mutex> guard(componentMemoMutex());
+                componentMemo_.inputs.insert_or_assign(key, std::move(*input));
+            }
+        }
         return true;
     }
     if (mergedState)
@@ -1897,7 +2210,13 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                                                   input->memorySupport, input->hasDefinedValues});
         inputInstalled = true;
     }
-    componentMemo_.inputs.insert_or_assign(key, std::move(*input));
+    if (overlayHead)
+        ovlMemoStore(head, std::move(*input));
+    else
+    {
+        std::lock_guard<std::mutex> guard(componentMemoMutex());
+        componentMemo_.inputs.insert_or_assign(key, std::move(*input));
+    }
     return false;
 }
 
@@ -1986,6 +2305,17 @@ void AbstractInterpretation::noteEntryRun(const FunObjVar* fun, const ICFGNode* 
     const bool loopGuard = Options::LoopSkipRepeat() || Options::LoopSkipCheck();
     if (!rule && !loopGuard)
         return;
+    entryRunsNoted_.fetch_add(1, std::memory_order_relaxed);
+    // The pre-scheduled runtime (Boss #3481, Reviewer #3477 item 1): the entry
+    // snapshots and the rule's timer are shared tables, so every entry run
+    // counts as a change, with no snapshot. This only refuses more loop skips.
+    // The call rule is off there above one thread (handleFunction aborts).
+    // Under C the one-thread baseline uses the same rule (Boss #4174).
+    if ((pre::inPhase() || cSameRules()) && !rule)
+    {
+        entryChanges_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     const auto start = std::chrono::steady_clock::now();
     if (rule)
         ++callrule::entryRuns;
@@ -2222,6 +2552,7 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
 bool AbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
+    OvlAt ovlAt(node);
     readcheck::MergeScope merging(node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
@@ -2230,6 +2561,9 @@ bool AbstractInterpretation::mergeStatesFromPredecessors(
     for (const ICFGEdge* edge : node->getInEdges())
     {
         const ICFGNode* predecessor = edge->getSrcNode();
+        // C: other call sites are not read at all (overlays keep them elsewhere).
+        if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor))
+            continue;
         if (abstractTrace_.count(predecessor) == 0)
             continue;
 
@@ -2239,7 +2573,7 @@ bool AbstractInterpretation::mergeStatesFromPredecessors(
             shouldMerge = true;
         else if (SVFUtil::isa<CallCFGEdge>(edge))
         {
-            shouldMerge = true;
+            shouldMerge = entryJoins(node, predecessor);
         }
         else if (SVFUtil::isa<RetCFGEdge>(edge))
         {
@@ -2264,14 +2598,15 @@ bool AbstractInterpretation::mergeStatesFromPredecessors(
             continue;
 
         merged.joinWith(source);
-        defined |= definedValues_[predecessor];
+        if (const auto d = std::as_const(definedValues_).find(predecessor); d != definedValues_.end())
+            defined |= d->second;
         hasFeasiblePredecessor = true;
     }
 
     if (!hasFeasiblePredecessor)
         return false;
     abstractTrace_.insert_or_assign(node, std::move(merged));
-    definedValues_[node] = std::move(defined);
+    definedValues_.insert_or_assign(node, std::move(defined));
     return true;
 }
 
@@ -2444,16 +2779,43 @@ void AbstractInterpretation::updateStateOnCall(const CallPE* callPE)
     const SVFVar* res = callPE->getRes();
     SVF::Interval interval = SVF::Interval::bottom();
     SVF::AddressSet addresses = SVF::AddressSet::bottom();
+    // AE_WATCH_CALLPE=<formal id> (diagnostic, one thread): each transfer of
+    // that formal, with every joined site and whether it contributed.
+    static const long watchFormal = []
+    {
+        const char* text = std::getenv("AE_WATCH_CALLPE");
+        return text ? std::strtol(text, nullptr, 10) : -1L;
+    }();
+    const bool watch = watchFormal >= 0 && res->getId() == static_cast<NodeID>(watchFormal);
+    std::string sites;
     for (u32_t i = 0; i < callPE->getOpVarNum(); i++)
     {
         const ICFGNode* opICFGNode = callPE->getOpCallICFGNode(i);
-        if (hasAbsState(opICFGNode))
+        const bool joins = entryJoins(node, opICFGNode);
+        if (watch && joins)
         {
+            const auto* actual = SVFUtil::dyn_cast<ValVar>(callPE->getOpVar(i));
+            sites += " site=" + std::to_string(opICFGNode->getId()) + " has_state=" +
+                     std::to_string(hasAbsState(opICFGNode)) + " actual=" +
+                     std::to_string(callPE->getOpVar(i)->getId());
+            if (actual && hasAbsState(opICFGNode))
+                sites += " has_value=" + std::to_string(hasAbsValue(actual, opICFGNode));
+        }
+        if (joins && hasAbsState(opICFGNode))
+        {
+            CensusVia via(opICFGNode);
             interval.joinWith(getInterval(callPE->getOpVar(i), opICFGNode));
             addresses.joinWith(getAddressSet(callPE->getOpVar(i),
                                              opICFGNode));
-
         }
+    }
+    if (watch)
+    {
+        std::string context;
+        for (const CallICFGNode* call : callContext())
+            context += " " + std::to_string(call ? call->getId() : 0);
+        SVFUtil::errs() << "AE_WATCH_CALLPE formal=" << res->getId() << " ctx" << context << sites
+                        << " interval=" << interval.toString() << " addresses=" << addresses.toString() << '\n';
     }
     updateValue(res, interval, addresses, node);
 

@@ -231,6 +231,13 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     }
                     // Calculate access offset and check for potential overflow
                     Interval accessOffset = accessOffsetForObject(*this, object, gepOffset);
+                    static const long traceNode = std::getenv("AE_SIZE_TRACE_NODE") ? std::atol(std::getenv("AE_SIZE_TRACE_NODE")) : -1;
+                    if (traceNode >= 0 && (traceNode == 0 || static_cast<long>(node->getId()) == traceNode))
+                        SVFUtil::errs() << "AE_SIZE_TRACE node=" << node->getId() << " gep=" << gep->getEdgeID()
+                                        << " obj=" << objId << " base=" << svfir->getBaseObject(objId)->getId()
+                                        << " basename=" << svfir->getBaseObject(objId)->getName()
+                                        << " allocnode=" << (allocation ? static_cast<long>(allocation->getICFGNode()->getId()) : -1L)
+                                        << " size=[" << lower << "," << size << "] off=" << accessOffset.toString() << '\n';
                     if (std::getenv("AE_RELATIONAL_SIZE_DEBUG") && upperAtLeast(accessOffset, lower))
                         SVFUtil::errs() << "AE_SIZE_CAND gep=" << gep->getEdgeID() << " node=" << node->getId()
                                         << " alloc=" << (allocation ? 1 : 0) << " base=" << SVFUtil::isa<BaseObjVar>(object)
@@ -264,6 +271,13 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         addBugToReporter(stmt->getICFGNode(),
                         {Interval::closed(Rational(lower), Rational(size)), accessOffset}, stmt);
                     }
+                }
+                {
+                    static const long endNode = std::getenv("AE_SIZE_TRACE_NODE") ? std::atol(std::getenv("AE_SIZE_TRACE_NODE")) : -1;
+                    if (endNode >= 0 && (endNode == 0 || static_cast<long>(node->getId()) == endNode))
+                        SVFUtil::errs() << "AE_SIZE_TRACE_END node=" << node->getId() << " unknown=" << hasUnknownSizeTarget
+                                        << " bottom=" << objAddrs.isBottom() << " finite=" << objAddrs.isFinite()
+                                        << " ptr=" << gep->getRHSVar()->getId() << '\n';
                 }
                 if (observer_ && hasUnknownSizeTarget)
                     observer_({node, gep, gep->getRHSVar(), nullptr, nullptr, nullptr,
@@ -536,6 +550,12 @@ Interval BufOverflowDetector::getAccessOffset(SVF::NodeID objId, const SVF::GepS
  * @param objAddrs The addresses of the base objects.
  * @param offset The interval value of the offset.
  */
+namespace
+{
+// Scratch of updateGepObjOffsetFromBase, one per thread.
+thread_local std::vector<const GepObjVar*> tlsGepTargets;
+} // namespace
+
 void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         const SVF::AddressSet& gepAddrs,
         const SVF::AddressSet& objAddrs,
@@ -546,14 +566,15 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         return;
 
     auto& ae = analysis();
-    gepTargets_.clear();
+    tlsGepTargets.clear();
     for (const auto location : gepAddrs)
         if (const auto* object = ae.objectAt(location))
             if (const auto* target = SVFUtil::dyn_cast<GepObjVar>(object))
-                gepTargets_.push_back(target);
-    if (gepTargets_.empty())
+                tlsGepTargets.push_back(target);
+    if (tlsGepTargets.empty())
         return;
 
+    GepOffsetLock lock;
     if (RelationalOptions::JoinGepOffsets())
     {
         joinGepOffsets(node, objAddrs, offset);
@@ -571,7 +592,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
         {
             // Base sources overwrite every destination with the same offset.
             if (!assignedBaseOffset)
-                for (const auto* target : gepTargets_)
+                for (const auto* target : tlsGepTargets)
                     addToGepObjOffsetFromBase(target, offset);
             filled = true;
             assignedBaseOffset = true;
@@ -596,7 +617,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
                 // The first known GEP source seeds only unset destinations.
                 // Once they exist, subsequent GEP sources leave them alone.
                 const Interval combined = SVF::add(found->second, offset);
-                for (const auto* target : gepTargets_)
+                for (const auto* target : tlsGepTargets)
                     if (!hasGepObjOffsetFromBase(target))
                         addToGepObjOffsetFromBase(target, combined);
                 filled = true;
@@ -607,6 +628,7 @@ void BufOverflowDetector::updateGepObjOffsetFromBase(const ICFGNode* node,
 
 Interval BufOverflowDetector::getGepObjOffsetFromBase(const GepObjVar* obj) const
 {
+    GepOffsetLock lock;
     const auto offset = gepObjOffsetFromBase.find(obj);
     if (offset != gepObjOffsetFromBase.end())
         return offset->second;
@@ -651,7 +673,7 @@ void BufOverflowDetector::joinGepOffsets(const ICFGNode* node,
 
     // Read every source before writing any target. A summary slot can be
     // both an input and an output of the same GEP.
-    for (const auto* target : gepTargets_)
+    for (const auto* target : tlsGepTargets)
     {
         const auto contribution = contributions.find(target->getBaseObj());
         const Interval next = unknownSource || contribution == contributions.end()

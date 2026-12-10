@@ -36,6 +36,8 @@
 #ifndef SVF_AE_SUMMARY_CACHE_H
 #define SVF_AE_SUMMARY_CACHE_H
 
+#include "AE/Svfexe/PreRuntime.h"
+#include <shared_mutex>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +60,47 @@ class FunObjVar;
 
 namespace summary
 {
+
+/// Structure locks of the journaled tables, taken only while the
+/// pre-scheduled runtime runs (PreRuntime.h).
+struct PreShared
+{
+    std::shared_mutex* mutex = nullptr;
+    explicit PreShared(std::shared_mutex& m, bool enabled = true)
+    {
+        if (enabled && pre::inPhase())
+        {
+            mutex = &m;
+            m.lock_shared();
+        }
+    }
+    ~PreShared()
+    {
+        if (mutex)
+            mutex->unlock_shared();
+    }
+    PreShared(const PreShared&) = delete;
+    PreShared& operator=(const PreShared&) = delete;
+};
+struct PreUnique
+{
+    std::shared_mutex* mutex = nullptr;
+    explicit PreUnique(std::shared_mutex& m, bool enabled = true)
+    {
+        if (enabled && pre::inPhase())
+        {
+            mutex = &m;
+            m.lock();
+        }
+    }
+    ~PreUnique()
+    {
+        if (mutex)
+            mutex->unlock();
+    }
+    PreUnique(const PreUnique&) = delete;
+    PreUnique& operator=(const PreUnique&) = delete;
+};
 
 class TableBase;
 class PartBase;
@@ -364,6 +407,18 @@ template <typename Map>
 struct LogHash<Map, std::void_t<typename Map::hasher>>
 {
     using type = typename Map::hasher;
+};
+
+/// Tables with one slot per node (NodeSlots.h) need no structure lock under
+/// the pre-scheduled runtime: tasks on disjoint nodes touch disjoint slots.
+template <typename Base, typename = void>
+struct NodeSlotted : std::false_type
+{
+};
+template <typename Base>
+struct NodeSlotted<Base, std::void_t<decltype(std::declval<Base&>().reserveNodes(std::size_t{}))>>
+    : std::true_type
+{
 };
 
 /// Journal bookkeeping for one table, keyed like the table. Derived supplies
@@ -674,62 +729,95 @@ public:
 
     explicit JournaledMap(const char* name, int priority = 50) : Core(name, priority) {}
 
+    /// Size a node-slot table before the parallel phase (no-op otherwise).
+    void reserveNodes(std::size_t count)
+    {
+        if constexpr (NodeSlotted<Base>::value)
+            map_.reserveNodes(count);
+    }
+    /// Keep overlay functions' nodes in activation frames (ovl::on).
+    void enableOverlay()
+    {
+        if constexpr (NodeSlotted<Base>::value)
+            map_.enableOverlay();
+    }
+
+    // Under the pre-scheduled runtime the schedule keeps tasks on disjoint
+    // keys; the lock covers only the table's structure (lookups shared,
+    // insertions and erasures exclusive). Values are reached outside it.
     const_iterator find(const key_type& key) const
     {
         this->noteRead(key);
+        PreShared lock(parMutex_, kLocked);
         return map_.find(key);
     }
     iterator find(const key_type& key)
     {
         this->noteTouch(key);
+        PreShared lock(parMutex_, kLocked);
         return map_.find(key);
     }
     std::size_t count(const key_type& key) const
     {
         this->noteRead(key);
+        PreShared lock(parMutex_, kLocked);
         return map_.count(key);
     }
     const mapped_type& at(const key_type& key) const
     {
         this->noteRead(key);
+        PreShared lock(parMutex_, kLocked);
         return map_.at(key);
     }
     mapped_type& at(const key_type& key)
     {
         this->noteTouch(key);
+        PreShared lock(parMutex_, kLocked);
         return map_.at(key);
     }
     mapped_type& operator[](const key_type& key)
     {
         this->noteTouch(key);
+        {
+            PreShared lock(parMutex_, kLocked);
+            const auto found = map_.find(key);
+            if (found != map_.end())
+                return found->second;
+        }
+        PreUnique lock(parMutex_, kLocked);
         return map_[key];
     }
     template <typename M>
     std::pair<iterator, bool> insert_or_assign(const key_type& key, M&& value)
     {
         this->noteWrite(key);
+        PreUnique lock(parMutex_, kLocked);
         return map_.insert_or_assign(key, std::forward<M>(value));
     }
     template <typename... Args>
     std::pair<iterator, bool> try_emplace(const key_type& key, Args&&... args)
     {
         this->noteTouch(key);
+        PreUnique lock(parMutex_, kLocked);
         return map_.try_emplace(key, std::forward<Args>(args)...);
     }
     template <typename... Args>
     std::pair<iterator, bool> emplace(const key_type& key, Args&&... args)
     {
         this->noteTouch(key);
+        PreUnique lock(parMutex_, kLocked);
         return map_.emplace(key, std::forward<Args>(args)...);
     }
     std::size_t erase(const key_type& key)
     {
         this->noteTouch(key);
+        PreUnique lock(parMutex_, kLocked);
         return map_.erase(key);
     }
     iterator erase(iterator position)
     {
         this->noteTouch(position->first);
+        PreUnique lock(parMutex_, kLocked);
         return map_.erase(position);
     }
     iterator end()
@@ -797,7 +885,9 @@ private:
             map_.erase(key);
     }
 
+    static constexpr bool kLocked = !NodeSlotted<Base>::value;
     Base map_;
+    mutable std::shared_mutex parMutex_;
 };
 
 /// A journaled set; each element's membership is a cell.
@@ -819,24 +909,34 @@ public:
 
     explicit JournaledSet(const char* name, int priority = 50) : Core(name, priority) {}
 
+    void reserveNodes(std::size_t count)
+    {
+        if constexpr (NodeSlotted<Base>::value)
+            set_.reserveNodes(count);
+    }
+
     std::size_t count(const key_type& key) const
     {
         this->noteRead(key);
+        PreShared lock(parMutex_, kLocked);
         return set_.count(key);
     }
     const_iterator find(const key_type& key) const
     {
         this->noteRead(key);
+        PreShared lock(parMutex_, kLocked);
         return set_.find(key);
     }
     std::pair<iterator, bool> insert(const key_type& key)
     {
         this->noteTouch(key);
+        PreUnique lock(parMutex_, kLocked);
         return set_.insert(key);
     }
     std::size_t erase(const key_type& key)
     {
         this->noteTouch(key);
+        PreUnique lock(parMutex_, kLocked);
         return set_.erase(key);
     }
     const_iterator end() const
@@ -893,7 +993,9 @@ private:
             set_.erase(key);
     }
 
+    static constexpr bool kLocked = !NodeSlotted<Base>::value;
     Base set_;
+    mutable std::shared_mutex parMutex_;
 };
 
 /// A journaled scalar (one cell).

@@ -29,6 +29,7 @@
 // SVFG-backed overrides live in SparseAbstractInterpretation.cpp.
 //
 
+#include <shared_mutex>
 #include "AE/Svfexe/AbstractInterpretation.h"
 
 #include "Graphs/PAG.h"
@@ -354,6 +355,7 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
             const ObjVar* base = object;
             if (isFreedMemory(location, node))
                 base = SVFUtil::cast<ObjVar>(svfir->getGNode(svfir->getBlackHoleNode()));
+            preCheckAdd(svfir->getBaseObject(base->getId())->getId());
             const NodeID field = svfir->getGepObjVar(base->getId(), index);
             result.insert(locationOf(SVFUtil::cast<ObjVar>(svfir->getGNode(field))));
         }
@@ -404,7 +406,7 @@ AbstractInterpretation::getAllocaInstByteSize(const AddrStmt* address)
     };
     for (const SVFVar* value : address->getArrSize())
     {
-        const SVF::Interval size = getInterval(value, node);
+        SVF::Interval size = getInterval(value, node);
         const u64_t lb = size.isBottom() ? 0 : static_cast<u64_t>(std::clamp<s64_t>(
                 finiteEndpoint(size.lower(), 0), 0, Options::MaxFieldLimit()));
         const u64_t ub = size.isBottom() ? Options::MaxFieldLimit() :
@@ -627,7 +629,9 @@ void AbstractInterpretation::copyAbstractState(const ICFGNode* source,
         const ICFGNode* destination)
 {
     abstractTrace_.insert_or_assign(destination, state(source));
-    definedValues_[destination] = definedValues_[source];
+    const auto defined = std::as_const(definedValues_).find(source);
+    definedValues_.insert_or_assign(destination,
+                                    defined == definedValues_.end() ? NodeBS() : defined->second);
 }
 
 std::unique_ptr<SVF::AbstractDomain> AbstractInterpretation::
@@ -719,8 +723,11 @@ bool AbstractInterpretation::needsWalkValue(const ObjVar& object, const State& s
     if (!marker)
         return false;
     const auto content = memoryVariable(object, state);
+    // States share markers copy-on-write, and other threads read the same
+    // set: test it with a private cursor (TSan 92562).
     return content.id() == svfir->getBlackHoleNode() ||
-           !marker->represented.test(object.getId()) || !state.hasValue(content);
+           !SparseBitVector<>::Reader(marker->represented).test(object.getId()) ||
+           !state.hasValue(content);
 }
 
 void AbstractInterpretation::representWalkValue(const ObjVar& object, State& state) const
@@ -842,6 +849,38 @@ SVF::Interval AbstractInterpretation::getInterval(const ValVar* var,
     return result;
 }
 
+/// A read of a value that its definition node does not hold installs the
+/// default (Top, or the black hole for a pointer) there once. Under the
+/// pre-scheduled runtime the reader may not own that node, so the fill runs
+/// exclusively; it is idempotent, so the order of fills does not matter.
+void AbstractInterpretation::fillUndefinedValue(const ValVar* var, const SVF::Variable& variable,
+        const ICFGNode* node)
+{
+    const auto missing = [&]
+    {
+        const auto found = std::as_const(abstractTrace_).find(node);
+        if (found != abstractTrace_.end() && found->second.hasValue(variable))
+            return false;
+        const auto defined = std::as_const(definedValues_).find(node);
+        return defined == definedValues_.end() || !defined->second.testShared(var->getId());
+    };
+    if (!missing())
+        return;
+    const auto fill = [&]
+    {
+        if (!missing())
+            return;
+        assignValue(ensureState(node), variable,
+                    var->isPointer() ? SVF::Interval::bottom() : SVF::Interval::top(),
+                    var->isPointer() ? blackHoleAddressSet() : SVF::AddressSet::bottom());
+        definedValues_[node].set(var->getId());
+    };
+    if (pre::inPhase())
+        pre::exclusive(fill);
+    else
+        fill();
+}
+
 SVF::Interval AbstractInterpretation::getDefinedInterval(const ValVar* var,
         const ICFGNode* node)
 {
@@ -856,15 +895,9 @@ SVF::Interval AbstractInterpretation::getDefinedInterval(const ValVar* var,
     if (!adapter_.contains(*var))
         return SVF::Interval::top();
 
-    State& denseState = ensureState(node);
     const SVF::Variable variable = adapter_.variable(*var);
-    if (!denseState.hasValue(variable) && !definedValues_[node].test(var->getId()))
-    {
-        assignValue(denseState, variable,
-                    var->isPointer() ? SVF::Interval::bottom() : SVF::Interval::top(),
-                    var->isPointer() ? blackHoleAddressSet() : SVF::AddressSet::bottom());
-        definedValues_[node].set(var->getId());
-    }
+    fillUndefinedValue(var, variable, node);
+    State& denseState = ensureState(node);
     // Global initializers can refer to a function/global before its AddrStmt.
     // This is an unresolved symbolic value, not an uninitialized memory load.
     if ((SVFUtil::isa<FunValVar>(var) || SVFUtil::isa<GlobalValVar>(var)) &&
@@ -873,13 +906,22 @@ SVF::Interval AbstractInterpretation::getDefinedInterval(const ValVar* var,
     return denseState.interval(variable);
 }
 
+const ICFGNode*& AbstractInterpretation::transferNode()
+{
+    static thread_local const ICFGNode* node = nullptr;
+    return node;
+}
+
 bool AbstractInterpretation::observeUnroutedRead(const ObjVar& object, bool addressFacet,
         const ICFGNode* node, const State& box)
 {
     if (!lacksMemoryRoute(object, node, box))
         return false;
     auto& reads = addressFacet ? unroutedPointerReads_ : unroutedIntegerReads_;
-    reads.emplace(node->getId(), object.getId());
+    {
+        std::lock_guard<std::mutex> guard(readCensusMutex_);
+        reads.emplace(node->getId(), object.getId());
+    }
     return RelationalOptions::UnroutedLoads();
 }
 
@@ -895,7 +937,10 @@ bool AbstractInterpretation::observeExternalGlobalRead(const ObjVar& object, boo
     if (!externalGlobalObject(object))
         return false;
     auto& reads = addressFacet ? externalGlobalPointerReads_ : externalGlobalIntegerReads_;
-    reads.emplace(node->getId(), object.getId());
+    {
+        std::lock_guard<std::mutex> guard(readCensusMutex_);
+        reads.emplace(node->getId(), object.getId());
+    }
     return RelationalOptions::ExternalGlobals();
 }
 
@@ -1043,12 +1088,17 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
 {
     const bool reachable = hasAbsState(node);
     State& denseState = ensureState(node);
-    materializeWalkValue(*var, denseState);
-    const SVF::Variable content = memoryVariable(*var, denseState);
-    const Interval interval = denseState.interval(content);
+    // Another node's state is read on a copy: only its own transfer writes it.
+    std::optional<State> local;
+    if (node != transferNode() && needsWalkValue(*var, denseState))
+        local.emplace(denseState);
+    State& read = local ? *local : denseState;
+    materializeWalkValue(*var, read);
+    const SVF::Variable content = memoryVariable(*var, read);
+    const Interval interval = read.interval(content);
     // Decision B prototype (Reviewer #4674 item 5): model and detector reads resolve a maybe-uninitialized cell as
     // loadValue does, to the type's full value.
-    if (RelationalOptions::AbsentTop() && reachable && denseState.numericalMayBeUninitialized(content))
+    if (RelationalOptions::AbsentTop() && reachable && read.numericalMayBeUninitialized(content))
     {
         Interval joined = interval;
         joined.joinWith(unroutedInterval(boxMemoryCellType(*var)));
@@ -1056,7 +1106,7 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
     }
     // Room #2709 U2: widen the requested facet whatever the declared type.
     if (reachable && interval.isBottom() &&
-            observeUnroutedRead(*var, false, node, denseState))
+            observeUnroutedRead(*var, false, node, read))
         return unroutedInterval(boxMemoryCellType(*var));
     // Room #2773: the library may have rewritten a declaration-only global.
     if (reachable && observeExternalGlobalRead(*var, false, node))
@@ -1090,15 +1140,9 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ValVar* var,
         return blackHoleAddressSet();
     if (!adapter_.contains(*var))
         return SVF::AddressSet::bottom();
-    State& denseState = ensureState(node);
     const SVF::Variable variable = adapter_.variable(*var);
-    if (!denseState.hasValue(variable) && !definedValues_[node].test(var->getId()))
-    {
-        assignValue(denseState, variable,
-                    var->isPointer() ? SVF::Interval::bottom() : SVF::Interval::top(),
-                    var->isPointer() ? blackHoleAddressSet() : SVF::AddressSet::bottom());
-        definedValues_[node].set(var->getId());
-    }
+    fillUndefinedValue(var, variable, node);
+    State& denseState = ensureState(node);
     return denseState.addressSet(variable);
 }
 
@@ -1107,11 +1151,15 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
 {
     const bool reachable = hasAbsState(node);
     State& denseState = ensureState(node);
-    materializeWalkValue(*var, denseState);
-    const SVF::Variable content = memoryVariable(*var, denseState);
-    SVF::AddressSet contents = denseState.addressSet(content);
+    std::optional<State> local;
+    if (node != transferNode() && needsWalkValue(*var, denseState))
+        local.emplace(denseState);
+    State& read = local ? *local : denseState;
+    materializeWalkValue(*var, read);
+    const SVF::Variable content = memoryVariable(*var, read);
+    SVF::AddressSet contents = read.addressSet(content);
     if (RelationalOptions::AbsentTop() && reachable &&
-            (static_cast<unsigned>(denseState.addressInitialization().value(content)) &
+            (static_cast<unsigned>(read.addressInitialization().value(content)) &
              static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
         return AddressSet::top();
     // A sparse route can start at a later write, and subobjects may use
@@ -1119,7 +1167,7 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     if (hostedArgvAllocation(var))
         contents.joinWith(hostedArgvStartupContents());
     if (reachable && contents.isBottom() &&
-            observeUnroutedRead(*var, true, node, denseState))
+            observeUnroutedRead(*var, true, node, read))
         return AddressSet::top();
     if (reachable && observeExternalGlobalRead(*var, true, node))
         return AddressSet::top();
@@ -1147,7 +1195,7 @@ bool AbstractInterpretation::hasAbsValue(const ValVar* var,
     const auto defined = definedValues_.find(node);
     return found != abstractTrace_.end() && adapter_.contains(*var) &&
            (found->second.hasValue(adapter_.variable(*var)) ||
-            (defined != definedValues_.end() && defined->second.test(var->getId())));
+            (defined != definedValues_.end() && defined->second.testShared(var->getId())));
 }
 
 bool AbstractInterpretation::hasAbsValue(const ObjVar* var,
@@ -1573,10 +1621,20 @@ void AbstractInterpretation::inferHeapCellTypes()
 AbstractInterpretation::StaticMemoryCell&
 AbstractInterpretation::staticMemoryCell(const ObjVar& object) const
 {
-    auto entry = staticMemoryCells_.find(&object);
-    if (entry != staticMemoryCells_.end())
+    // Filled lazily; under the pre-scheduled runtime a missing cell is added
+    // exclusively (pre::exclusive), so lookups need no lock.
+    if (auto entry = staticMemoryCells_.find(&object); entry != staticMemoryCells_.end())
         return entry->second;
+    StaticMemoryCell* created = nullptr;
+    pre::exclusive([&] { created = &createStaticMemoryCell(object); });
+    return *created;
+}
 
+AbstractInterpretation::StaticMemoryCell&
+AbstractInterpretation::createStaticMemoryCell(const ObjVar& object) const
+{
+    if (auto entry = staticMemoryCells_.find(&object); entry != staticMemoryCells_.end())
+        return entry->second;
     const BaseObjVar* base = svfir->getBaseObject(object.getId());
     const auto heap = heapCellTypes_.find(base->getId());
     const auto layout = heapRecordLayouts_.find(base->getId());
@@ -1611,12 +1669,21 @@ const SVFType* AbstractInterpretation::accessCellType(const ObjVar& object,
         const SVFType* access, u64_t alignment) const
 {
     auto& cell = staticMemoryCell(object);
+    // An aligned heap slot can use the inferred stored type.
+    const auto compute = [&]
+    {
+        return !cell.heapType ? cell.boxType :
+               (access && alignment >= access->getByteSize() &&
+                (!access->isPointerTy() || access == cell.heapType) ? cell.heapType : nullptr);
+    };
+    // The one-entry cache is shared by every task; under the runtime it is
+    // bypassed, and under C in every run, the one-thread baseline included
+    // (Boss #4180: a per-thread cache would cost more than compute()).
+    if (pre::inPhase() || cSameRules())
+        return compute();
     if (!cell.hasAccess || cell.access != access || cell.alignment != alignment)
     {
-        // An aligned heap slot can use the inferred stored type.
-        cell.accessType = !cell.heapType ? cell.boxType :
-            (access && alignment >= access->getByteSize() &&
-             (!access->isPointerTy() || access == cell.heapType) ? cell.heapType : nullptr);
+        cell.accessType = compute();
         cell.access = access;
         cell.alignment = alignment;
         cell.hasAccess = true;
@@ -1636,6 +1703,7 @@ NodeBS AbstractInterpretation::overlappingStoreCells(
     // storeValue marks the walk (S1 census); the relational pack-SSA setup
     // also calls this, before any walk runs.
     const BaseObjVar* base = staticMemoryCell(object).base;
+    preCheckRead(base->getId());
     NodeBS fields = svfir->getAllFieldsObjVars(base);
     fields.set(base->getId());
     fields.set(object.getId());
@@ -1797,6 +1865,7 @@ void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFG
     const bool boundedLayout = !base.isHeap() && !base.isFieldInsensitive() &&
                                fieldCount <= base.getMaxFieldOffsetLimit();
     State& state = ensureState(node);
+    preCheckRead(base.getId());
     s1Walk(&base, node, "zero");
     NodeBS fields = svfir->getAllFieldsObjVars(&base);
     fields.set(base.getId());
@@ -1883,11 +1952,15 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
     {
         // Points-to analysis can still name candidate bases when Box lost an
         // address facet. If it also has an unknown target, weaken all cells.
+        // Iterate: PointsTo::test moves a cursor shared with other readers.
         const auto& points = preAnalysis->getPointerAnalysis()->getPts(pointer->getId());
-        if (points.empty() || preAnalysis->getPointerAnalysis()->containBlackHoleNode(points))
+        const NodeID blackHole = svfir->getBlackHoleNode();
+        if (points.empty() || std::any_of(points.begin(), points.end(),
+                                          [&](NodeID id) { return id == blackHole; }))
         {
             if (std::getenv("AE_BOX_WIDTH_CENSUS"))
                 SVFUtil::errs() << "AE_BOX_WIDTH_UNRESOLVED copy " << node->getId() << '\n';
+            preCheckAll();
             s1WalkAll(node, "bytecopy-unknown");
             for (const auto& [location, content] : ensureState(node).memoryLayout().cells())
                 if (const auto* object = objectAt(location))
@@ -1909,6 +1982,7 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
     for (NodeID id : destinations)
     {
         const BaseObjVar* base = svfir->getBaseObject(id);
+        preCheckRead(base->getId());
         s1Walk(base, node, "bytecopy");
         cells |= svfir->getAllFieldsObjVars(base);
         cells.set(base->getId());
@@ -2234,11 +2308,15 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
         const AddressSet slots = getAddressSet(slot, call);
         if (slots.isFinite() && !slots.hasUnknownObject() && hasAbsState(call))
         {
+            const AddressSet interior = value;
             State& before = ensureState(call);
             for (Location location : slots)
                 if (const ObjVar* object = location.isNull() ? nullptr : objectAt(location))
                     if (before.memoryLayout().contains(adapter_.location(*object)))
                         value.joinWith(before.addressSet(memoryVariable(*object, before)));
+            // Census (Reviewer #3332): stores this join widens.
+            if (value != interior)
+                ++externalAliasCallJoins_;
         }
     }
     if (flags & ExternalArgWrite::MayBeNew)
@@ -2300,6 +2378,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             // slots. Update each representative that may alias the write.
             const bool exact = SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType);
             const auto* base = cellInfo.base;
+            preCheckRead(base->getId());
             if (RelationalOptions::WalkMarkers())
                 walkedBases.set(base->getId());
             s1Walk(base, node, "heap-alias");
@@ -2339,6 +2418,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         {
             // Both modeled IDs denote the first member of this allocation.
             const BaseObjVar* base = cellInfo.base;
+            preCheckRead(base->getId());
             s1Walk(base, node, "first-field");
             NodeBS aliases = svfir->getAllFieldsObjVars(base);
             aliases.set(base->getId());
@@ -2385,6 +2465,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             if (points.empty() || pta->containBlackHoleNode(points))
                 SVFUtil::errs() << "AE_BOX_WIDTH_UNRESOLVED store " << node->getId() << '\n';
         }
+        preCheckAll();
         s1WalkAll(node, "store-unknown");
         for (const auto& [location, content] :
                 denseState.memoryLayout().cells())

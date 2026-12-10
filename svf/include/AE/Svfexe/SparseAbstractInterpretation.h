@@ -28,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <utility>
 
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "Graphs/SparseObjGraph.h"
@@ -49,10 +50,38 @@ public:
 
 protected:
     const ICFGNode* getICFGNode(const ValVar* var) const;
+    SVF::Interval getInterval(const ValVar*, const ICFGNode*) override;
+    SVF::Interval getDefinedInterval(const ValVar*, const ICFGNode*) override;
+    SVF::AddressSet getAddressSet(const ValVar*, const ICFGNode*) override;
+    bool hasAbsValue(const ValVar*, const ICFGNode*) const override;
+    bool numericalValueMayBeUninitialized(const ValVar*, const ICFGNode*) const override;
+    void updateValue(const ValVar*, const SVF::Interval&, const SVF::AddressSet&, const ICFGNode*) override;
+    void addUninitializedNumericalAlternative(const ValVar*, const ICFGNode*) override;
+    using Base::getInterval;
+    using Base::getAddressSet;
+    using Base::hasAbsValue;
+    using Base::updateValue;
+    void copyAbstractState(const ICFGNode*, const ICFGNode*) override;
+    void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes) override;
+    void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads) override;
+    bool mergeStatesFromPredecessors(const ICFGNode*) override;
+    enum class BranchMemory { Infeasible, Refined, Unrefined };
+    BranchMemory refineBranchMemory(const IntraCFGEdge*, const State&, std::optional<State>&);
+    std::unique_ptr<SVF::AbstractDomain> cloneCycleHeadState(const ICFGCycleWTO*) override;
+    bool widenCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;
+    bool narrowCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;
+    virtual State propagatedState(const State& state) const;
+    std::set<SVF::Variable> scalarVariables(const State& state) const;
+    void forgetScalarValues(State& state) const;
+    void updateFlowState(const ICFGNode*, State state);
+    void collectComponentScalarInputs(const ICFGNode*, State&) override;
+    void scatterCycleValues(const State&, const ICFGNode*);
+    /// AE_READ_CHECK: report a read of var that the node's NodeScalarReads
+    /// list (the memo key's source) lacks.
     void readCheck(const ValVar* var, const ICFGNode* reader) const;
     /// The hosted argv allocation's argc while the hosted argv model is on.
     const SVFVar* hostedArgvArgc() const;
-    /// Branch edges a memory route into node starts from (sparse routes).
+    /// Branch edges a memory route into node starts from or passes (sparse routes).
     virtual void routeBranchEdges(const ICFGNode*, std::vector<const IntraCFGEdge*>&) const {}
     /// The hooks NodeScalarReads.h's forEachScalarRead takes.
     struct ReadHooks
@@ -69,30 +98,6 @@ protected:
         }
     };
     ReadHooks readHooks() const { return ReadHooks{*this}; }
-    SVF::Interval getInterval(const ValVar*, const ICFGNode*) override;
-    SVF::Interval getDefinedInterval(const ValVar*, const ICFGNode*) override;
-    SVF::AddressSet getAddressSet(const ValVar*, const ICFGNode*) override;
-    bool hasAbsValue(const ValVar*, const ICFGNode*) const override;
-    bool numericalValueMayBeUninitialized(const ValVar*, const ICFGNode*) const override;
-    void updateValue(const ValVar*, const SVF::Interval&, const SVF::AddressSet&, const ICFGNode*) override;
-    void addUninitializedNumericalAlternative(const ValVar*, const ICFGNode*) override;
-    using Base::getInterval;
-    using Base::getAddressSet;
-    using Base::hasAbsValue;
-    using Base::updateValue;
-    void copyAbstractState(const ICFGNode*, const ICFGNode*) override;
-    bool mergeStatesFromPredecessors(const ICFGNode*) override;
-    enum class BranchMemory { Infeasible, Refined, Unrefined };
-    BranchMemory refineBranchMemory(const IntraCFGEdge*, const State&, std::optional<State>&);
-    std::unique_ptr<SVF::AbstractDomain> cloneCycleHeadState(const ICFGCycleWTO*) override;
-    bool widenCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;
-    bool narrowCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;
-    virtual State propagatedState(const State& state) const;
-    std::set<SVF::Variable> scalarVariables(const State& state) const;
-    void forgetScalarValues(State& state) const;
-    void updateFlowState(const ICFGNode*, State state);
-    void collectComponentScalarInputs(const ICFGNode*, State&) override;
-    void scatterCycleValues(const State&, const ICFGNode*);
 
 private:
     Map<const ValVar*, std::vector<std::pair<const SVFBasicBlock*, bool>>> nullGuards_;
@@ -110,8 +115,10 @@ public:
     FullSparseAbstractInterpretation();
     ~FullSparseAbstractInterpretation() override;
 protected:
-    void routeBranchEdges(const ICFGNode* node, std::vector<const IntraCFGEdge*>& edges) const override;
     bool mergeStatesFromPredecessors(const ICFGNode* node) override;
+    /// -ae-sparse-routes (J1): whether a route leaving the passed edge's
+    /// branch on that edge would count, by the merge's own branch test.
+    bool isArmLive(const IntraCFGEdge* passed);
     std::optional<ComponentInput> probeComponentInput(const ICFGNode*, bool exact) override;
     void installComponentInput(const ICFGNode*, ComponentInput) override;
     bool entryOutputSame(const ICFGNode* entry) override;
@@ -122,9 +129,28 @@ protected:
                     const AddressSet& addresses, const ICFGNode* node,
                     const SVFType* accessType = nullptr, u64_t alignment = 0) override;
     void recordMemoryDefinition(const ObjVar& object, const ICFGNode* node) override;
+    void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes) override;
+    void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads) override;
+    void routeBranchEdges(const ICFGNode* node, std::vector<const IntraCFGEdge*>& edges) const override;
+    void preReserve(std::size_t slots) override
+    {
+        Base::preReserve(slots);
+        memoryDefinitionSupport_.reserveNodes(slots);
+    }
+    void preDigestNode(const ICFGNode* node, std::vector<std::string>& lines) const override;
+    void ovlEnableTables() override;
+    void actTake(const ICFGNode* node, ActTables& out) override;
+    void actPut(const ICFGNode* node, ActTables& in) override;
+    std::optional<NodeBS> actCheckSupport(const ICFGNode* node) const override
+    {
+        const auto found = std::as_const(memoryDefinitionSupport_).find(node);
+        if (found == memoryDefinitionSupport_.end())
+            return std::nullopt;
+        return found->second;
+    }
     bool lacksMemoryRoute(const ObjVar&, const ICFGNode*, const State&) const override;
     /// Memory-definition support per node (integrated reuse moves it aside).
-    using MemorySupport = summary::JournaledMap<Map<const ICFGNode*, NodeBS>>;
+    using MemorySupport = summary::JournaledMap<NodeSlotMap<ICFGNode, NodeBS>>;
     MemorySupport& memorySupport()
     {
         return memoryDefinitionSupport_;
@@ -135,9 +161,11 @@ private:
     MemorySupport memoryDefinitionSupport_{"memory-support", 30};
     /// The call rule's entry snapshots of the memory support (entryOutputSame).
     Map<const ICFGNode*, std::optional<NodeBS>> entrySupport_;
-    // Cache the type of an individual PAG object. Fields added during
-    // analysis get their own entries; field membership is still read live.
-    std::vector<std::pair<const ObjVar*, Variable>> fieldCoordinates_;
+    /// Owner of the per-thread field-coordinate cache in the sparse merge: a
+    /// serial number, so an analysis built at a freed one's address does not
+    /// inherit its cache (Reviewer #3469).
+    static std::uint64_t newCoordinateSerial();
+    std::uint64_t coordinateSerial_ = newCoordinateSerial();
 };
 
 } // namespace SVF

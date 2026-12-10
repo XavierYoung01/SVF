@@ -41,11 +41,15 @@
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "AE/Svfexe/SummaryCache.h"
+#include "AE/Svfexe/PreRuntime.h"
+#include "AE/Svfexe/NodeSlots.h"
 #include "Graphs/CallGraph.h"
 #include "Graphs/SCC.h"
 #include "Graphs/PAG.h"
 #include "Util/SVFBugReport.h"
 #include "Util/WorkList.h"
+#include <map>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -74,6 +78,11 @@ class AbstractInterpretation
 
 public:
     using State = SVF::BoxAddressDomain;
+    /// Overlays recorded the reach-error queries during the analysis.
+    bool ovlRecordsReachError() const
+    {
+        return ovlRan_;
+    }
 
     /*
      * For recursive test case
@@ -265,9 +274,10 @@ public:
     void weakenMemoryRange(const ValVar* pointer, const Interval& bytes, const ICFGNode* node);
     /// Weakly set to Top every object pointer may point to (external writes).
     void weakenExternalPointees(const ValVar* pointer, const ICFGNode* node);
-    std::size_t externalWritesToAllCells_ = 0;
-    std::size_t externalWritesUnknownTarget_ = 0;
-    std::size_t byteCopyUnknownTarget_ = 0;
+    // Counted by running tasks under the pre-scheduled runtime.
+    std::atomic<std::size_t> externalWritesToAllCells_{0};
+    std::atomic<std::size_t> externalWritesUnknownTarget_{0};
+    std::atomic<std::size_t> byteCopyUnknownTarget_{0};
     /// Weakly set to Top every object reachable from pointer (Andersen closure).
     void weakenReachableMemory(const ValVar* pointer, const ICFGNode* node);
     /// Weakly set to Top the objects the slots of pointer may point to
@@ -279,7 +289,9 @@ public:
     /// (strtol's endptr, strsep's *stringp), at the return node.
     void storeExternalAlias(const CallICFGNode* call, u32_t arg, s32_t source, s32_t flags,
                             const ICFGNode* node);
-    std::size_t externalAliasStores_ = 0;
+    std::atomic<std::size_t> externalAliasStores_{0};
+    /// Alias-output stores whose call-state join widened the stored value.
+    std::atomic<std::size_t> externalAliasCallJoins_{0};
     /// Weakly set to Top every cell of the global object with this name.
     void weakenGlobalObject(const std::string& name, const ICFGNode* node);
     /// Zero every fully covered scalar cell. A missing extent means calloc.
@@ -299,7 +311,7 @@ public:
     /// unresolved call): its machine type range for integers, else Top.
     SVF::Interval unknownInterval(const SVFVar* var) const;
 
-    const Set<const ICFGNode*>& getAnalyzedNodes() const
+    const NodeSlotSet<ICFGNode>& getAnalyzedNodes() const
     {
         return allAnalyzedNodes.raw();
     }
@@ -381,19 +393,6 @@ protected:
     bool isBackingLoadCurrent(const LoadStmt& load, const ObjVar& object,
                               const ICFGNode* branch);
     static const ValVar* nullComparisonOperand(const CmpStmt& cmp);
-    /// The node whose transfer or predecessor merge is running (AE_READ_CHECK).
-    const ICFGNode* transferNode() const
-    {
-        return transferNode_;
-    }
-    struct TransferScope
-    {
-        const ICFGNode*& slot;
-        const ICFGNode* saved;
-        TransferScope(const ICFGNode*& s, const ICFGNode* node) : slot(s), saved(s) { slot = node; }
-        ~TransferScope() { slot = saved; }
-    };
-    const ICFGNode* transferNode_ = nullptr;
     bool hasUnknownPointerAddress(const AddressSet& addresses) const;
     AddressSet refineNullComparison(AddressSet addresses, bool equal) const;
     void collectNullRefinement(const ValVar* operand, bool equal,
@@ -624,7 +623,7 @@ protected:
     const FunObjVar* getCallee(const CallICFGNode* callNode);
 
     /// All nodes ever analyzed (across all entry points)
-    summary::JournaledSet<Set<const ICFGNode*>> allAnalyzedNodes{"analyzed", 90};
+    summary::JournaledSet<NodeSlotSet<ICFGNode>> allAnalyzedNodes{"analyzed", 90};
 
     std::vector<std::unique_ptr<AEDetector>> detectors;
     const AddrStmt* hostedArgvAllocation(const ObjVar* object) const;
@@ -705,8 +704,14 @@ protected:
     bool recursiveLocalMustWritten(const ObjVar& object, const SVFVar* pointer, const ICFGNode* node) const;
     mutable Map<const FunObjVar*, Map<NodeID, NodeBS>> recursiveMustWritten_;
     mutable std::mutex recursiveMustWrittenMutex_;
+    /// The four read censuses are order-free sets filled from every thread.
+    std::mutex readCensusMutex_;
     bool needsWalkValue(const ObjVar& object, const State& state) const;
     void materializeWalkValue(const ObjVar& object, State& state) const;
+    /// The node whose transfer this thread runs (handleICFGNode). A read of
+    /// another node's state materializes a late field in a copy: other tasks
+    /// may read that state at the same time (Reviewer #2440 C3).
+    static const ICFGNode*& transferNode();
     void representWalkValue(const ObjVar& object, State& state) const;
     void recordWalk(State& state, const BaseObjVar& base, State::WalkEffect effect,
                     const NodeBS& fields, bool replaces = false) const;
@@ -738,6 +743,7 @@ protected:
         bool hasAccess = false;
     };
     StaticMemoryCell& staticMemoryCell(const ObjVar& object) const;
+    StaticMemoryCell& createStaticMemoryCell(const ObjVar& object) const;
     mutable Map<const ObjVar*, StaticMemoryCell> staticMemoryCells_;
     Map<NodeID, const SVFType*> heapCellTypes_;
     Map<NodeID, const SVFType*> heapRecordLayouts_;
@@ -745,13 +751,13 @@ protected:
     AddressSetStorage addressStorage_ = AddressSetStorage::OneWithSharedOverflow;
     bool equivalentValues(const State& left, const State& right) const;
 
-    summary::JournaledMap<Map<const ICFGNode*, State>, StateEqual> abstractTrace_{"trace", 60};
+    summary::JournaledMap<NodeSlotMap<ICFGNode, State>, StateEqual> abstractTrace_{"trace", 60};
     using ComponentContext = summary::Cache::Context;
     struct ComponentMemo
     {
         summary::JournaledMap<Map<summary::Cache::Key, ComponentInput>,
                 ComponentInputEqual> inputs{"memo-inputs", 40};
-        summary::JournaledMap<Map<const ICFGNode*, ComponentContext>> lastContexts{"memo-contexts", 10};
+        summary::JournaledMap<NodeSlotMap<ICFGNode, ComponentContext>> lastContexts{"memo-contexts", 10};
     } componentMemo_;
     struct ComponentMemoCheck
     {
@@ -780,14 +786,345 @@ protected:
     std::unordered_map<const ICFGNode*, MemoRetSlot> memoRetSlots_;
     std::size_t memoRetOverwritten_ = 0;
     ComponentContext activeCallContext_;
-    summary::JournaledMap<Map<const ICFGNode*, NodeBS>> definedValues_{"defined", 20};
+    /// The running task's call context under the pre-scheduled runtime,
+    /// else activeCallContext_.
+    ComponentContext& callContext();
+    /// Option C: each function's last activation context (sequential runs).
+    Map<const FunObjVar*, ComponentContext> lastActivationContext_;
+    /// Option C: the nodes of the component whose memo key is being collected.
+    /// A return site whose call is among them reads the callee output that the
+    /// component's own run produces, so its key leaves that output out.
+    /// Per thread: tasks collect different components' keys at once (step 4).
+    static thread_local Set<const ICFGNode*> cKeyInside_;
+    void cKeyBegin(const ICFGWTOComp* comp);
+    bool cKeySkipsCalleeOutput(const ICFGNode* node) const;
+    struct ContextScope
+    {
+        ComponentContext local;
+        ComponentContext* saved;
+        explicit ContextScope(const ComponentContext& base);
+        ~ContextScope();
+        ContextScope(const ContextScope&) = delete;
+        ContextScope& operator=(const ContextScope&) = delete;
+    };
+    /// Parallel C step 4: the activation a task belongs to (overlay chain,
+    /// activation stack), captured before its DAG runs. ActTaskScope installs
+    /// it on the running thread when that thread is in another activation (a
+    /// worker, or a thread helping another DAG while it waits).
+    struct ActTask
+    {
+        void* top = nullptr;
+        std::vector<std::uint64_t> stack;
+        std::uint32_t via = 0;
+        void* forced = nullptr;
+    };
+    static ActTask actTaskCapture();
+    struct ActTaskScope
+    {
+        ActTask saved;
+        bool installed = false;
+        explicit ActTaskScope(const ActTask& task);
+        ~ActTaskScope();
+        ActTaskScope(const ActTaskScope&) = delete;
+        ActTaskScope& operator=(const ActTaskScope&) = delete;
+    };
+
+    // Pre-scheduled runtime (parallel-dep-20261207, Room #1577): one task DAG
+    // per function body and per loop body, fixed before the fixpoint.
+    struct PreList
+    {
+        std::vector<const ICFGWTOComp*> comps;
+        pre::Dag dag;
+        // Field-set keys of each component (E1), for the runtime check.
+        std::vector<NodeBS> keyReads, keyAdds;
+    };
+    /// Field-set keys (Room #1688 E1). Field creation (GEP address
+    /// computation, string models) and field-set walks (stores, byte-copy and
+    /// zeroing models, the sparse merge, whole-layout walks on unknown
+    /// targets) of the same base run in list order. Keys follow the ICFG node
+    /// ids: ALL (whole-layout walks; every creator adds it), ANY (a creator
+    /// with unknown bases; every per-base walk reads it), then one per base.
+    /// Creations commute, so creators conflict only with walks.
+    virtual void preBaseKeys(const ICFGNode* node, NodeBS& reads, NodeBS& adds);
+    /// The running task's keys must cover each creation and walk; a miss is
+    /// counted (AE_PRE_KEYS) and means the run is not covered by the claim.
+    /// Set the read key of every base in bases (and ANY) in reads.
+    static void preAddBaseReads(const NodeBS& bases, NodeBS& reads);
+    static void preCheckAdd(NodeID baseId);
+    static void preCheckRead(NodeID baseId);
+    static void preCheckAll();
+    static void preReportKeys();
+    /// The node being handled on this thread (AE_PRE_KEYS_VERBOSE reports).
+    static void preNoteNode(const ICFGNode* node);
+    /// Whether node belongs to the cycle headed by head (nested cycles included).
+    bool preInCycle(const ICFGNode* head, const ICFGNode* node) const;
+    /// True when updateValue(var, interval, addresses, node) would change
+    /// nothing; it only reads, since other tasks may read node at the same time.
+    bool preValueUnchanged(const ValVar* var, const SVF::Interval& interval,
+                           const SVF::AddressSet& addresses, const ICFGNode* node) const;
+    /// A cycle head's write-back changed a value defined outside the cycle
+    /// (not ordered by the DAG; counted in AE_PRE_SCATTER).
+    static void preNoteOutsideWrite(bool changed);
+    /// AE_PRE_SCATTER_COUNT: count write-backs outside the cycle in a
+    /// sequential run as well (Room #1726).
+    static bool preCountScatter();
+    void preparePreCycles();
+    /// AE_ACT_CENSUS (Room #1751, #1754), sequential only: reads of a node
+    /// state or value that this activation of the function did not compute,
+    /// classified at the activation's end.
+    enum class CensusRead : std::uint8_t { Flow, Route, Arm, Value, Key };
+    /// AE_ACT_EMPTY (Room #1760, #1763), sequential prototype of empty
+    /// overlays: an activation starts without its function's node states.
+    /// States of nodes it does not reach stay with the latest activation that
+    /// reached them (moved aside, put back at the end of the analysis); a memo
+    /// hit puts back the states of the head's last run.
+    struct ActTables
+    {
+        std::optional<State> state;
+        std::optional<NodeBS> defined;
+        std::optional<NodeBS> support;
+        std::uint64_t producer = 0;
+    };
+    struct ActCheckState
+    {
+        std::optional<State> state;
+        const char* source;
+        /// The other node tables a hit puts back (actPut): the defined
+        /// values and, on the full-sparse engines, the memory-definition
+        /// support. Absent means empty.
+        std::optional<NodeBS> defined{};
+        std::optional<NodeBS> support{};
+    };
+    using ActCheckSnapshot = std::map<const ICFGNode*, ActCheckState>;
+    ActCheckSnapshot actCheckSnapshot(const ICFGWTOComp* comp) const;
+    /// Compares every table a hit puts back: trace states, defined values and
+    /// memory-definition support. `cells` receives per-table counts of
+    /// changed and grown cells (`<table>` and `<table>-grew`).
+    std::pair<bool, bool> actCheckChanged(const ICFGNode* head, const ActCheckSnapshot& expected,
+                                          std::map<std::string, std::size_t>& cells) const;
+    /// Counts a probe that missed only on the global layout generation or
+    /// GEP-offset revision (AE_MEMO_COUNTER_MISSES).
+    static void memoCounterMiss(bool gep, bool layout);
+    /// Per-head probe outcome (AE_MEMO_HEAD_HITS).
+    static void memoHeadProbe(NodeID head, bool hit, bool counterOnly);
+    /// The node's memory-definition support in the current tables (none on
+    /// engines without it).
+    virtual std::optional<NodeBS> actCheckSupport(const ICFGNode*) const
+    {
+        return std::nullopt;
+    }
+    static bool actEmptyOn();
+    virtual void actTake(const ICFGNode* node, ActTables& out);
+    virtual void actPut(const ICFGNode* node, ActTables& in);
+    /// Parallel C overlays (AE_OVL=1 with C; Room #2090): each activation of
+    /// a non-recursive, non-root function keeps its node tables in a frame.
+    static bool ovlOn();
+    /// The node belongs to a function whose activations use frames.
+    static bool ovlHead(const ICFGNode* node);
+    virtual void ovlEnableTables();
+    void ovlPrepare(const std::vector<const FunObjVar*>& roots);
+    /// Reads at a return site go to the callee activation its call ran.
+    struct OvlAt
+    {
+        NodeID saved;
+        explicit OvlAt(const ICFGNode* node);
+        ~OvlAt();
+        OvlAt(const OvlAt&) = delete;
+        OvlAt& operator=(const OvlAt&) = delete;
+    };
+    /// Under overlays: the previous activation from this call site (in this
+    /// caller activation) ran head in the same context.
+    bool ovlHitPossible(const ICFGNode* head) const;
+    void ovlShadowRan(const ICFGNode* head);
+    /// Step 2: memo inputs of overlay heads live in the activation frames.
+    struct OvlMemo
+    {
+        ComponentInput input;
+        std::uint64_t run = 0; // the activation whose run stored the input
+    };
+    /// The previous activation's memo input at head (an overlay head), or null.
+    const ComponentInput* ovlMemoPrev(const ICFGNode* head) const;
+    /// Store a run's memo input at head in the current activation's frame.
+    void ovlMemoStore(const ICFGNode* head, ComponentInput&& input);
+    /// Whether fun's nodes live in overlays (non-root, non-recursive).
+    bool ovlCallee(const FunObjVar* fun) const;
+    void ovlReport();
+    bool ovlRan_ = false;
+    struct ActScope
+    {
+        bool active;
+        void* frame = nullptr;
+        const ICFGNode* caller = nullptr;
+        AbstractInterpretation* engine = nullptr;
+        ActScope(AbstractInterpretation& engine, const FunObjVar* fun, const ICFGNode* entry,
+                 bool root, bool recursive);
+        ~ActScope();
+        ActScope(const ActScope&) = delete;
+        ActScope& operator=(const ActScope&) = delete;
+    };
+    static void actHandled(const ICFGNode* node);
+    static void actRan(const ICFGNode* head);
+    void actCovered(const ICFGWTOComp* comp);
+    void actCoveredOverlay(const ICFGWTOComp* comp, const ICFGNode* head, void* frame);
+    /// P1 (Room #1763, #1882): a hit is usable only if every node it would
+    /// put back holds the run the memo entry describes; otherwise it is a miss.
+    bool actHitUsable(const ICFGWTOComp* comp, const ICFGNode* head);
+    /// M4 (Room #1985, #1989): true if the component can reach, through calls,
+    /// a function whose entry also joins a call site outside that reach. The
+    /// memo key does not cover those call sites, so such a hit is refused
+    /// under empty overlays (AE_MEMO_SHARED_MISS=0 turns it off, =1 turns it
+    /// on without them).
+    bool memoSharedCalleeMiss(const ICFGWTOComp* comp, const ICFGNode* head);
+    /// C (Room #2002, #2005, #2010): under empty overlays with AE_ENTRY_CALLER=1,
+    /// a callee entry (CallPE, entry merge, entry routes) joins only the call
+    /// site that activates it. Recursive functions keep the join over all call
+    /// sites, since their entry needs the internal recursive call sites.
+    static bool entryCallerOnly();
+    /// Paper 2's C arm (AE_ENTRY_CALLER with AE_OVL): every run, the one-thread
+    /// baseline included, follows the rules of the parallel runs (Boss #4163,
+    /// #4174, #4180). AE_C_ASYM=1 restores the old one-thread rules (A/B).
+    static bool cSameRules();
+    bool entryJoins(const ICFGNode* entry, const ICFGNode* callSite);
+    /// Values a node writes at another node's table (a ret writes the call
+    /// result at its call node): the part of the W set outside the node.
+    static void actOutsideWrites(const ICFGNode* node,
+                                 std::vector<std::pair<const ValVar*, const ICFGNode*>>& out);
+    /// Put one value of a retired table back into the live table at `at`.
+    bool actPutValue(const ICFGNode* at, const ValVar* var, const ActTables& retired);
+    Map<const ICFGWTOComp*, std::vector<std::pair<const ValVar*, const ICFGNode*>>> actOutside_;
+    void actFinish();
+    Map<const ICFGNode*, ActTables> actRetired_;
+    Map<const FunObjVar*, std::vector<const ICFGNode*>> actNodes_;
+    /// Value reads made by the detectors.
+    struct CensusDetector
+    {
+        bool saved;
+        CensusDetector();
+        ~CensusDetector();
+        CensusDetector(const CensusDetector&) = delete;
+        CensusDetector& operator=(const CensusDetector&) = delete;
+    };
+    /// Value reads made while collecting a component-memo key.
+    struct CensusKey
+    {
+        bool saved;
+        CensusKey();
+        ~CensusKey();
+        CensusKey(const CensusKey&) = delete;
+        CensusKey& operator=(const CensusKey&) = delete;
+    };
+    static bool preCensusOn();
+    void preCensusPrepare();
+    void preCensusReport() const;
+    void preCensusRead(const ICFGNode* reader, const ICFGNode* source, CensusRead kind) const;
+    void preCensusValue(const ValVar* var, const ICFGNode* reader, const ICFGNode* source) const;
+    static void preCensusWrite(const ValVar* var, const ICFGNode* node);
+    static void preCensusCarry(const ICFGNode* node, const std::vector<NodeID>& vars);
+    static void preCensusComputed(const ICFGNode* node);
+    static void preCensusCovered(const ICFGWTOComp* comp);
+    struct CensusScope
+    {
+        bool active;
+        const ICFGNode* savedAt;
+        CensusScope(const FunObjVar* fun, bool recursive,
+                    const std::vector<const CallICFGNode*>& context);
+        ~CensusScope();
+        CensusScope(const CensusScope&) = delete;
+        CensusScope& operator=(const CensusScope&) = delete;
+    };
+    /// The call site whose actual parameter a CallPE reads (C1 census).
+    struct CensusVia
+    {
+        const ICFGNode* saved;
+        explicit CensusVia(const ICFGNode* site);
+        ~CensusVia();
+        CensusVia(const CensusVia&) = delete;
+        CensusVia& operator=(const CensusVia&) = delete;
+    };
+    /// The node whose merge or transfer is reading (restored on exit).
+    struct CensusAt
+    {
+        const ICFGNode* saved;
+        explicit CensusAt(const ICFGNode* node);
+        ~CensusAt();
+        CensusAt(const CensusAt&) = delete;
+        CensusAt& operator=(const CensusAt&) = delete;
+    };
+    /// AE_PRE_DIGEST (Reviewer E6): a hash of the final node states and
+    /// tables with field objects named by (base, offset), printed and, with
+    /// AE_PRE_DIGEST_FILE, written per node.
+    void preDigest();
+    /// Names of variables and nodes for the digest (before the phase under
+    /// overlays, since activations digest themselves at commit).
+    void preDigestNames();
+    /// The sorted digest lines of node in the tables visible now.
+    void preDigestLines(const ICFGNode* node, std::vector<std::string>& lines) const;
+    /// E6 under overlays (parallel C step 4): each activation digests its
+    /// function's nodes at commit, keyed by its full call string. A later
+    /// activation with the same call string replaces the earlier one; such
+    /// activations never run at once, so the last one is fixed by the schedule.
+    struct OvlDigestNode
+    {
+        std::string node;
+        std::uint64_t hash = 0;
+        std::string text;
+    };
+    bool ovlDigestOn_ = false;
+    std::vector<std::vector<const ICFGNode*>> ovlFunNodes_;
+    std::mutex ovlDigestMutex_;
+    std::map<std::string, std::vector<OvlDigestNode>> ovlDigest_;
+    std::map<std::string, std::uint64_t> ovlDigestCount_;
+    std::uint64_t ovlDigestActivations_ = 0;
+    void ovlDigestActivation(const void* frame);
+    /// Canonical name of a PAG object: field objects by (base, offset).
+    std::string preObjectName(NodeID id) const;
+    /// Canonical name of a PAG variable or ICFG node: its function and its
+    /// rank inside it, since SVF numbers linked library bodies in an order
+    /// that changes between processes.
+    std::string preVarName(NodeID id) const;
+    Map<NodeID, std::string> preVarNames_;
+    Map<NodeID, std::string> preNodeNames_;
+    /// Extra per-node lines of the digest (subclass tables).
+    virtual void preDigestNode(const ICFGNode* node, std::vector<std::string>& lines) const;
+    Map<const ICFGNode*, NodeBS> preCycleNodes_;
+    struct KeyScope
+    {
+        const NodeBS* savedReads;
+        const NodeBS* savedAdds;
+        KeyScope(const NodeBS& reads, const NodeBS& adds);
+        ~KeyScope();
+        KeyScope(const KeyScope&) = delete;
+        KeyScope& operator=(const KeyScope&) = delete;
+    };
+    /// Nodes a node's handling may read and write (ICFG node ids), the
+    /// callees it may activate excluded.
+    virtual void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes);
+    /// Parallel C step 3: under C a callee entry reads only its activating
+    /// call site. While set, preNodeSets leaves out an entry's reads of call
+    /// sites (call edges, CallPE actuals, routes from call nodes);
+    /// preEntrySiteReads adds those of one site, for the component holding it.
+    bool preEntryCallerSets_ = false;
+    virtual void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads);
+    /// Checks at node read the allocation size of every object with a
+    /// non-constant size that a pointer operand may reach (Room #1763).
+    void preAddAllocationSizeReads(const ICFGNode* node, NodeBS& reads);
+    Map<NodeID, NodeBS> preSizeReads_;
+    /// Size the node-slot tables for node ids below slots (before the phase).
+    virtual void preReserve(std::size_t slots);
+    void preparePreSchedule();
+    void fillUndefinedValue(const ValVar* var, const SVF::Variable& variable, const ICFGNode* node);
+    const PreList& preList(const void* owner) const;
+    Map<const void*, PreList> preLists_;
+    summary::JournaledMap<NodeSlotMap<ICFGNode, NodeBS>> definedValues_{"defined", 20};
 
     struct LoopAddressGrowth
     {
         std::map<SVF::Variable, u32_t> steps;
         size_t widened = 0;
     };
-    LoopAddressGrowth* loopAddressGrowth_ = nullptr;
+    // Per thread (parallel C step 4): each loop's handler sets it and widens on
+    // its own thread, while other threads handle other loops.
+    static thread_local LoopAddressGrowth* loopAddressGrowth_;
     /// Non-heap bases allocated with an element count other than the
     /// constant 1 (alloca T, %n): PAG folds every element onto T's fields,
     /// so one field stands for many cells and takes no strong update
@@ -808,6 +1145,8 @@ protected:
     /// the memo (noteEntryRun) and on summary replays.
     /// Atomic: paper 2's threaded runtime enters functions concurrently.
     std::atomic<std::uint64_t> entryChanges_{0};
+    /// Entry runs noteEntryRun saw (AE_LOOP_SKIP_ENTRIES, Reviewer #3477 item 2).
+    std::atomic<std::uint64_t> entryRunsNoted_{0};
     void widenGrowingAddresses(const State& previous, State& joined);
     bool shouldApplyNarrowing(const FunObjVar* fun);
 };

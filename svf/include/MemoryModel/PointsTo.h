@@ -70,6 +70,10 @@ public:
     /// Returns true if n is in this set.
     bool test(u32_t n) const;
 
+    /// Like test, without moving the SparseBitVector lookup cursor, so several
+    /// threads may test the same set at once.
+    bool testShared(u32_t n) const;
+
     /// Check if n is in set. If it is, returns false.
     /// Otherwise, inserts n and returns true.
     bool test_and_set(u32_t n);

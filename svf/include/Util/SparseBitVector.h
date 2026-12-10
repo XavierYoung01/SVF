@@ -750,6 +750,45 @@ public:
         return *this;
     }
 
+    /// A lookup cursor owned by the reader. test() moves CurrElementIter,
+    /// which is a data race when several threads read one set (the
+    /// pre-scheduled AE runtime); a Reader leaves the set untouched.
+    class Reader
+    {
+    public:
+        explicit Reader(const SparseBitVector& bits)
+            : elements_(&bits.Elements), current_(bits.Elements.begin()) {}
+        bool test(unsigned Idx)
+        {
+            if (elements_->empty())
+                return false;
+            const unsigned index = Idx / ElementSize;
+            if (current_ == elements_->end())
+                --current_;
+            if (current_->index() > index)
+            {
+                while (current_ != elements_->begin() && current_->index() > index)
+                    --current_;
+            }
+            else
+            {
+                while (current_ != elements_->end() && current_->index() < index)
+                    ++current_;
+            }
+            return current_ != elements_->end() && current_->index() == index &&
+                   current_->test(Idx % ElementSize);
+        }
+
+    private:
+        const ElementList* elements_;
+        ElementListConstIter current_;
+    };
+    /// test() for a set that other threads may read at the same time.
+    bool testShared(unsigned Idx) const
+    {
+        return Reader(*this).test(Idx);
+    }
+
     // Test, Reset, and Set a bit in the bitmap.
     bool test(unsigned Idx) const
     {
