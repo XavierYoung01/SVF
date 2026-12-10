@@ -136,6 +136,7 @@ SVF::Interval AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
         return SVF::Interval::singleton(
                    SVF::Rational(static_cast<s64_t>(gep->accumulateConstantOffset())));
 
+    const auto limit = static_cast<s64_t>(Options::MaxFieldLimit());
     SVF::Interval result = SVF::Interval::singleton(SVF::Rational());
     for (int index =
                 static_cast<int>(gep->getOffsetVarAndGepTypePairVec().size()) - 1;
@@ -155,10 +156,12 @@ SVF::Interval AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
             const auto value = gepIndexInterval(getInterval(variable, node), *variable,
                                                 gep->getAccessPath());
             // The interpreter uses field zero for an unavailable index.
+            // A pointer step keeps the sign of its index (Room #4796):
+            // p[i] with p = buf + 4 and i in [-2, -1] names buf[2..3].
             if (!value.isBottom())
             {
-                lower = finiteEndpoint(value.lower(), 0);
-                upper = finiteEndpoint(value.upper(), Options::MaxFieldLimit());
+                lower = finiteEndpoint(value.lower(), -limit);
+                upper = finiteEndpoint(value.upper(), limit);
             }
         }
 
@@ -166,8 +169,12 @@ SVF::Interval AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
         {
             const auto elements = gep->getAccessPath().getElementNum(
                                       gep->getAccessPath().gepSrcPointeeType());
-            lower = scaleGepIndex(lower, elements);
-            upper = scaleGepIndex(upper, elements);
+            const auto scale = [&](s64_t index)
+            {
+                return std::clamp<s64_t>(scaleGepIndex(index, elements), -limit, limit);
+            };
+            lower = scale(lower);
+            upper = scale(upper);
         }
         else if (type && Options::ModelArrays())
         {
@@ -189,8 +196,7 @@ SVF::Interval AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
         }
         result = SVF::add(result, finiteInterval(lower, upper));
     }
-    result.meetWith(
-        finiteInterval(0, static_cast<s64_t>(Options::MaxFieldLimit())));
+    result.meetWith(finiteInterval(-limit, limit));
     return result.isBottom() ? SVF::Interval::singleton(SVF::Rational()) : result;
 }
 
