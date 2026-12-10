@@ -36,6 +36,10 @@
 namespace SVF
 {
 bool aeGepOriginOn();
+bool aeUnknownCapped(const BaseObjVar* base);
+bool aeUnknownCapSummary(const ObjVar* object);
+long aeUnknownCap();
+NodeID aeCappedGepObjVar(PAG* pag, const ObjVar* object, APOffset index);
 void aeGepOriginNote(const char* cls, const BaseObjVar* root, const std::string& fun, const std::string& where);
 }
 #include "Graphs/PAG.h"
@@ -733,7 +737,7 @@ Location AbsExtAPI::getStringField(const ObjVar& object, u32_t index)
             offset >= base->getMaxFieldOffsetLimit() || offset >= Options::MaxFieldLimit())
         return Location::null();
     const u32_t nodes = aeGepOriginOn() ? svfir->getTotalNodeNum() : 0;
-    const NodeID field = svfir->getGepObjVar(object.getId(), index);
+    const NodeID field = aeCappedGepObjVar(svfir, &object, index);
     if (aeGepOriginOn() && svfir->getTotalNodeNum() != nodes)
         aeGepOriginNote("string-model", base, "", "");
     return ae->locationOf(SVFUtil::cast<ObjVar>(svfir->getSVFVar(field)));
@@ -857,6 +861,9 @@ Interval AbsExtAPI::getStrlen(const ValVar* var, const ICFGNode* node)
                 break;
             const Interval value = ae->getMemoryInterval(field, node);
             const bool zero = value.isZero();
+            // Room #4780: at the summary cell S_b only a definite zero bounds the length; otherwise stop.
+            if (!zero && aeUnknownCapSummary(ae->objectAt(field)))
+                break;
             const bool excludesZero = nonzeroPrefix && !value.isBottom() &&
                                       !value.contains(Rational(0));
             nonzeroPrefix = false;
@@ -992,7 +999,7 @@ void AbsExtAPI::handleStringCopy(const CallICFGNode* call,
                 continue;
             Interval stored = value;
             AddressSet addresses = AddressSet::bottom();
-            if (weak)
+            if (weak || aeUnknownCapSummary(ae->objectAt(field)))
             {
                 if (ae->hasMemoryValue(field, call))
                 {

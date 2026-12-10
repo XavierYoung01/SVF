@@ -53,6 +53,7 @@
 #include <utility>
 
 using namespace SVF;
+namespace SVF { void aeUnknownCapInit(PAG* pag); }
 using namespace SVFUtil;
 
 
@@ -511,6 +512,7 @@ void AbstractInterpretation::analyse()
     }
     if (ComponentMemoCheckOption() && memoRetPhase())
         summary::changedKeyRowsFlag() = true;
+    aeUnknownCapInit(svfir);
     analyzeFromAllProgEntries();
     if (ComponentMemoEnabled() && ComponentMemoCallRule())
         SVFUtil::outs() << "AE_MEMO_CALL_RULE pass=" << label << " candidates=" << callrule::candidates

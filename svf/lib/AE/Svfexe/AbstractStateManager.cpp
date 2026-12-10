@@ -149,6 +149,67 @@ const bool gepOriginOn = std::getenv("AE_GEP_ORIGIN") != nullptr;
 
 } // namespace
 
+/// Diagnostic (Room #4776): AE_UNKNOWN_CAP=N folds every field offset >= N of an object without a constant byte
+/// size into one summary cell at offset N. The summary takes only weak updates (canStrongStore, string copy).
+long aeUnknownCap()
+{
+    static const long cap = std::getenv("AE_UNKNOWN_CAP") ? std::atol(std::getenv("AE_UNKNOWN_CAP")) : -1;
+    return cap;
+}
+/// Static per-base criterion (Reviewer #4780): no constant byte size and no all-constant size operand.
+std::set<NodeID>& aeUnknownCapBases()
+{
+    static std::set<NodeID> bases;
+    return bases;
+}
+void aeUnknownCapInit(PAG* pag)
+{
+    static bool done = false;
+    if (done || aeUnknownCap() < 0)
+        return;
+    done = true;
+    for (const SVFStmt* statement : pag->getSVFStmtSet(SVFStmt::Addr))
+    {
+        const auto* address = SVFUtil::cast<AddrStmt>(statement);
+        const BaseObjVar* base = pag->getBaseObject(address->getRHSVarID());
+        if (!base || base->isConstantByteSize() || pag->isNullOrBlkObj(base->getId()))
+            continue;
+        bool constantOperand = !address->getArrSize().empty();
+        for (const SVFVar* size : address->getArrSize())
+            constantOperand = constantOperand && SVFUtil::isa<ConstIntValVar>(size);
+        if (constantOperand)
+            continue;
+        aeUnknownCapBases().insert(base->getId());
+    }
+    // S_b exists from the start, so walk markers (memset/calloc) cover it.
+    for (NodeID id : aeUnknownCapBases())
+        pag->getGepObjVar(id, aeUnknownCap());
+    fprintf(stderr, "AE_UNKNOWN_CAP N=%ld bases=%zu\n", aeUnknownCap(), aeUnknownCapBases().size());
+}
+bool aeUnknownCapped(const BaseObjVar* base)
+{
+    return aeUnknownCap() >= 0 && base && aeUnknownCapBases().count(base->getId());
+}
+bool aeUnknownCapSummary(const ObjVar* object)
+{
+    const auto* gep = object ? SVFUtil::dyn_cast<GepObjVar>(object) : nullptr;
+    return gep && gep->getConstantFieldIdx() == aeUnknownCap() &&
+           aeUnknownCapped(PAG::getPAG()->getBaseObject(object->getId()));
+}
+/// The field object for offset `index` from `object`, folded when capped.
+NodeID aeCappedGepObjVar(PAG* pag, const ObjVar* object, APOffset index)
+{
+    const BaseObjVar* root = pag->getBaseObject(object->getId());
+    if (aeUnknownCapped(root))
+    {
+        const auto* gep = SVFUtil::dyn_cast<GepObjVar>(object);
+        const APOffset total = (gep ? gep->getConstantFieldIdx() : 0) + index;
+        if (total >= aeUnknownCap())
+            return pag->getGepObjVar(root->getId(), aeUnknownCap());
+    }
+    return pag->getGepObjVar(object->getId(), index);
+}
+
 /// AE_GEP_ORIGIN for creators outside getGepObjAddrs (loop address growth, string models).
 bool aeGepOriginOn() { return gepOriginOn; }
 void aeGepOriginNote(const char* cls, const BaseObjVar* root, const std::string& fun, const std::string& where)
@@ -443,7 +504,7 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
             if (isFreedMemory(location, node))
                 base = SVFUtil::cast<ObjVar>(svfir->getGNode(svfir->getBlackHoleNode()));
             const u32_t before = gepOriginOn ? svfir->getTotalNodeNum() : 0;
-            const NodeID field = svfir->getGepObjVar(base->getId(), index);
+            const NodeID field = aeCappedGepObjVar(svfir, base, index);
             if (gepOriginOn && svfir->getTotalNodeNum() != before)
             {
                 GepOrigin& o = gepOrigin();
@@ -1584,7 +1645,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
 bool AbstractInterpretation::canStrongStore(
     const SVF::AddressSet& pointees, const ObjVar& object, const State& state)
 {
-    if (!pointees.isSingleton())
+    if (!pointees.isSingleton() || aeUnknownCapSummary(&object))
         return false;
     const BaseObjVar* base = staticMemoryCell(object).base;
     {

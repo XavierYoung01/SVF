@@ -47,6 +47,10 @@ using namespace SVFUtil;
 namespace SVF
 {
 bool aeGepOriginOn();
+bool aeUnknownCapped(const BaseObjVar* base);
+bool aeUnknownCapSummary(const ObjVar* object);
+long aeUnknownCap();
+NodeID aeCappedGepObjVar(PAG* pag, const ObjVar* object, APOffset index);
 void aeGepOriginNote(const char* cls, const BaseObjVar* root, const std::string& fun, const std::string& where);
 }
 
@@ -231,7 +235,9 @@ void AbstractInterpretation::widenGrowingAddresses(const State& previous, State&
             const auto fieldLimit = base->getMaxFieldOffsetLimit();
             if (fieldLimit == 0)
                 continue;
-            const auto lastField = std::min(fieldLimit - 1, Options::MaxFieldLimit());
+            auto lastField = std::min(fieldLimit - 1, Options::MaxFieldLimit());
+            if (aeUnknownCapped(base))
+                lastField = std::min<u64_t>(lastField, static_cast<u64_t>(aeUnknownCap()));
             for (u64_t field = 0; field <= lastField; ++field)
             {
                 const u32_t nodes = aeGepOriginOn() ? svfir->getTotalNodeNum() : 0;
