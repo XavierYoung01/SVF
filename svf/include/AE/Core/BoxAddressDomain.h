@@ -334,6 +334,8 @@ public:
         }
     };
     bool hasWalkMarkers() const { return bool(walkMarkers_); }
+    std::size_t walkMarkerCount() const { return walkMarkers_ ? walkMarkers_->size() : 0; }
+    std::size_t allocationSizeCount() const { return allocationSizes_ ? allocationSizes_->size() : 0; }
     const WalkMarker* walkMarker(std::uint32_t base) const;
     void observeWalk(std::uint32_t base, WalkEffect effect, WalkFields represented,
                      bool replaces);

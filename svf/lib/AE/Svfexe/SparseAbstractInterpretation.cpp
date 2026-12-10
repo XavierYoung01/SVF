@@ -1,3 +1,8 @@
+#include <map>
+#include <array>
+#include <cstdio>
+#include <unordered_map>
+#include <chrono>
 //===- SparseAbstractInterpretation.cpp -- Sparse Abstract Execution----//
 //
 //                     SVF: Static Value-Flow Analysis
@@ -312,8 +317,106 @@ SemiSparseAbstractInterpretation::BranchMemory SemiSparseAbstractInterpretation:
     return collectBranchRefinement(branch, *refined) ? BranchMemory::Refined : BranchMemory::Unrefined;
 }
 
+namespace
+{
+// Diagnostic (Room #4741): AE_MERGE_SHAPE=1 records, per merged node, the shape of the predecessor states the ICFG
+// merge copies and joins: numerical support variables, address entries, layout cells, walk markers, allocation sizes.
+struct MergeShape
+{
+    struct Row { unsigned long long merges = 0, preds = 0, num = 0, addr = 0, cells = 0, markers = 0, sizes = 0;
+                 double seconds = 0, refine = 0, join = 0, scan = 0, self = 0, routes = 0, routeRefine = 0, full = 0;
+                 std::string fun, loc; };
+    std::unordered_map<NodeID, Row> rows;
+    ~MergeShape()
+    {
+        std::vector<std::pair<NodeID, const Row*>> all;
+        std::map<std::string, std::array<double, 8>> funs;
+        for (const auto& [id, row] : rows)
+        {
+            all.emplace_back(id, &row);
+            auto& f = funs[row.fun];
+            f[0] += row.full; f[1] += row.seconds; f[2] += row.refine; f[3] += row.join; f[4] += row.scan;
+            f[5] += row.self; f[6] += row.routes; f[7] += row.routeRefine;
+        }
+        for (const auto& [fun, f] : funs)
+            fprintf(stderr, "AE_MERGE_SHAPE_FUN %s full=%.4f icfg=%.4f refine=%.4f join=%.4f scan=%.4f self=%.4f routes=%.4f routeRefine=%.4f\n",
+                    fun.c_str(), f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+        std::sort(all.begin(), all.end(), [](const auto& a, const auto& b)
+        { return a.second->full + a.second->seconds > b.second->full + b.second->seconds; });
+        for (std::size_t i = 0; i < all.size() && i < 40; ++i)
+        {
+            const Row& r = *all[i].second;
+            const double p = r.preds ? double(r.preds) : 1.0;
+            fprintf(stderr, "AE_MERGE_SHAPE node=%u fun=%s merges=%llu preds/merge=%.1f full=%.4f icfg=%.4f [refine=%.4f join=%.4f scan=%.4f] "
+                    "self=%.4f routes=%.4f routeRefine=%.4f per_pred: num=%.0f addr=%.0f cells=%.0f markers=%.0f sizes=%.0f %s\n",
+                    all[i].first, r.fun.c_str(), r.merges, r.preds / double(r.merges ? r.merges : 1), r.full, r.seconds, r.refine,
+                    r.join, r.scan, r.self, r.routes, r.routeRefine, r.num / p, r.addr / p, r.cells / p, r.markers / p, r.sizes / p,
+                    r.loc.c_str());
+        }
+    }
+};
+MergeShape& mergeShape()
+{
+    static MergeShape shape;
+    return shape;
+}
+const bool mergeShapeOn = std::getenv("AE_MERGE_SHAPE") != nullptr;
+/// Adds the scope's duration to one MergeShape field of the node (no-op when off).
+struct ShapeLap
+{
+    double* field = nullptr;
+    std::chrono::steady_clock::time_point start;
+    ShapeLap(const ICFGNode* node, double MergeShape::Row::*member)
+    {
+        if (!mergeShapeOn)
+            return;
+        auto& row = mergeShape().rows[node->getId()];
+        if (row.fun.empty())
+        {
+            row.fun = node->getFun() ? node->getFun()->getName() : "<global>";
+            row.loc = node->getSourceLoc();
+        }
+        field = &(row.*member);
+        start = std::chrono::steady_clock::now();
+    }
+    ~ShapeLap()
+    {
+        if (field)
+            *field += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+};
+}
+
 bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNode* node)
 {
+    const auto shapeStart = std::chrono::steady_clock::now();
+    MergeShape::Row* shape = nullptr;
+    if (mergeShapeOn)
+    {
+        shape = &mergeShape().rows[node->getId()];
+        if (shape->fun.empty())
+        {
+            shape->fun = node->getFun() ? node->getFun()->getName() : "<global>";
+            shape->loc = node->getSourceLoc();
+        }
+        ++shape->merges;
+    }
+    const auto measure = [&](const State& source)
+    {
+        if (!shape)
+            return;
+        ++shape->preds;
+        shape->num += source.numerical().supportVariables().size();
+        shape->addr += source.addresses().nonDefaultVariables().size();
+        shape->cells += source.memoryLayout().cells().size();
+        shape->markers += source.walkMarkerCount();
+        shape->sizes += source.allocationSizeCount();
+    };
+    struct ShapeTimer
+    {
+        MergeShape::Row*& row; std::chrono::steady_clock::time_point start;
+        ~ShapeTimer() { if (row) row->seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(); }
+    } shapeTimer{shape, shapeStart};
     readcheck::MergeScope merging(node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
@@ -328,18 +431,31 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
         if (branch && branch->getCondition())
         {
             const State& input = state(predecessor);
+            measure(input);
             std::optional<State> refined;
-            const BranchMemory decision = refineBranchMemory(branch, input, refined);
+            BranchMemory decision;
+            {
+                ShapeLap lap(node, &MergeShape::Row::refine);
+                decision = refineBranchMemory(branch, input, refined);
+            }
             if (decision == BranchMemory::Infeasible) continue;
+            ShapeLap lap(node, &MergeShape::Row::join);
             merged.joinWith(propagatedState(decision == BranchMemory::Unrefined &&
                                             PreserveFeasibleBranchMemory() ? input : *refined));
         }
         else
+        {
+            measure(state(predecessor));
+            ShapeLap lap(node, &MergeShape::Row::join);
             merged.joinWith(propagatedState(state(predecessor)));
+        }
         hasFeasiblePredecessor = true;
     }
     if (hasFeasiblePredecessor)
+    {
+        ShapeLap lap(node, &MergeShape::Row::scan);
         updateFlowState(node, std::move(merged));
+    }
     return hasFeasiblePredecessor;
 }
 
@@ -613,12 +729,14 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
     readcheck::MergeScope merging(node);
+    ShapeLap fullLap(node, &MergeShape::Row::full);
     std::optional<State> previous;
     NodeBS previousSupport;
     const auto& edges = objRoutes_->getInputs(node);
     for (const auto* edge : edges)
         if (edge->getSrcNode()->getICFGNode() == node && hasAbsState(node))
         {
+            ShapeLap lap(node, &MergeShape::Row::self);
             previous = state(node);
             previousSupport = std::move(memoryDefinitionSupport_[node]);
             break;
@@ -639,6 +757,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     std::vector<std::uint32_t> boundIds;
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
+    ShapeLap routesLap(node, &MergeShape::Row::routes);
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
@@ -652,7 +771,11 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         const State* values = input;
         if (sourceNode->branch)
         {
-            const BranchMemory decision = refineBranchMemory(sourceNode->branch, *input, refined);
+            BranchMemory decision;
+            {
+                ShapeLap lap(node, &MergeShape::Row::routeRefine);
+                decision = refineBranchMemory(sourceNode->branch, *input, refined);
+            }
             if (decision == BranchMemory::Infeasible ||
                     (decision == BranchMemory::Unrefined && !PreserveFeasibleBranchMemory()))
                 continue;

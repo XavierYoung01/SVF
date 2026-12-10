@@ -87,6 +87,18 @@ struct VisitCounts
             c[0] += entry.n; c[1] += entry.transfer; c[2] += entry.merge; c[3] += entry.probe;
             c[4] += entry.merges; c[5] += entry.probes;
         }
+        std::vector<const Entry*> costly;
+        for (const auto& [node, entry] : nodes)
+            if (entry.transfer + entry.merge + entry.probe > 0)
+                costly.push_back(&entry);
+        std::sort(costly.begin(), costly.end(), [](const Entry* a, const Entry* b)
+        {
+            return a->transfer + a->merge + a->probe > b->transfer + b->merge + b->probe;
+        });
+        for (std::size_t i = 0; i < costly.size() && i < 40; ++i)
+            fprintf(stderr, "AE_NODE_COST_NODE %u %s visits=%llu transfer=%.4f merge=%.4f merges=%llu probe=%.4f %s\n",
+                    costly[i]->id, costly[i]->fun.c_str(), costly[i]->n, costly[i]->transfer, costly[i]->merge,
+                    costly[i]->merges, costly[i]->probe, costly[i]->loc.c_str());
         for (const auto& [fun, c] : cost)
             if (c[1] + c[2] + c[3] > 0)
                 fprintf(stderr, "AE_NODE_COST_FUN %s visits=%.0f transfer=%.4f merge=%.4f probe=%.4f merges=%.0f probes=%.0f\n",
