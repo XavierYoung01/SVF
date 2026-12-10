@@ -1108,7 +1108,10 @@ AbstractInterpretation::ActTaskScope::~ActTaskScope()
 
 void AbstractInterpretation::ovlShadowRan(const ICFGNode* head)
 {
-    if (ovl::on && ovl::strict && pre::threads() <= 1 && ovl::resolve(head->getId()))
+    // Diagnostic bookkeeping, one thread only: behind AE_OVL_SHADOW under C so
+    // timed one-thread runs carry no cost the parallel runs lack (Boss #4174).
+    static const bool shadow = !cSameRules() || std::getenv("AE_OVL_SHADOW") != nullptr;
+    if (shadow && ovl::on && ovl::strict && pre::threads() <= 1 && ovl::resolve(head->getId()))
         ovl::shadowLast[head->getId()] = callContext();
 }
 
@@ -1945,6 +1948,13 @@ bool AbstractInterpretation::entryCallerOnly()
     return on && actEmptyOn();
 }
 
+bool AbstractInterpretation::cSameRules()
+{
+    static const bool on = entryCallerOnly() && std::getenv("AE_OVL") != nullptr &&
+                           std::getenv("AE_C_ASYM") == nullptr;
+    return on;
+}
+
 bool AbstractInterpretation::entryJoins(const ICFGNode* entry, const ICFGNode* callSite)
 {
     if (!entryCallerOnly())
@@ -2091,8 +2101,9 @@ bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const
     if (entryCallerOnly())
     {
         std::lock_guard<std::mutex> lock(m4::mutex);
-        // Above one thread the last contexts are not kept (no commit order):
-        // a split callee outside the overlays refuses the hit (below).
+        // A split callee outside the overlays refuses the hit at every thread
+        // count (below; Boss #4163); above one thread the last contexts are not
+        // kept anyway (no commit order).
         // Overlays (step 2): a hit moves the previous activation's record for
         // each of the component's calls, so a return site outside the
         // component reads the callee exit that the memo run produced. Only a
@@ -2113,7 +2124,11 @@ bool AbstractInterpretation::memoSharedCalleeMiss(const ICFGWTOComp* comp, const
                     served = true;
                     continue;
                 }
-                if (pre::threads() > 1)
+                // Under C a split callee outside the overlays (recursive, or a head in
+                // the shared slots) refuses the hit at every thread count, so the
+                // one-thread baseline gets no reuse the parallel run lacks (Boss #4163).
+                // AE_C_ASYM=1 restores the one-thread last-context path (A/B).
+                if (cSameRules() || pre::threads() > 1)
                 {
                     ++m4::splitForced;
                     return true;
@@ -2283,7 +2298,8 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
     }
     frameLock.unlock();
     prevLock.unlock();
-    if (ovl::strict && pre::threads() <= 1)
+    static const bool shadow = !cSameRules() || std::getenv("AE_OVL_SHADOW") != nullptr;
+    if (shadow && ovl::strict && pre::threads() <= 1)
     {
         auto& last = ovl::shadowLast[head->getId()];
         ovl::hitsCContext += last == callContext();

@@ -967,6 +967,10 @@ protected:
     /// site that activates it. Recursive functions keep the join over all call
     /// sites, since their entry needs the internal recursive call sites.
     static bool entryCallerOnly();
+    /// Paper 2's C arm (AE_ENTRY_CALLER with AE_OVL): every run, the one-thread
+    /// baseline included, follows the rules of the parallel runs (Boss #4163,
+    /// #4174, #4180). AE_C_ASYM=1 restores the old one-thread rules (A/B).
+    static bool cSameRules();
     bool entryJoins(const ICFGNode* entry, const ICFGNode* callSite);
     /// Values a node writes at another node's table (a ret writes the call
     /// result at its call node): the part of the W set outside the node.
