@@ -793,6 +793,7 @@ protected:
     /// so one field stands for many cells and takes no strong update
     /// (Room #4816, #4824).
     std::set<NodeID> countedAllocationBases_;
+    std::once_flag countedAllocationOnce_;
     void initCountedAllocationBases();
     /// -ae-loop-skip-repeat guard (v2.4.1): what a loop body pass may read
     /// that the pass itself can grow.

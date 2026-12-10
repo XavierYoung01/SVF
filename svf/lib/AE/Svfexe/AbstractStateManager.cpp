@@ -302,8 +302,7 @@ SVF::Interval AbstractInterpretation::getGepByteOffset(const GepStmt* gep, bool 
 
 void AbstractInterpretation::initCountedAllocationBases()
 {
-    static std::once_flag once;
-    std::call_once(once, [this]
+    std::call_once(countedAllocationOnce_, [this]
     {
         for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Addr))
         {
