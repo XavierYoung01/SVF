@@ -397,6 +397,19 @@ void AbstractInterpretation::analyse()
             for (const CallGraphEdge* e : n->getOutEdges())
                 work.push_back(e->getDstNode());
         }
+        // SCC level (Room #4125: rts5208 enters its SCC through another member). A member R counts when it has a
+        // non-recursive caller F outside its SCC and the SCC has some outside caller other than F: entering the SCC
+        // from that caller reaches R's entry, which (old rule) probes F's call node while F is off the chain.
+        PointerAnalysis* pta = preAnalysis->getPointerAnalysis();
+        Map<NodeID, std::set<std::string>> sccCallers;
+        for (const CallGraphNode* n : reach)
+            if (n->getFunction() && isRecursiveFun(n->getFunction()))
+                for (CallGraphEdge* e : n->getInEdges())
+                {
+                    const FunObjVar* caller = e->getSrcNode()->getFunction();
+                    if (caller && reach.count(e->getSrcNode()) && !pta->inSameCallGraphSCC(caller, n->getFunction()))
+                        sccCallers[pta->getCallGraphSCCRepNode(n->getId())].insert(caller->getName());
+                }
         std::size_t recursive = 0, construct = 0, constructSites = 0;
         for (const CallGraphNode* n : reach)
         {
@@ -404,29 +417,46 @@ void AbstractInterpretation::analyse()
             if (!fun || !isRecursiveFun(fun))
                 continue;
             ++recursive;
-            std::set<std::string> callers;
+            if (std::string(diag) == "verbose")
+                for (CallGraphEdge* e : n->getInEdges())
+                {
+                    const FunObjVar* caller = e->getSrcNode()->getFunction();
+                    std::fprintf(stderr, "AE_DIAG_REC_EDGE callee=%s caller=%s reach=%d same_scc=%d caller_recursive=%d direct=%zu indirect=%zu\n",
+                                 fun->getName().c_str(), caller ? caller->getName().c_str() : "?",
+                                 (int)reach.count(e->getSrcNode()), caller ? (int)pta->inSameCallGraphSCC(caller, fun) : -1,
+                                 caller ? (int)isRecursiveFun(caller) : -1, e->getDirectCalls().size(),
+                                 e->getIndirectCalls().size());
+                }
+            const std::set<std::string>& all = sccCallers[pta->getCallGraphSCCRepNode(n->getId())];
+            std::set<std::string> nonRecursive, unreachable;
             std::size_t sites = 0;
             for (CallGraphEdge* e : n->getInEdges())
             {
                 const FunObjVar* caller = e->getSrcNode()->getFunction();
-                if (!caller || isRecursiveFun(caller) || !reach.count(e->getSrcNode()))
+                if (!caller || pta->inSameCallGraphSCC(caller, fun) || isRecursiveFun(caller))
                     continue;
+                nonRecursive.insert(caller->getName());
+                if (!reach.count(e->getSrcNode()))
+                    unreachable.insert(caller->getName());
                 sites += e->getDirectCalls().size() + e->getIndirectCalls().size();
-                callers.insert(caller->getName());
             }
-            if (callers.size() < 2)
+            // An unreachable caller is never on the chain, so any entry into R probes it (rts5208, Room #4125).
+            bool hit = false;
+            for (const std::string& f : nonRecursive)
+                hit |= unreachable.count(f) || all.size() > 1 || (all.size() == 1 && !all.count(f));
+            if (!hit)
                 continue;
             ++construct;
             constructSites += sites;
             std::string list;
-            for (const std::string& c : callers)
+            for (const std::string& c : all)
                 list += " " + c;
-            std::fprintf(stderr, "AE_DIAG_REC fun=%s non_recursive_callers=%zu sites=%zu callers:%s\n",
-                         fun->getName().c_str(), callers.size(), sites, list.c_str());
+            std::fprintf(stderr, "AE_DIAG_REC fun=%s scc_outside_callers=%zu non_recursive_callers=%zu unreachable_callers=%zu sites=%zu scc_callers:%s\n",
+                         fun->getName().c_str(), all.size(), nonRecursive.size(), unreachable.size(), sites, list.c_str());
         }
         std::fprintf(stderr, "AE_DIAG_REC_TOTAL reachable=%zu recursive=%zu construct=%zu construct_sites=%zu\n",
                      reach.size(), recursive, construct, constructSites);
-        if (std::string(diag) == "exit")
+        if (std::string(diag) == "exit" || std::string(diag) == "verbose")
             std::exit(0);
     }
     componentMemoChecks_.clear();
