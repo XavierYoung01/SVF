@@ -980,6 +980,41 @@ protected:
     /// site that activates it. Recursive functions keep the join over all call
     /// sites, since their entry needs the internal recursive call sites.
     static bool entryCallerOnly();
+    // -ae-context-depth=k (Room #4845, #4910; context-depth-20261210/DESIGN.md). Depth counts the functions on
+    // the analysis stack, main included (IKOS -cs); a call that would be deeper than k is an unknown call.
+    /// k: 0 = the merged engine, UINT32_MAX = no cap (option C as before).
+    static std::uint32_t capDepth();
+    static bool capOn();
+    /// This call, from the current activation, would create an activation deeper than k.
+    bool capCall(const CallICFGNode* call);
+    /// node is the return site of a call that capCall refuses in the current activation.
+    bool cappedReturn(const ICFGNode* node);
+    /// The internal callees a capped call stands for (direct, or Andersen's targets with a body).
+    std::vector<const FunObjVar*> capCallees(const CallICFGNode* call) const;
+    void capRecordTargets(const CallICFGNode* call);
+    /// At a capped call's return site: weak markers and Top for the callees' write bases W plus extraBases (the
+    /// bases routed from their exits), may-freed for their free set F (built from the model's free list).
+    void capHavoc(const RetICFGNode* ret, const NodeBS& extraBases);
+    /// W, F and the program's free set, built once before the analysis; read-only afterwards.
+    void capPrepare();
+    /// After the main fixpoint: every callee of a capped call runs once from a Top entry, in function-id order.
+    void capPostPass();
+    /// node is the entry of the post-pass root now running (its Top entry).
+    bool capTopEntry(const ICFGNode* node);
+    void capInstallTopEntry(const FunEntryICFGNode* entry);
+    /// A post-pass root of an overlay function gets a frame without a caller.
+    bool capRootFrame(const FunObjVar* fun) const
+    {
+        return capPostPassOn_.load(std::memory_order_relaxed) && capRootFun_ == fun;
+    }
+    Map<const FunObjVar*, NodeBS> capWrites_, capFrees_;
+    Set<const FunObjVar*> capWritesAll_;
+    NodeBS capProgramFrees_;
+    std::mutex capTargetsMutex_;
+    std::set<NodeID> capTargets_;
+    std::atomic<bool> capPostPassOn_{false};
+    const FunObjVar* capRootFun_ = nullptr;
+    std::atomic<std::uint64_t> capCalls_{0}, capRoots_{0};
     /// Paper 2's C arm (AE_ENTRY_CALLER with AE_OVL): every run, the one-thread
     /// baseline included, follows the rules of the parallel runs (Boss #4163,
     /// #4174, #4180). AE_C_ASYM=1 restores the old one-thread rules (A/B).

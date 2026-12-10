@@ -766,6 +766,8 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     // handle Global ICFGNode of SVFModule
     handleGlobalNode();
     const ICFGNode* globalNode = icfg->getGlobalICFGNode();
+    if (capOn())
+        capPrepare();
     if (pre::threads() > 0)
     {
         preparePreSchedule();
@@ -813,6 +815,9 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         copyAbstractState(globalNode, funEntry);
         handleFunction(funEntry, nullptr);
     }
+    // -ae-context-depth: the callees of capped calls, each once from a Top entry, in function-id order.
+    if (capOn())
+        capPostPass();
     if (pre::threads() > 0)
     {
         pre::endPhase();
@@ -2514,6 +2519,16 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
         return;
 
     const ICFGNode* retNode = callNode->getRetICFGNode();
+    // -ae-context-depth: a call deeper than k runs no callee. Its return site takes the caller's state
+    // (cappedReturn in the merges) plus the havoc (capHavoc); its callees run later from a Top entry.
+    if (capCall(callNode))
+    {
+        capRecordTargets(callNode);
+        copyAbstractState(callNode, retNode);
+        if (ComponentMemoInvalidateReturns())
+            componentMemo_.lastContexts.erase(retNode);
+        return;
+    }
     const auto resumeCall = [&]
     {
         copyAbstractState(callNode, retNode);
@@ -2776,6 +2791,9 @@ void AbstractInterpretation::updateStateOnPhi(const PhiStmt* phi)
 void AbstractInterpretation::updateStateOnCall(const CallPE* callPE)
 {
     const ICFGNode* node = callPE->getICFGNode();
+    // -ae-context-depth: a post-pass root's formals are already Top (capInstallTopEntry); it has no call site.
+    if (capOn() && capTopEntry(node))
+        return;
     const SVFVar* res = callPE->getRes();
     SVF::Interval interval = SVF::Interval::bottom();
     SVF::AddressSet addresses = SVF::AddressSet::bottom();
@@ -2831,6 +2849,14 @@ static bool AE_RET_JOIN_OFF()
 void AbstractInterpretation::updateStateOnRet(const RetPE* retPE)
 {
     const ICFGNode* node = retPE->getICFGNode();
+    // -ae-context-depth: the result of a call deeper than k is unknown (Top; the black hole for a pointer).
+    if (capOn() && cappedReturn(node))
+    {
+        const bool pointer = retPE->getLHSVar()->isPointer();
+        updateValue(retPE->getLHSVar(), pointer ? SVF::Interval::bottom() : SVF::Interval::top(),
+                    pointer ? blackHoleAddressSet() : AddressSet::bottom(), node);
+        return;
+    }
     const auto valueOf = [&](const RetPE* pe, SVF::Interval& interval, AddressSet& addresses)
     {
         AddressSet values = getAddressSet(pe->getRHSVar(), node);

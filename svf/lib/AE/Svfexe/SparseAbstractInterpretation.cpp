@@ -492,11 +492,28 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     readcheck::MergeScope merging(node);
     OvlAt ovlAt(node);
     CensusAt censusAt(node);
+    // -ae-context-depth: a post-pass root starts from its Top entry; the return site of a capped call takes the
+    // call node's state in place of the callee exits it never ran.
+    if (capOn() && capTopEntry(node))
+    {
+        capInstallTopEntry(SVFUtil::cast<FunEntryICFGNode>(node));
+        return true;
+    }
+    const bool capped = capOn() && cappedReturn(node);
     State merged = bottomState();
     bool hasFeasiblePredecessor = false;
+    if (capped)
+    {
+        const ICFGNode* call = SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode();
+        if (!hasAbsState(call))
+            return false;
+        merged.joinWith(propagatedState(state(call)));
+        hasFeasiblePredecessor = true;
+    }
     for (const ICFGEdge* edge : node->getInEdges())
     {
         const ICFGNode* predecessor = edge->getSrcNode();
+        if (capped && SVFUtil::isa<RetCFGEdge>(edge)) continue;
         // C: other call sites are not read at all (overlays keep them elsewhere).
         if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor)) continue;
         if (!hasAbsState(predecessor)) continue;
@@ -992,6 +1009,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
 {
     readcheck::MergeScope merging(node);
     OvlAt ovlAt(node);
+    if (capOn() && capTopEntry(node))
+        return Base::mergeStatesFromPredecessors(node);
+    const bool capped = capOn() && cappedReturn(node);
+    NodeBS cappedBases; // bases routed from the exits of the callees a capped call never ran (Reviewer #4894 B)
     std::optional<State> previous;
     NodeBS previousSupport;
     const auto& edges = objRoutes_->getInputs(node);
@@ -1029,6 +1050,11 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         // C: memory enters a callee only through its activating call site.
         if (entry && source != node && SVFUtil::isa<CallICFGNode>(source) && !entryJoins(node, source))
             continue;
+        if (capped && source != node && SVFUtil::isa<FunExitICFGNode>(source))
+        {
+            cappedBases |= edge->getBases();
+            continue;
+        }
         // Overlays: a return site's routes from another function come from
         // the callee exit its call ran (Room #2095 P2).
         if (ovlOn() && source != node && source->getFun() && source->getFun() != node->getFun() &&
@@ -1251,6 +1277,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         pre::addSplittable(pre::spanClock() - memoryStart);
     if (!pulled.empty())
         memoryDefinitionSupport_.insert_or_assign(node, std::move(pulled));
+    // -ae-context-depth: the return site of a capped call (after the bypass routes, so a base in W that arrives
+    // over a bypass is weakened too). Its definitions and support stay in this activation's frame.
+    if (capped)
+        capHavoc(SVFUtil::cast<RetICFGNode>(node), cappedBases);
     return true;
 }
 

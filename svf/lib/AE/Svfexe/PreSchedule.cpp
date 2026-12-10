@@ -1260,7 +1260,9 @@ AbstractInterpretation::ActScope::ActScope(AbstractInterpretation& engine, const
         const NodeID entryId = entry->getId();
         const std::int32_t f = entryId < ovl::funOf.size() ? ovl::funOf[entryId] : -1;
         const ComponentContext& context = engine.callContext();
-        if (f < 0 || context.empty() || !context.back())
+        // -ae-context-depth: a post-pass root of an overlay function gets a frame with no caller.
+        const bool capRoot = !context.empty() && !context.back() && engine.capRootFrame(fun);
+        if (f < 0 || context.empty() || (!context.back() && !capRoot))
             return;
         caller = context.back();
         auto* frame = new ovl::Frame();
@@ -1269,7 +1271,7 @@ AbstractInterpretation::ActScope::ActScope(AbstractInterpretation& engine, const
         frame->id = id;
         frame->context = context;
         std::mutex* lock = nullptr;
-        if (auto* records = ovl::recordsOf(caller->getId(), lock))
+        if (auto* records = caller ? ovl::recordsOf(caller->getId(), lock) : nullptr)
         {
             std::lock_guard<std::mutex> guard(*lock);
             const auto found = records->find({caller->getId(), f});
@@ -1328,6 +1330,9 @@ AbstractInterpretation::ActScope::~ActScope()
     done->prev.reset();
     for (auto& [key, record] : done->records)
         record->trimToExit();
+    // -ae-context-depth: a post-pass root has no call site to keep its record for.
+    if (!caller)
+        return;
     std::mutex* lock = nullptr;
     auto* records = ovl::recordsOf(caller->getId(), lock);
     if (!records)
@@ -1924,6 +1929,9 @@ bool AbstractInterpretation::entryJoins(const ICFGNode* entry, const ICFGNode* c
 {
     if (!entryCallerOnly())
         return true;
+    // -ae-context-depth: a post-pass root's Top entry joins no call site (it covers them all).
+    if (capOn() && capTopEntry(entry))
+        return false;
     const ComponentContext& context = callContext();
     if (context.empty() || !context.back())
         return true;
