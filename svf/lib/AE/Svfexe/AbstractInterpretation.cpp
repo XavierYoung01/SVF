@@ -82,6 +82,28 @@ struct VisitCounts
                     all[i]->loc.c_str());
     }
 };
+// Diagnostic (Room #4634/#4637): AE_MEMO_TIMING=1 prints the time and count of component cover checks at exit.
+struct MemoTiming
+{
+    unsigned long long checks = 0, hits = 0, routeNodes = 0, routeSources = 0, insideNodes = 0;
+    double total = 0, probe = 0, scalars = 0, routes = 0, compare = 0;
+    ~MemoTiming()
+    {
+        if (checks)
+            fprintf(stderr, "AE_MEMO_TIMING checks=%llu hits=%llu total=%.3fs probe=%.3fs scalars=%.3fs routes=%.3fs "
+                    "compare=%.3fs insideNodes=%llu routeNodes=%llu routeSources=%llu\n", checks, hits, total, probe,
+                    scalars, routes, compare, insideNodes, routeNodes, routeSources);
+    }
+};
+MemoTiming& memoTiming()
+{
+    static MemoTiming timing;
+    return timing;
+}
+using MemoClock = std::chrono::steady_clock;
+double memoSince(MemoClock::time_point t) { return std::chrono::duration<double>(MemoClock::now() - t).count(); }
+const bool memoTimingOn = std::getenv("AE_MEMO_TIMING") != nullptr;
+
 VisitCounts& visitCounts()
 {
     static VisitCounts counts;
@@ -1686,6 +1708,11 @@ bool AbstractInterpretation::ComponentInput::coversRoutesLe(const ComponentInput
     return true;
 }
 
+bool AbstractInterpretation::componentMemoLe()
+{
+    return ComponentMemoLe();
+}
+
 summary::Cache::Key AbstractInterpretation::memoKey(const ICFGNode* head) const
 {
     static const summary::Cache::Context noContext;
@@ -1800,7 +1827,15 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         return false;
 
     const summary::Cache::Key key = memoKey(head);
+    const auto memoStart = MemoClock::now();
+    struct TotalTimer
+    {
+        MemoClock::time_point start;
+        ~TotalTimer() { if (memoTimingOn) { memoTiming().total += memoSince(start); ++memoTiming().checks; } }
+    } totalTimer{memoStart};
     auto input = probeComponentInput(head, exactInput);
+    if (memoTimingOn)
+        memoTiming().probe += memoSince(memoStart);
     if (!input)
     {
         // A relational probe can reject a new pack input before returning
@@ -1821,14 +1856,27 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         for (const ICFGNode* node : memoCallClosure(comp).nodes)
             inside.insert(node);
     memoScalarInside_ = le ? &inside : nullptr;
+    auto phase = MemoClock::now();
     collectComponentScalarInputs(head, input->state);
     for (const auto* node : body)
         collectComponentScalarInputs(node, input->state);
+    if (memoTimingOn)
+    {
+        memoTiming().scalars += memoSince(phase);
+        memoTiming().insideNodes += inside.size();
+        phase = MemoClock::now();
+    }
     if (le ? inside.size() > 1 : !singleton && ComponentMemoRoutesOption())
         for (const auto* node : le ? inside : visited)
             if (node != head)
                 collectComponentRouteInputs(node, le ? inside : visited, input->routes);
     memoScalarInside_ = nullptr;
+    if (memoTimingOn)
+    {
+        memoTiming().routes += memoSince(phase);
+        memoTiming().routeSources += input->routes.size();
+        phase = MemoClock::now();
+    }
     if (exactInput || input->state.hasWalkMarkers() ||
             std::any_of(input->routes.begin(), input->routes.end(),
                         [](const auto& route) { return route.second.state.hasWalkMarkers(); }))
@@ -1865,6 +1913,11 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     // a refusal runs the component as an ordinary miss.
     if (covered && callRule && memoCallRuleMiss(comp, head))
         covered = false;
+    if (memoTimingOn)
+    {
+        memoTiming().compare += memoSince(phase);
+        memoTiming().hits += covered;
+    }
     if (covered)
     {
         // Verification keeps the fresh output. Associate it with the input

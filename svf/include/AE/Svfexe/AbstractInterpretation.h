@@ -534,6 +534,8 @@ protected:
     };
     /// Decision A (Room #4614): while set, collectComponentScalarInputs keeps only operands defined outside this set.
     const Set<const ICFGNode*>* memoScalarInside_ = nullptr;
+    /// True under -ae-component-memo-le (decision A, Room #4614).
+    static bool componentMemoLe();
     /// The memo key: head only under -ae-component-memo-le, else head and call string.
     summary::Cache::Key memoKey(const ICFGNode* head) const;
     const CallClosure& memoCallClosure(const ICFGWTOComp* comp);

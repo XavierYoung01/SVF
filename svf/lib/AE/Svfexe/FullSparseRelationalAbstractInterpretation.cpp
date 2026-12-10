@@ -1696,7 +1696,13 @@ const std::vector<PackSSA::VersionID>& FullSparseRelationalAbstractInterpretatio
             }
             const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
             const ICFGNode* h = single ? single->getICFGNode() : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
-            componentReads_[h] = readsOf(nodes);
+            // Decision A (Reviewer #4634 item 1): the pack key also holds the versions read in every function the
+            // component can call, so a pack defined outside and read in a callee is compared.
+            std::set<const ICFGNode*> readNodes = nodes;
+            if (componentMemoLe())
+                for (const ICFGNode* n : memoCallClosure(comp).nodes)
+                    readNodes.insert(n);
+            componentReads_[h] = readsOf(readNodes);
             bool defines = false;
             for (const ICFGNode* n : nodes)
             {
