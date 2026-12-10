@@ -898,6 +898,100 @@ static Interval unroutedInterval(const SVFType* type)
     return width ? integerRange(width, width != 1) : Interval::top();
 }
 
+/// Decision B (-ae-absent-top, Reviewer #4691): canStrongStore refuses strong stores to locals of recursive
+/// functions, so the entry store of a parameter is weak and keeps the slot's Uninitialized default. A frame's own
+/// slot is initialized once a store through the local's own alloca lies on every path from the function entry; a
+/// callee cannot unwrite it (the weak join already covers its values). Other frames' unwritten slots are other
+/// concrete cells, so a read of the current frame's slot need not include them.
+bool AbstractInterpretation::recursiveLocalMustWritten(const ObjVar& object, const ICFGNode* node) const
+{
+    if (!RelationalOptions::AbsentTop() || !node || !SVFUtil::isa<BaseObjVar>(&object))
+        return false;
+    const auto* pta = preAnalysis->getPointerAnalysis();
+    if (!pta->isLocalVarInRecursiveFun(object.getId()))
+        return false;
+    const FunObjVar* fun = node->getFun();
+    if (!fun || object.getFunction() != fun)
+        return false;
+    auto found = recursiveMustWritten_.find(fun);
+    if (found == recursiveMustWritten_.end())
+    {
+        // Directly written scalar locals of this function, per node.
+        const auto written = [&](const ICFGNode* n)
+        {
+            NodeBS gen;
+            for (const SVFStmt* stmt : n->getSVFStmts())
+            {
+                const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt);
+                if (!store)
+                    continue;
+                const SVFVar* pointer = store->getLHSVar();
+                if (!pointer || !pointer->hasIncomingEdges(SVFStmt::Addr))
+                    continue;
+                for (auto it = pointer->getIncomingEdgesBegin(SVFStmt::Addr);
+                        it != pointer->getIncomingEdgesEnd(SVFStmt::Addr); ++it)
+                {
+                    const NodeID target = (*it)->getSrcID();
+                    const auto* base = SVFUtil::dyn_cast<BaseObjVar>(svfir->getGNode(target));
+                    if (base && base->getFunction() == fun && !base->isFieldInsensitive() &&
+                            base->getType() && base->getType()->getTypeInfo() &&
+                            base->getType()->getTypeInfo()->getNumOfFlattenElements() == 1)
+                        gen.set(target);
+                }
+            }
+            return gen;
+        };
+        const auto successors = [&](const ICFGNode* n)
+        {
+            std::vector<const ICFGNode*> next;
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(n))
+            {
+                if (call->getRetICFGNode())
+                    next.push_back(call->getRetICFGNode());
+            }
+            else
+                for (const ICFGEdge* edge : n->getOutEdges())
+                    if (SVFUtil::isa<IntraCFGEdge>(edge) && edge->getDstNode()->getFun() == fun)
+                        next.push_back(edge->getDstNode());
+            return next;
+        };
+        // IN sets; an absent entry is the universe (not reached yet). Meet is intersection.
+        Map<NodeID, NodeBS> in;
+        const ICFGNode* entry = icfg->getFunEntryICFGNode(fun);
+        in[entry->getId()] = NodeBS();
+        FIFOWorkList<const ICFGNode*> work;
+        work.push(entry);
+        while (!work.empty())
+        {
+            const ICFGNode* n = work.pop();
+            NodeBS out = in[n->getId()];
+            out |= written(n);
+            for (const ICFGNode* succ : successors(n))
+            {
+                auto it = in.find(succ->getId());
+                if (it == in.end())
+                {
+                    in[succ->getId()] = out;
+                    work.push(succ);
+                }
+                else
+                {
+                    NodeBS met = it->second;
+                    met &= out;
+                    if (met != it->second)
+                    {
+                        it->second = met;
+                        work.push(succ);
+                    }
+                }
+            }
+        }
+        found = recursiveMustWritten_.emplace(fun, std::move(in)).first;
+    }
+    const auto at = found->second.find(node->getId());
+    return at != found->second.end() && at->second.test(object.getId());
+}
+
 SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
         const ICFGNode* node)
 {
@@ -908,7 +1002,8 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
     const Interval interval = denseState.interval(content);
     // Decision B prototype (Reviewer #4674 item 5): model and detector reads resolve a maybe-uninitialized cell as
     // loadValue does, to the type's full value.
-    if (RelationalOptions::AbsentTop() && reachable && denseState.numericalMayBeUninitialized(content))
+    if (RelationalOptions::AbsentTop() && reachable && denseState.numericalMayBeUninitialized(content) &&
+            !recursiveLocalMustWritten(*var, node))
     {
         Interval joined = interval;
         joined.joinWith(unroutedInterval(boxMemoryCellType(*var)));
@@ -972,7 +1067,8 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     SVF::AddressSet contents = denseState.addressSet(content);
     if (RelationalOptions::AbsentTop() && reachable &&
             (static_cast<unsigned>(denseState.addressInitialization().value(content)) &
-             static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
+             static_cast<unsigned>(InitializationState::Uninitialized)) != 0 &&
+            !recursiveLocalMustWritten(*var, node))
         return AddressSet::top();
     // A sparse route can start at a later write, and subobjects may use
     // separate cells. The vector summary still includes its startup values.
@@ -1288,7 +1384,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
             // Decision B prototype (Reviewer #4574 part (b)): a cell that may be uninitialized on some path reads as
             // the type's full value, as the unrouted branch above does; the Box getter returns only the initialized
             // payload.
-            if (RelationalOptions::AbsentTop())
+            if (RelationalOptions::AbsentTop() && !recursiveLocalMustWritten(*object, node))
             {
                 const bool addressMayBeUninitialized =
                     (static_cast<unsigned>(denseState.addressInitialization().value(content)) &

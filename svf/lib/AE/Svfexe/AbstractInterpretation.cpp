@@ -1310,7 +1310,7 @@ bool AbstractInterpretation::collectBranchRefinement(
 
 bool AbstractInterpretation::recordBranchRefinement(
     NodeID objectId, const SVF::Interval& narrowed,
-    SVF::AbstractDomain& abstractState, const ICFGNode*, const ICFGNode*)
+    SVF::AbstractDomain& abstractState, const ICFGNode* loadIcfg, const ICFGNode*)
 {
     const auto* object = SVFUtil::dyn_cast<ObjVar>(svfir->getGNode(objectId));
     State& incoming = static_cast<State&>(abstractState);
@@ -1322,7 +1322,8 @@ bool AbstractInterpretation::recordBranchRefinement(
     Interval value = incoming.interval(content);
     // Decision B prototype (-ae-absent-top): the refined cell is assigned as initialized, so a maybe-uninitialized
     // cell starts from Top, not only its initialized payload.
-    if (RelationalOptions::AbsentTop() && incoming.numericalMayBeUninitialized(content))
+    if (RelationalOptions::AbsentTop() && incoming.numericalMayBeUninitialized(content) &&
+            !recursiveLocalMustWritten(*object, loadIcfg))
         value = Interval::top();
     value.meetWith(narrowed);
     assignInterval(incoming, content, value);
