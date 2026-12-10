@@ -44,6 +44,11 @@
 
 using namespace SVF;
 using namespace SVFUtil;
+namespace SVF
+{
+bool aeGepOriginOn();
+void aeGepOriginNote(const char* cls, const BaseObjVar* root, const std::string& fun, const std::string& where);
+}
 
 // =====================================================================
 //  Recursion helpers
@@ -228,7 +233,18 @@ void AbstractInterpretation::widenGrowingAddresses(const State& previous, State&
                 continue;
             const auto lastField = std::min(fieldLimit - 1, Options::MaxFieldLimit());
             for (u64_t field = 0; field <= lastField; ++field)
+            {
+                const u32_t nodes = aeGepOriginOn() ? svfir->getTotalNodeNum() : 0;
                 addresses.insert(locationOf(svfir->getObjVar(svfir->getGepObjVar(base, field))));
+                if (aeGepOriginOn() && svfir->getTotalNodeNum() != nodes)
+                {
+                    const auto* var = SVFUtil::dyn_cast<ValVar>(svfir->getSVFVar(variable.id()));
+                    const ICFGNode* at = var && var->getICFGNode() ? var->getICFGNode() : nullptr;
+                    aeGepOriginNote("loop-address-growth", base, at && at->getFun() ? at->getFun()->getName() : "?",
+                                    "var=" + std::to_string(variable.id()) + " " + (var ? var->getValueName() : std::string()) +
+                                    " " + (at ? at->getSourceLoc() : std::string()));
+                }
+            }
         }
         if (addresses.size() != before)
         {

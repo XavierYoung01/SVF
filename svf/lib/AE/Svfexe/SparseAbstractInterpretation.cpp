@@ -383,12 +383,40 @@ struct MergeShape
                  double seconds = 0, refine = 0, join = 0, scan = 0, self = 0, routes = 0, routeRefine = 0, full = 0;
                  double import = 0, value = 0, bounds = 0;
                  unsigned long long edges = 0, bases = 0, fields = 0, absent = 0, held = 0, walked = 0;
+                 unsigned long long firsts = 0, joins = 0, equal = 0, gepJoins = 0, gepEqual = 0;
                  std::string fun, loc; };
     std::unordered_map<NodeID, Row> rows;
+    // Room #4770: fields iterated, held and equal per (function, routed base), with the base's field count.
+    std::map<std::pair<std::string, NodeID>, std::array<unsigned long long, 4>> baseFields;
+    std::map<NodeID, std::string> baseNames;
     ~MergeShape()
     {
+        {
+            std::map<std::string, unsigned long long> funFields;
+            for (const auto& [k, a] : baseFields)
+                funFields[k.first] += a[0];
+            std::vector<std::pair<unsigned long long, std::string>> fo;
+            for (const auto& [f, n] : funFields)
+                fo.push_back({n, f});
+            std::sort(fo.rbegin(), fo.rend());
+            for (std::size_t i = 0; i < fo.size() && i < 4; ++i)
+            {
+                std::vector<std::pair<unsigned long long, NodeID>> bo;
+                for (const auto& [k, a] : baseFields)
+                    if (k.first == fo[i].second)
+                        bo.push_back({a[0], k.second});
+                std::sort(bo.rbegin(), bo.rend());
+                for (std::size_t j = 0; j < bo.size() && j < 10; ++j)
+                {
+                    const auto& a = baseFields[{fo[i].second, bo[j].second}];
+                    fprintf(stderr, "AE_ROUTE_BASE fun=%s funFields=%llu base=%u nfields=%llu iterated=%llu held=%llu equal=%llu %s\n",
+                            fo[i].second.c_str(), fo[i].first, bo[j].second, a[3], a[0], a[1], a[2],
+                            baseNames[bo[j].second].c_str());
+                }
+            }
+        }
         std::vector<std::pair<NodeID, const Row*>> all;
-        std::map<std::string, std::array<double, 17>> funs;
+        std::map<std::string, std::array<double, 22>> funs;
         for (const auto& [id, row] : rows)
         {
             all.emplace_back(id, &row);
@@ -397,7 +425,21 @@ struct MergeShape
             f[5] += row.self; f[6] += row.routes; f[7] += row.routeRefine;
             f[8] += row.import; f[9] += row.value; f[10] += row.bounds; f[11] += row.edges; f[12] += row.bases;
             f[13] += row.fields; f[14] += row.absent; f[15] += row.held; f[16] += row.walked;
+            f[17] += row.firsts; f[18] += row.joins; f[19] += row.equal; f[20] += row.gepJoins; f[21] += row.gepEqual;
         }
+        // Room #4767: held fields joined into an already pulled field, and how many of them the merged state
+        // already retains (retainsCanonicalBoxCoordinate), which bounds sharing identical cells.
+        std::array<double, 22> t{};
+        for (const auto& [fun, f] : funs)
+        {
+            for (std::size_t i = 0; i < t.size(); ++i)
+                t[i] += f[i];
+            if (f[18] > 0)
+                fprintf(stderr, "AE_MERGE_EQUAL_FUN %s held=%.0f firsts=%.0f joins=%.0f equal=%.0f gepJoins=%.0f gepEqual=%.0f\n",
+                        fun.c_str(), f[15], f[17], f[18], f[19], f[20], f[21]);
+        }
+        fprintf(stderr, "AE_MERGE_EQUAL held=%.0f firsts=%.0f joins=%.0f equal=%.0f gepJoins=%.0f gepEqual=%.0f\n",
+                t[15], t[17], t[18], t[19], t[20], t[21]);
         for (const auto& [fun, f] : funs)
             fprintf(stderr, "AE_MERGE_SHAPE_FUN %s full=%.4f icfg=%.4f refine=%.4f join=%.4f scan=%.4f self=%.4f routes=%.4f routeRefine=%.4f "
                     "import=%.4f value=%.4f bounds=%.4f edges=%.0f bases=%.0f fields=%.0f absent=%.0f held=%.0f walked=%.0f\n",
@@ -828,6 +870,8 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const NodeID blackHole = svfir->getBlackHoleNode();
     ShapeLap routesLap(node, &MergeShape::Row::routes);
     MergeShape::Row* routeRow = mergeShapeOn ? &mergeShape().rows[node->getId()] : nullptr;
+    if (routeRow && routeRow->fun.empty())
+        routeRow->fun = node->getFun() ? node->getFun()->getName() : "<global>";
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
@@ -880,12 +924,21 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                                 << " base=" << base
                                 << " marker=" << (values->walkMarker(base) != nullptr) << '\n';
             const bool batch = canImportFresh && fields.count() >= 16;
+            std::array<unsigned long long, 4>* perBase = nullptr;
             if (routeRow)
+            {
                 ++routeRow->bases;
+                const BaseObjVar* root = svfir->getBaseObject(base);
+                perBase = &mergeShape().baseFields[{routeRow->fun, root->getId()}];
+                (*perBase)[3] = fields.count();
+                auto& name = mergeShape().baseNames[root->getId()];
+                if (name.empty())
+                    name = root->getValueName() + " " + (root->getICFGNode() ? root->getICFGNode()->getSourceLoc() : std::string());
+            }
             for (NodeID id : fields)
             {
                 if (routeRow)
-                    ++routeRow->fields;
+                    ++routeRow->fields, ++(*perBase)[0];
                 if (id >= fieldCoordinates_.size())
                     fieldCoordinates_.resize(std::max<std::size_t>(id + std::size_t{1},
                                                                     fieldCoordinates_.size() * 2));
@@ -930,15 +983,28 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                         continue;
                     }
                     if (routeRow)
-                        ++routeRow->held;
+                        ++routeRow->held, ++(*perBase)[1];
                     if (pulled.test_and_set(id))
+                    {
+                        if (routeRow)
+                            ++routeRow->firsts;
                         importFresh(content, guards, batch);
+                    }
                     else
                     {
                         ShapeLap lap(routeRow, &MergeShape::Row::value);
-                        if (!pendingBounds.test(id) &&
-                                !merged.retainsCanonicalBoxCoordinate(content, *input, guards))
-                            merged.joinBoxCoordinateFrom(content, *input, content, guards);
+                        if (!pendingBounds.test(id))
+                        {
+                            const bool equal = merged.retainsCanonicalBoxCoordinate(content, *input, guards);
+                            if (routeRow)
+                            {
+                                const bool gep = SVFUtil::isa<GepObjVar>(object);
+                                ++routeRow->joins; routeRow->equal += equal; (*perBase)[2] += equal;
+                                routeRow->gepJoins += gep; routeRow->gepEqual += gep && equal;
+                            }
+                            if (!equal)
+                                merged.joinBoxCoordinateFrom(content, *input, content, guards);
+                        }
                     }
                     continue;
                 }
@@ -956,12 +1022,14 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                            ? memoryVariable(*object, state) : content;
                 };
                 if (routeRow)
-                    ++routeRow->held;
+                    ++routeRow->held, ++(*perBase)[1];
                 const Variable from = sourceAllLive ? content : routedContent(*values);
                 const Variable to = targetAllLive ? content : routedContent(merged);
                 ShapeLap valueLap(routeRow, &MergeShape::Row::value);
                 if (pulled.test_and_set(id))
                 {
+                    if (routeRow)
+                        ++routeRow->firsts;
                     // CFG propagation starts with scalars and lifetimes. A
                     // first write to a canonical object still has default facets.
                     // Released objects may share BlackHole even across routes.
@@ -975,6 +1043,13 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     const bool retained = canImportFresh && id != blackHole &&
                         from == content && to == content && merged.retainsCanonicalBoxCoordinate(
                             content, *values, values->coordinateInitialization(content));
+                    if (routeRow)
+                    {
+                        // Counted only where the retain test applies (canonical, not BlackHole).
+                        const bool gep = SVFUtil::isa<GepObjVar>(object);
+                        ++routeRow->joins; routeRow->equal += retained; (*perBase)[2] += retained;
+                        routeRow->gepJoins += gep; routeRow->gepEqual += gep && retained;
+                    }
                     if (!retained)
                         merged.joinValueFrom(to, *values, from);
                 }

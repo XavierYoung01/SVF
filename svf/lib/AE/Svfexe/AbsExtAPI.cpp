@@ -33,6 +33,11 @@
 
 #include <cmath>
 #include "AE/Svfexe/AbstractInterpretation.h"
+namespace SVF
+{
+bool aeGepOriginOn();
+void aeGepOriginNote(const char* cls, const BaseObjVar* root, const std::string& fun, const std::string& where);
+}
 #include "Graphs/PAG.h"
 #include "Util/Options.h"
 
@@ -727,7 +732,10 @@ Location AbsExtAPI::getStringField(const ObjVar& object, u32_t index)
     if (offset < 0 || offset >= base->getNumOfElements() ||
             offset >= base->getMaxFieldOffsetLimit() || offset >= Options::MaxFieldLimit())
         return Location::null();
+    const u32_t nodes = aeGepOriginOn() ? svfir->getTotalNodeNum() : 0;
     const NodeID field = svfir->getGepObjVar(object.getId(), index);
+    if (aeGepOriginOn() && svfir->getTotalNodeNum() != nodes)
+        aeGepOriginNote("string-model", base, "", "");
     return ae->locationOf(SVFUtil::cast<ObjVar>(svfir->getSVFVar(field)));
 }
 

@@ -41,6 +41,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <map>
+#include <set>
+#include <vector>
 
 namespace SVF
 {
@@ -80,6 +83,98 @@ s64_t scaleGepIndex(s64_t index, u32_t elements)
     std::int64_t scaled;
     return CheckedInt64::mul(index, elements, scaled) ? scaled : CheckedInt64::Min;
 }
+
+// Diagnostic (Room #4767/#4770): AE_GEP_ORIGIN=1 attributes each field object created during the analysis
+// to the GEP whose element index created it, with the index interval and how it was mapped.
+enum GepFlag : unsigned { GepBottom = 1, GepUnbounded = 2, GepClamped = 4, GepDisjoint = 8, GepNegative = 16 };
+const char* gepClass(unsigned flags)
+{
+    return flags & GepDisjoint ? "disjoint->Top" : flags & GepClamped ? "clamped-to-array" :
+           flags & GepUnbounded ? "unbounded" : flags & GepNegative ? "negative" :
+           flags & GepBottom ? "bottom->0" : "finite";
+}
+struct GepOrigin
+{
+    struct Site
+    {
+        std::string fun, loc, offset, index;
+        unsigned flags = 0;
+        unsigned long long created = 0, best = 0;
+        std::map<NodeID, unsigned long long> bases;
+    };
+    std::map<const void*, Site> sites;
+    std::map<NodeID, std::string> names;
+    std::map<NodeID, std::map<std::string, unsigned long long>> byClass;
+    std::map<NodeID, unsigned long long> created;
+    unsigned flags = 0;
+    std::string index;
+    const GepStmt* current = nullptr;
+    ~GepOrigin()
+    {
+        std::map<std::string, unsigned long long> total;
+        for (const auto& [b, m] : byClass)
+            for (const auto& [c, n] : m)
+                total[c] += n;
+        for (const auto& [c, n] : total)
+            fprintf(stderr, "AE_GEP_ORIGIN_CLASS %s %llu\n", c.c_str(), n);
+        std::vector<std::pair<unsigned long long, NodeID>> order;
+        for (const auto& [b, n] : created)
+            order.push_back({n, b});
+        std::sort(order.rbegin(), order.rend());
+        for (std::size_t i = 0; i < order.size() && i < 80; ++i)
+        {
+            const NodeID b = order[i].second;
+            std::string cls;
+            for (const auto& [c, n] : byClass[b])
+                cls += " " + c + "=" + std::to_string(n);
+            fprintf(stderr, "AE_GEP_ORIGIN_BASE %u %s created=%llu%s\n", b, names[b].c_str(), order[i].first, cls.c_str());
+            std::vector<std::pair<unsigned long long, const Site*>> s;
+            for (const auto& [k, site] : sites)
+                if (site.bases.count(b))
+                    s.push_back({site.bases.at(b), &site});
+            std::sort(s.begin(), s.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+            for (std::size_t j = 0; j < s.size() && j < 4; ++j)
+                fprintf(stderr, "AE_GEP_ORIGIN_SITE base=%u fields=%llu class=%s index=%s offset=%s fun=%s %s\n", b, s[j].first,
+                        (s[j].second->offset == "loop-address-growth" || s[j].second->offset == "string-model" ? s[j].second->offset.c_str() : gepClass(s[j].second->flags)), s[j].second->index.c_str(), s[j].second->offset.c_str(),
+                        s[j].second->fun.c_str(), s[j].second->loc.c_str());
+        }
+    }
+};
+GepOrigin& gepOrigin()
+{
+    static GepOrigin origin;
+    return origin;
+}
+const bool gepOriginOn = std::getenv("AE_GEP_ORIGIN") != nullptr;
+
+} // namespace
+
+/// AE_GEP_ORIGIN for creators outside getGepObjAddrs (loop address growth, string models).
+bool aeGepOriginOn() { return gepOriginOn; }
+void aeGepOriginNote(const char* cls, const BaseObjVar* root, const std::string& fun, const std::string& where)
+{
+    static std::set<std::string> keys;
+    GepOrigin& o = gepOrigin();
+    const NodeID b = root->getId();
+    if (!o.names.count(b))
+        o.names[b] = root->getValueName() + "@" +
+                     (root->getICFGNode() && root->getICFGNode()->getFun() ? root->getICFGNode()->getFun()->getName() : std::string("glob")) +
+                     " " + (root->getICFGNode() ? root->getICFGNode()->getSourceLoc() : std::string());
+    o.byClass[b][cls]++;
+    o.created[b]++;
+    GepOrigin::Site& site = o.sites[&*keys.insert(std::string(cls) + "|" + fun + "|" + where).first];
+    if (site.fun.empty())
+    {
+        site.fun = fun;
+        site.loc = where;
+        site.offset = cls;
+    }
+    site.bases[b]++;
+    site.created++;
+}
+
+namespace
+{
 
 bool constantInterval(const ValVar* value, SVF::Interval& interval)
 {
@@ -132,6 +227,12 @@ SVF::Interval AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
                         return false;
         return true;
     };
+    if (gepOriginOn)
+    {
+        gepOrigin().flags = 0;
+        gepOrigin().index.clear();
+        gepOrigin().current = gep;
+    }
     if (gep->isConstantOffset() && inArray())
         return SVF::Interval::singleton(
                    SVF::Rational(static_cast<s64_t>(gep->accumulateConstantOffset())));
@@ -160,7 +261,15 @@ SVF::Interval AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
                 lower = finiteEndpoint(value.lower(), 0);
                 upper = finiteEndpoint(value.upper(), Options::MaxFieldLimit());
             }
+            if (gepOriginOn)
+            {
+                gepOrigin().index += (gepOrigin().index.empty() ? "" : "+") + value.toString();
+                gepOrigin().flags |= value.isBottom() ? GepBottom :
+                                     (!value.lower().isFinite() || !value.upper().isFinite()) ? GepUnbounded : 0;
+            }
         }
+        if (gepOriginOn && SVFUtil::isa<SVFPointerType>(type) && lower < 0)
+            gepOrigin().flags |= GepNegative;
 
         if (SVFUtil::isa<SVFPointerType>(type))
         {
@@ -176,10 +285,16 @@ SVF::Interval AbstractInterpretation::getGepElementIndex(const GepStmt* gep)
             // Keep only the in-array indices. For a four-element array,
             // an unknown index gives [0, 3] and [1, 4] gives [1, 3].
             // If the ranges do not overlap, treat the offset as unknown.
+            if (gepOriginOn && (lower < 0 || upper >= static_cast<s64_t>(flattened.size())))
+                gepOrigin().flags |= GepClamped;
             lower = std::max<s64_t>(lower, 0);
             upper = std::min(upper, static_cast<s64_t>(flattened.size()) - 1);
             if (lower > upper)
+            {
+                if (gepOriginOn)
+                    gepOrigin().flags |= GepDisjoint;
                 return SVF::Interval::top();
+            }
             lower = PAG::getPAG()->getFlattenedElemIdx(type, lower);
             upper = PAG::getPAG()->getFlattenedElemIdx(type, upper);
         }
@@ -298,6 +413,9 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
 {
     const SVF::AddressSet bases = getAddressSet(pointer, node);
     SVF::AddressSet result = SVF::AddressSet::bottom();
+    const GepStmt* originSite = gepOriginOn ? gepOrigin().current : nullptr;
+    if (gepOriginOn)
+        gepOrigin().current = nullptr;
     if (offset.isBottom() || !bases.isFinite())
         return result;
     const auto endpoint = [](const SVF::Bound& bound)
@@ -324,11 +442,39 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
             const ObjVar* base = object;
             if (isFreedMemory(location, node))
                 base = SVFUtil::cast<ObjVar>(svfir->getGNode(svfir->getBlackHoleNode()));
+            const u32_t before = gepOriginOn ? svfir->getTotalNodeNum() : 0;
             const NodeID field = svfir->getGepObjVar(base->getId(), index);
+            if (gepOriginOn && svfir->getTotalNodeNum() != before)
+            {
+                GepOrigin& o = gepOrigin();
+                const BaseObjVar* root = svfir->getBaseObject(base->getId());
+                const NodeID b = root ? root->getId() : base->getId();
+                if (!o.names.count(b))
+                    o.names[b] = (root ? root->getValueName() : std::string("?")) + "@" +
+                                 (root && root->getICFGNode() && root->getICFGNode()->getFun() ? root->getICFGNode()->getFun()->getName() : std::string("glob")) + " " + (root && root->getICFGNode() ? root->getICFGNode()->getSourceLoc() : std::string()) + " " + (root ? root->getSourceLoc() : std::string());
+                const char* cls = originSite ? gepClass(o.flags) : "non-gep";
+                o.byClass[b][cls]++;
+                o.created[b]++;
+                GepOrigin::Site& site = o.sites[originSite];
+                if (site.fun.empty())
+                {
+                    site.fun = !originSite ? "non-gep" : originSite->getICFGNode()->getFun() ? originSite->getICFGNode()->getFun()->getName() : "glob";
+                    site.loc = originSite ? originSite->getICFGNode()->getSourceLoc() : "";
+                }
+                site.flags |= originSite ? o.flags : 0;
+                site.bases[b]++;
+                site.created++;
+                if (offset.toString() != site.offset && site.offset.size() < 120)
+                    site.offset += (site.offset.empty() ? "" : "|") + offset.toString();
+                if (originSite && o.index.size() && site.index.find(o.index) == std::string::npos && site.index.size() < 120)
+                    site.index += (site.index.empty() ? "" : "|") + o.index;
+            }
             result.insert(locationOf(SVFUtil::cast<ObjVar>(svfir->getGNode(field))));
         }
     if (bases.contains(Location::searchInterior()))
         result.insert(Location::searchInterior());
+    if (gepOriginOn)
+        gepOrigin().current = nullptr;
     return result;
 }
 
