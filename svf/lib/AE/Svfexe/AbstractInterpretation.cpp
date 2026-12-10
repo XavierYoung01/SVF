@@ -428,16 +428,14 @@ static std::map<std::string, std::uint64_t>& activations()
 
 void AbstractInterpretation::analyse()
 {
-    // Summaries cover the native sparse interpreter and its eager relational
-    // overlay. The integrated and on-demand modes keep state outside the
-    // journaled tables, so they run without the cache.
     static unsigned pass = 0;
     const std::string label = std::to_string(++pass);
     componentMemoChecks_.clear();
-    componentMemo_.activations.beginPass(!ComponentMemoCheckOption() &&
-                                    Options::AESparsity() == AESparsity::Sparse &&
-                                    !RelationalOptions::Integrated() &&
-                                    RelationalOptions::Demand().empty());
+    if (summary::summaryCacheRequested())
+    {
+        SVFUtil::errs() << "-ae-summary-cache was removed (Room #4724)\n";
+        std::exit(2);
+    }
     if (ComponentMemoCheckOption() && memoRetPhase())
         summary::changedKeyRowsFlag() = true;
     analyzeFromAllProgEntries();
@@ -491,7 +489,6 @@ void AbstractInterpretation::analyse()
     }
     memoRetSlots_.clear();
     memoRetOverwritten_ = 0;
-    componentMemo_.activations.endPass(label.c_str());
 }
 
 std::uint64_t AbstractInterpretation::summaryGeneration() const
@@ -1433,37 +1430,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     const FunObjVar* fun = funEntry->getFun();
     if (activationCounts())
         ++activations()[fun->getName()];
-    summary::Cache& cache = componentMemo_.activations;
-    // A called activation whose recorded inputs all equal the current cells
-    // is answered from its summary. Roots run once and are not summarised;
-    // neither are a context's first two activations.
-    bool record = false;
-    std::shared_ptr<const summary::Entry> matched;
-    std::uint64_t generation = 0;
-    std::optional<summary::Cache::Key> key;
-    if (cache.enabled() && caller)
-    {
-        generation = summaryGeneration();
-        key.emplace(funEntry, activeCallContext_);
-        const auto requests = cache.request(*key);
-        const auto entry = cache.lookup(*key, generation);
-        if (entry && !cache.verifying())
-        {
-            cache.replay(*entry, fun);
-            // A replay rewrites the function's tables without running its
-            // entry: the call rule treats it as a new entry.
-            ++entryEpochs_[fun];
-            entryChanges_.fetch_add(1, std::memory_order_relaxed);
-            activeCallContext_.pop_back();
-            return;
-        }
-        matched = entry;
-        record = entry || requests >= 3;
-    }
     if (summary::Journal::recording())
         summary::Journal::get().noteActivation(fun);
-    if (record)
-        summary::Journal::get().push();
 
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
@@ -1631,23 +1599,6 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         }
         else
             componentCovered(comp);
-    }
-    if (record)
-    {
-        // An activation that grew the PAG or the memory layout read a smaller
-        // field set than a replay would see; it is not kept.
-        const bool sameGeneration = summaryGeneration() == generation;
-        std::unique_ptr<summary::Entry> entry = summary::Journal::get().pop(sameGeneration);
-        if (!entry)
-            cache.dropped(sameGeneration);
-        else
-        {
-            entry->generation = generation;
-            if (matched)
-                cache.verify(fun, *matched, *entry);
-            else
-                cache.store(*key, std::move(entry));
-        }
     }
     activeCallContext_.pop_back();
 }

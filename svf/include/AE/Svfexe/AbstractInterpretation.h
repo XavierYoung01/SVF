@@ -701,9 +701,10 @@ protected:
     std::set<std::pair<NodeID, NodeID>> unroutedPointerReads_;
     /// Decision B (-ae-absent-top, Reviewer #4691, #4701): true if the read through pointer is a direct read of a
     /// scalar local of a recursive function (pointer is the local's own alloca) and every path from the function
-    /// entry to the node writes it through that alloca. The lazy cache is not thread-safe (open item for C modes).
+    /// entry to the node writes it through that alloca. The lazy cache is guarded by recursiveMustWrittenMutex_ (C modes).
     bool recursiveLocalMustWritten(const ObjVar& object, const SVFVar* pointer, const ICFGNode* node) const;
     mutable Map<const FunObjVar*, Map<NodeID, NodeBS>> recursiveMustWritten_;
+    mutable std::mutex recursiveMustWrittenMutex_;
     bool needsWalkValue(const ObjVar& object, const State& state) const;
     void materializeWalkValue(const ObjVar& object, State& state) const;
     void representWalkValue(const ObjVar& object, State& state) const;
@@ -748,9 +749,6 @@ protected:
     using ComponentContext = summary::Cache::Context;
     struct ComponentMemo
     {
-        // Function entries can replay exact outputs. Other WTO components
-        // retain the existing input-coverage shortcut.
-        summary::Cache activations;
         summary::JournaledMap<Map<summary::Cache::Key, ComponentInput>,
                 ComponentInputEqual> inputs{"memo-inputs", 40};
         summary::JournaledMap<Map<const ICFGNode*, ComponentContext>> lastContexts{"memo-contexts", 10};

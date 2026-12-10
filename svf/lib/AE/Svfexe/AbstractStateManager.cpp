@@ -927,6 +927,8 @@ bool AbstractInterpretation::recursiveLocalMustWritten(const ObjVar& object, con
     const FunObjVar* fun = node->getFun();
     if (!fun || object.getFunction() != fun)
         return false;
+    // The C modes read from several threads; the per-function result is computed once under the lock.
+    std::lock_guard<std::mutex> lock(recursiveMustWrittenMutex_);
     auto found = recursiveMustWritten_.find(fun);
     if (found == recursiveMustWritten_.end())
     {

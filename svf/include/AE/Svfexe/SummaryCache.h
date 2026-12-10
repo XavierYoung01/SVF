@@ -939,67 +939,16 @@ private:
     T value_;
 };
 
-/// Function activations indexed by (function, calling context).
-class Cache
+/// Component memo keys: (head, calling context). The activation summary cache that used to live here was removed
+/// (Room #4625, #4724); -ae-summary-cache is accepted only as false.
+struct Cache
 {
-public:
     using Context = std::vector<const CallICFGNode*>;
-
     using Key = std::pair<const ICFGNode*, Context>;
-
-    bool enabled() const
-    {
-        return enabled_;
-    }
-    bool verifying() const
-    {
-        return verify_;
-    }
-    /// Start an analysis pass: drop every entry and counter.
-    void beginPass(bool enabled);
-    /// Print this pass's counters.
-    void endPass(const char* label);
-
-    /// Count a request; returns this function and calling context's request count.
-    std::size_t request(const Key& key);
-    /// A stored activation whose inputs equal the current cells, or null.
-    std::shared_ptr<Entry> lookup(const Key& key, std::uint64_t generation);
-    /// Answer an activation: register inputs, write outputs, replay effects.
-    void replay(Entry& entry, const FunObjVar* fun);
-    /// Keep a recorded activation.
-    void store(const Key& key, std::unique_ptr<Entry> entry);
-    /// Verify mode: compare a fresh recording with the entry that matched.
-    void verify(const FunObjVar* fun, const Entry& stored, const Entry& fresh);
-    void dropped(bool poisoned)
-    {
-        ++(poisoned ? poisoned_ : generationChanged_);
-    }
-
-private:
-    struct KeyHash
-    {
-        std::size_t operator()(const Key& key) const;
-    };
-    struct FunctionCounters
-    {
-        std::uint64_t requests = 0, hits = 0, covered = 0, recorded = 0, verified = 0;
-    };
-    /// The table whose input first differed, per failed comparison.
-    std::map<std::string, std::uint64_t> blockers_;
-
-    std::unordered_map<Key, std::vector<std::shared_ptr<Entry>>, KeyHash> buckets_;
-    std::unordered_map<Key, std::size_t, KeyHash> requests_;
-    std::map<const FunObjVar*, FunctionCounters> functions_;
-    std::uint64_t lookups_ = 0, hits_ = 0, stored_ = 0, evicted_ = 0, poisoned_ = 0,
-                  generationChanged_ = 0, compared_ = 0, verified_ = 0, mismatches_ = 0;
-    std::size_t ways_ = 2;
-    std::size_t retentionBudget_ = 640u * 1024 * 1024;
-    std::size_t retainedBytes_ = 0;
-    std::size_t budgetDrops_ = 0;
-    std::uint64_t clock_ = 0;
-    bool enabled_ = false;
-    bool verify_ = false;
 };
+
+/// True if -ae-summary-cache=true was given (the cache was removed; the caller rejects it).
+bool summaryCacheRequested();
 
 } // namespace summary
 } // namespace SVF
