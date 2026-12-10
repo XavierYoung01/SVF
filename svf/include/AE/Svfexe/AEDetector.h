@@ -352,6 +352,8 @@ public:
      * @param node The ICFG node providing context.
      * @return True if the memory access is safe, false otherwise.
      */
+    void detectLoadStore(const ICFGNode* node, const SVFStmt* stmt);
+    static u32_t accessWidthThrough(const GepStmt* gep);
     bool canSafelyAccessMemory(const ValVar *value, const Interval &len,
                                const ICFGNode* node, BufferOverflowInfo* info = nullptr,
                                const SVFVar* count = nullptr);

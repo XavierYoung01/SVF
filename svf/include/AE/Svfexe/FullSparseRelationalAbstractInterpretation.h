@@ -31,7 +31,8 @@ namespace SVF
 class FullSparseRelationalAbstractInterpretation : public FullSparseAbstractInterpretation
 {
 public:
-    bool relationalOffsetBelowSize(const GepStmt* gep, const AddrStmt* address, const ICFGNode* node) override;
+    bool relationalOffsetBelowSize(const GepStmt* gep, const AddrStmt* address, const ICFGNode* node,
+                                   u32_t slack = 0) override;
     using Base = FullSparseAbstractInterpretation;
     FullSparseRelationalAbstractInterpretation();
     void runOnModule() override;

@@ -2428,10 +2428,12 @@ bool FullSparseRelationalAbstractInterpretation::hostedArgvIndexBelowArgc(
 }
 
 bool FullSparseRelationalAbstractInterpretation::relationalOffsetBelowSize(const GepStmt* gep, const AddrStmt* address,
-        const ICFGNode* node)
+        const ICFGNode* node, u32_t slack)
 {
+    // v2.4.4: slack = access width - 1; the last byte offset + slack must stay below the size.
     if (address->isHostedArgv())
-        return hostedArgvIndexBelowArgc(gep, address, node, false);
+        return slack < gep->getAccessPath().gepSrcPointeeType()->getByteSize() &&
+               hostedArgvIndexBelowArgc(gep, address, node, false);
 
     // Size(o) prototype (D-049): the byte count of a heap allocation is its
     // single size operand s, an SSA value. If the GEP base is the allocation's
@@ -2480,7 +2482,8 @@ bool FullSparseRelationalAbstractInterpretation::relationalOffsetBelowSize(const
             }))
                 continue;
             const Interval bound = pack->bound(offset - LinearExpression(n));
-            const bool proved = bound.upper().isFinite() && bound.upper().value() <= Rational(-1);
+            const bool proved = bound.upper().isFinite() &&
+                                bound.upper().value() <= Rational(-1) - Rational(static_cast<s64_t>(slack));
             if (dbg)
                 SVFUtil::errs() << "AE_SIZE gep=" << gep->getEdgeID() << " node=" << node->getId()
                                 << " size=" << size->getId() << " bound=" << bound.toString()

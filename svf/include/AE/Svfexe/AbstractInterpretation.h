@@ -337,7 +337,7 @@ protected:
     /// symbolic size (Size(o) prototype); the Box engine has none.
     virtual bool hostedArgvIndexBelowArgc(const GepStmt*, const AddrStmt*,
                                          const ICFGNode*, bool strict, u32_t firstSlot = 0);
-    virtual bool relationalOffsetBelowSize(const GepStmt*, const AddrStmt*, const ICFGNode*)
+    virtual bool relationalOffsetBelowSize(const GepStmt*, const AddrStmt*, const ICFGNode*, u32_t /*slack*/ = 0)
     {
         return false;
     }

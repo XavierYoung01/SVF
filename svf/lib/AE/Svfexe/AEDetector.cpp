@@ -199,6 +199,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     });
                 const Interval gepOffset = ae.getGepByteOffset(gep, ctypeTable);
                 updateGepObjOffsetFromBase(node, lhsVal, objAddrs, gepOffset);
+                const u32_t width = accessWidthThrough(gep);
                 for (const auto& addr : targets)
                 {
                     const ObjVar* object = ae.objectAt(addr);
@@ -229,8 +230,11 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                                    allocation, base, gepOffset, object});
                         continue;
                     }
-                    // Calculate access offset and check for potential overflow
-                    Interval accessOffset = accessOffsetForObject(*this, object, gepOffset);
+                    // Calculate access offset and check for potential overflow. v2.4.4: loads and stores
+                    // through this GEP's result access `width` bytes, so the last byte offset + width - 1
+                    // must lie below the size (Boss #4381).
+                    Interval accessOffset = add(accessOffsetForObject(*this, object, gepOffset),
+                                                integerInterval(width - 1));
                     if (std::getenv("AE_RELATIONAL_SIZE_DEBUG") && upperAtLeast(accessOffset, lower))
                         SVFUtil::errs() << "AE_SIZE_CAND gep=" << gep->getEdgeID() << " node=" << node->getId()
                                         << " alloc=" << (allocation ? 1 : 0) << " base=" << SVFUtil::isa<BaseObjVar>(object)
@@ -243,7 +247,8 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         const auto& indices = gep->getOffsetVarAndGepTypePairVec();
                         if (!SVFUtil::isa<BaseObjVar>(object) || indices.size() != 1 ||
                                 !SVFUtil::isa<SVFPointerType>(indices.front().second) ||
-                                !gep->getAccessPath().gepSrcPointeeType()->isPointerTy())
+                                !gep->getAccessPath().gepSrcPointeeType()->isPointerTy() ||
+                                width > gep->getAccessPath().gepSrcPointeeType()->getByteSize())
                             outOfBounds = true;
                         else
                         {
@@ -258,7 +263,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                         }
                     }
                     else if (outOfBounds && !badStart && allocation && SVFUtil::isa<BaseObjVar>(object))
-                        outOfBounds = !ae.relationalOffsetBelowSize(gep, allocation, node);
+                        outOfBounds = !ae.relationalOffsetBelowSize(gep, allocation, node, width - 1);
                     if (outOfBounds)
                     {
                         addBugToReporter(stmt->getICFGNode(),
@@ -275,6 +280,8 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     gepOffset
                 }, stmt);
             }
+            else if (!observer_ && (SVFUtil::isa<LoadStmt>(stmt) || SVFUtil::isa<StoreStmt>(stmt)))
+                detectLoadStore(node, stmt);
         }
     }
     else
@@ -303,6 +310,75 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                 }
         }
     }
+}
+
+/// v2.4.4: the widest load or store made directly through the GEP's result (1 if none). Stores count only when the
+/// GEP result is the address written, not the value stored.
+u32_t BufOverflowDetector::accessWidthThrough(const GepStmt* gep)
+{
+    u32_t width = 1;
+    auto* pointer = const_cast<ValVar*>(gep->getLHSVar());
+    for (const SVFStmt* edge : pointer->getOutgoingEdges(SVFStmt::Load))
+        if (const SVFType* type = SVFUtil::cast<LoadStmt>(edge)->getLHSVar()->getType())
+            width = std::max(width, type->getByteSize());
+    for (const SVFStmt* edge : pointer->getIncomingEdges(SVFStmt::Store))
+        if (const SVFType* type = SVFUtil::cast<StoreStmt>(edge)->getRHSVar()->getType())
+            width = std::max(width, type->getByteSize());
+    return width;
+}
+
+/// v2.4.4 (Boss #4381, Reviewer #4378): a load or store reads or writes `width` bytes at its pointer. The GEP
+/// check only bounds the offset where a pointer is formed, so a dereference with no GEP (`*p` on malloc(0),
+/// `*argv`, `*__errno_location()`) had no query, and a wide access at an in-bounds offset (`*(int *)(buf + 7)` on
+/// char buf[8]) was never compared with the object size. Check offset + width <= size through
+/// canSafelyAccessMemory, the function the external-call rules use. An access through the address of a stack or
+/// global object of constant size at least `width` is in bounds by construction and gets no row.
+void BufOverflowDetector::detectLoadStore(const ICFGNode* node, const SVFStmt* stmt)
+{
+    const ValVar* pointer = nullptr;
+    const SVFType* type = nullptr;
+    if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
+    {
+        pointer = load->getRHSVar();
+        type = load->getLHSVar()->getType();
+    }
+    else
+    {
+        const auto* store = SVFUtil::cast<StoreStmt>(stmt);
+        pointer = store->getLHSVar();
+        type = store->getRHSVar()->getType();
+    }
+    const u32_t width = type && type->getByteSize() > 0 ? type->getByteSize() : 1;
+    for (const SVFStmt* edge : const_cast<ValVar*>(pointer)->getIncomingEdges(SVFStmt::Gep))
+    {
+        // The GEP's own check covers this access, width included (accessWidthThrough), when detect() visits it on
+        // a non-call node of this function that has a source location. A constant GEP expression folded into an
+        // operand (`f(tab[5])`) sits on a node with no location, so its row has no line; check the access here too.
+        const ICFGNode* gepNode = edge->getICFGNode();
+        if (gepNode && !SVFUtil::isa<CallICFGNode>(gepNode) && gepNode->getFun() == node->getFun() &&
+                !gepNode->getSourceLoc().empty())
+        {
+            const auto& stmts = gepNode->getSVFStmts();
+            if (std::find(stmts.begin(), stmts.end(), edge) != stmts.end())
+                return;
+        }
+    }
+    if (pointer->hasIncomingEdges(SVFStmt::Addr))
+    {
+        bool direct = true;
+        for (const SVFStmt* edge : const_cast<ValVar*>(pointer)->getIncomingEdges(SVFStmt::Addr))
+        {
+            const auto* object = SVFUtil::dyn_cast<BaseObjVar>(edge->getSrcNode());
+            direct = direct && object && (object->isStack() || object->isGlobalObj()) && !object->isHeap() &&
+                     object->isConstantByteSize() && object->getByteSizeOfObj() >= width;
+        }
+        if (direct)
+            return;
+    }
+    QueryLedger::instance().visit(node, stmt, "buffer-overflow");
+    BufferOverflowInfo info;
+    if (!canSafelyAccessMemory(pointer, integerInterval(width - 1), node, &info))
+        addBugToReporter(node, info, stmt);
 }
 
 /**
