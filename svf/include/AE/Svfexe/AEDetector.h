@@ -68,6 +68,7 @@ public:
         Checked,
         UncheckedPointer,
         NoPointer,
+        NoAccess,  ///< named intrinsic that never reads or writes through its pointer (Boss #4136.1): no row
     };
     /// The detector's class for an external call; the census uses the same test.
     static ExtCallClass classifyExtCall(const CallICFGNode* call, DetectorKind kind);

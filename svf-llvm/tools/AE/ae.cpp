@@ -131,7 +131,7 @@ int main(int argc, char** argv)
     // functions (detect() sees only direct callees). Exits after printing.
     if (std::getenv("AE_EXTCALL_CENSUS"))
     {
-        std::size_t indirect = 0, indirectExt = 0;
+        std::size_t indirect = 0, indirectExt = 0, indirectUnresolved = 0;
         for (auto it = pag->getICFG()->begin(); it != pag->getICFG()->end(); ++it)
         {
             const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second);
@@ -140,6 +140,13 @@ int main(int argc, char** argv)
             if (call->isIndirectCall())
             {
                 ++indirect;
+                // getIndCSCallees reads end() at a site with no resolved target
+                // (its assert is compiled out): count those sites instead (#4136.2).
+                if (!ander->getCallGraph()->hasIndCSCallees(call))
+                {
+                    ++indirectUnresolved;
+                    continue;
+                }
                 std::string ext;
                 for (const FunObjVar* callee : ander->getCallGraph()->getIndCSCallees(call))
                     if (SVFUtil::isExtCall(callee))
@@ -164,7 +171,8 @@ int main(int argc, char** argv)
                             << " nd=" << AEDetector::extCallClassName(AEDetector::classifyExtCall(call, AEDetector::NULL_DEREF))
                             << " node=" << call->getId() << " loc=" << call->getSourceLoc() << '\n';
         }
-        SVFUtil::outs() << "AE_EXTCALL_INDIRECT_SITES total=" << indirect << " with_external=" << indirectExt << '\n';
+        SVFUtil::outs() << "AE_EXTCALL_INDIRECT_SITES total=" << indirect << " unresolved=" << indirectUnresolved
+                        << " with_external=" << indirectExt << '\n';
         return 0;
     }
     AbstractInterpretation& ae = AbstractInterpretation::getAEInstance();
