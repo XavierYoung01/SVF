@@ -38,6 +38,7 @@
 #include "Util/ExtAPI.h"
 
 #include <cassert>
+#include <mutex>
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
@@ -320,6 +321,30 @@ void AbstractInterpretation::initUnknownSizeCap()
     // (memset, calloc, walk markers) always include it.
     for (NodeID id : unknownSizeBases_)
         unknownSizeSummaries_.insert(svfir->getGepObjVar(id, cap));
+}
+
+void AbstractInterpretation::initCountedAllocationBases()
+{
+    static std::once_flag once;
+    std::call_once(once, [this]
+    {
+        for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Addr))
+        {
+            const auto* address = SVFUtil::cast<AddrStmt>(statement);
+            const BaseObjVar* base = svfir->getBaseObject(address->getRHSVarID());
+            if (!base || base->isHeap() || address->getArrSize().empty())
+                continue;
+            for (const SVFVar* size : address->getArrSize())
+            {
+                const auto* constant = SVFUtil::dyn_cast<ConstIntValVar>(size);
+                if (!constant || constant->getSExtValue() != 1)
+                {
+                    countedAllocationBases_.insert(base->getId());
+                    break;
+                }
+            }
+        }
+    });
 }
 
 bool AbstractInterpretation::unknownSizeCapped(const BaseObjVar* base) const
@@ -1495,6 +1520,8 @@ bool AbstractInterpretation::canStrongStore(
     if (!pointees.isSingleton() || isUnknownSizeSummary(&object))
         return false;
     const BaseObjVar* base = staticMemoryCell(object).base;
+    if (base && countedAllocationBases_.count(base->getId()))
+        return false;
     {
         const NodeID id = object.getId();
         const auto* pta = preAnalysis->getPointerAnalysis();

@@ -801,6 +801,12 @@ protected:
     /// N itself, e.g. to field 0 for a one-element VLA type).
     std::set<NodeID> unknownSizeSummaries_;
     void initUnknownSizeCap();
+    /// Non-heap bases allocated with an element count other than the
+    /// constant 1 (alloca T, %n): PAG folds every element onto T's fields,
+    /// so one field stands for many cells and takes no strong update
+    /// (Room #4816; independent of -ae-unknown-size-cap).
+    std::set<NodeID> countedAllocationBases_;
+    void initCountedAllocationBases();
     /// -ae-loop-skip-repeat guard (v2.4.1): what a loop body pass may read
     /// that the pass itself can grow.
     struct LoopPassStamp
