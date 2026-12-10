@@ -31,6 +31,7 @@
 #include <AE/Svfexe/AbstractInterpretation.h>
 #include "AE/Core/AddressDomain.h"
 #include "AE/Svfexe/RelationalOptions.h"
+#include <cstring>
 #include <limits>
 #include <algorithm>
 
@@ -60,7 +61,7 @@ int AEDetector::memoryApiType(const CallICFGNode* call)
         const std::string& name = fun->getName();
         if (name.compare(0, 11, "llvm.memcpy") == 0 || name.compare(0, 12, "llvm.memmove") == 0)
             extType = AbsExtAPI::MEMCPY;
-        else if (name.compare(0, 11, "llvm.memset") == 0)
+        else if (name.compare(0, 11, "llvm.memset") == 0 || name == "memset")
             extType = AbsExtAPI::MEMSET;
     }
     return extType;
@@ -76,6 +77,20 @@ AEDetector::ExtCallClass AEDetector::classifyExtCall(const CallICFGNode* call, D
     if (kind == BUF_OVERFLOW && call->getCalledFunction() &&
             call->getCalledFunction()->getName() == "strlen" && call->arg_size() >= 1)
         return ExtCallClass::Checked;
+    // Boss #4136.1: these intrinsics take a pointer but never read or write
+    // through it (prefetch does not trap), so they get no row. Any other
+    // pointer-taking intrinsic stays Unknown until it is named here.
+    if (const FunObjVar* fun = call->getCalledFunction())
+    {
+        const std::string& name = fun->getName();
+        for (const char* base : {"llvm.prefetch", "llvm.lifetime.start", "llvm.lifetime.end",
+                                 "llvm.objectsize", "llvm.stackrestore"})
+        {
+            const std::size_t n = std::strlen(base);
+            if (name.compare(0, n, base) == 0 && (name.size() == n || name[n] == '.'))
+                return ExtCallClass::NoAccess;
+        }
+    }
     // The PAG gives llvm.va_start/va_end/va_copy no actual parameters, but each
     // takes a va_list pointer.
     if (call->getCalledFunction() && call->getCalledFunction()->getName().compare(0, 8, "llvm.va_") == 0)
@@ -98,6 +113,8 @@ const char* AEDetector::extCallClassName(ExtCallClass c)
         return "unchecked-pointer";
     case ExtCallClass::NoPointer:
         return "no-pointer";
+    case ExtCallClass::NoAccess:
+        return "no-access";
     }
     return "?";
 }
@@ -295,6 +312,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     QueryLedger::instance().markUnchecked(node, nullptr, "buffer-overflow");
                     break;
                 case ExtCallClass::NoPointer:
+                case ExtCallClass::NoAccess:
                     break;
                 }
         }
@@ -388,6 +406,10 @@ void BufOverflowDetector::initExtAPIBufOverflowCheckRules()
     extAPIBufOverflowCheckRules["bcopy"] = {{0, 2}, {1, 2}};
     extAPIBufOverflowCheckRules["memccpy"] = {{0, 3}, {1, 3}};
     extAPIBufOverflowCheckRules["__memmove_chk"] = {{0, 2}, {1, 2}};
+    // v2.4.3: plain memcpy (annotated MEMCPY) and memset (classed MEMSET by name,
+    // Boss #4142 F2) had no rule, so they would fall to the unresolved May.
+    extAPIBufOverflowCheckRules["memcpy"] = {{0, 2}, {1, 2}};
+    extAPIBufOverflowCheckRules["memset"] = {{0, 2}};
     extAPIBufOverflowCheckRules["llvm_memset"] = {{0, 2}};
     extAPIBufOverflowCheckRules["llvm_memset_p0i8_i32"] = {{0, 2}};
     extAPIBufOverflowCheckRules["llvm_memset_p0i8_i64"] = {{0, 2}};
@@ -716,8 +738,16 @@ bool BufOverflowDetector::detectStrcat(const CallICFGNode *call, BufferOverflowI
     if (std::find(strcatGroup.begin(), strcatGroup.end(), name) != strcatGroup.end() ||
             std::find(strncatGroup.begin(), strncatGroup.end(), name) != strncatGroup.end())
     {
+        // The detector runs on the post-state (AbstractInterpretation::handleICFGNode
+        // calls detect() after handleCallSite), so dst already holds the result:
+        // handleStringCopy writes the concatenation exactly only when its last byte
+        // fits every target (admitsByteSpan), and otherwise weakens dst to Top bytes,
+        // whose strlen has no upper bound (May). So strlen(dst) is the whole write.
         const ValVar* destination = call->getArgument(0);
         const Interval length = ae.getUtils()->getStrlen(destination, call);
+        if (std::getenv("AE_MEMRULE_TRACE"))
+            SVFUtil::outs() << "AE_STRCAT callee=" << name << " node=" << call->getId()
+                            << " dst_len_after=" << length.toString() << '\n';
         return canSafelyAccessMemory(destination,
                                      ae.getUtils()->getStringLastByte(call, length), call, &info);
     }
@@ -826,6 +856,7 @@ void NullptrDerefDetector::detect(const ICFGNode* node)
                 QueryLedger::instance().markUnchecked(node, nullptr, "null-dereference");
                 break;
             case ExtCallClass::NoPointer:
+            case ExtCallClass::NoAccess:
                 break;
             }
         }
