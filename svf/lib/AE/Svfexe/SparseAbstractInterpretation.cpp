@@ -42,6 +42,8 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+
+namespace SVF { namespace ovl { extern thread_local int probeKind; } }
 #include <string>
 
 namespace SVF
@@ -447,6 +449,12 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
         const ICFGNode* predecessor = edge->getSrcNode();
         // C: other call sites are not read at all (overlays keep them elsewhere).
         if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor)) continue;
+        struct ProbeKind
+        {
+            int saved;
+            explicit ProbeKind(int kind) : saved(ovl::probeKind) { ovl::probeKind = kind; }
+            ~ProbeKind() { ovl::probeKind = saved; }
+        } probeKind(SVFUtil::isa<CallCFGEdge>(edge) ? 1 : 0);
         if (!hasAbsState(predecessor)) continue;
         const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
         if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;

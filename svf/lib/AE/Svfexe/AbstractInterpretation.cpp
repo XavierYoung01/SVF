@@ -378,6 +378,57 @@ void AbstractInterpretation::analyse()
     // journaled tables, so they run without the cache.
     static unsigned pass = 0;
     const std::string label = std::to_string(++pass);
+    if (const char* diag = std::getenv("AE_DIAG_RECURSION"))
+    {
+        // Diagnostic (Room #4050/#4054): recursive functions reachable from main whose call sites lie in two or
+        // more non-recursive functions; entering one from such a caller probes the others' call nodes.
+        CallGraph* cg = preAnalysis->getPointerAnalysis()->getCallGraph();
+        Set<const CallGraphNode*> reach;
+        std::vector<const CallGraphNode*> work;
+        for (const auto& item : *cg)
+            if (item.second->getFunction() && item.second->getFunction()->getName() == "main")
+                work.push_back(item.second);
+        while (!work.empty())
+        {
+            const CallGraphNode* n = work.back();
+            work.pop_back();
+            if (!reach.insert(n).second)
+                continue;
+            for (const CallGraphEdge* e : n->getOutEdges())
+                work.push_back(e->getDstNode());
+        }
+        std::size_t recursive = 0, construct = 0, constructSites = 0;
+        for (const CallGraphNode* n : reach)
+        {
+            const FunObjVar* fun = n->getFunction();
+            if (!fun || !isRecursiveFun(fun))
+                continue;
+            ++recursive;
+            std::set<std::string> callers;
+            std::size_t sites = 0;
+            for (CallGraphEdge* e : n->getInEdges())
+            {
+                const FunObjVar* caller = e->getSrcNode()->getFunction();
+                if (!caller || isRecursiveFun(caller) || !reach.count(e->getSrcNode()))
+                    continue;
+                sites += e->getDirectCalls().size() + e->getIndirectCalls().size();
+                callers.insert(caller->getName());
+            }
+            if (callers.size() < 2)
+                continue;
+            ++construct;
+            constructSites += sites;
+            std::string list;
+            for (const std::string& c : callers)
+                list += " " + c;
+            std::fprintf(stderr, "AE_DIAG_REC fun=%s non_recursive_callers=%zu sites=%zu callers:%s\n",
+                         fun->getName().c_str(), callers.size(), sites, list.c_str());
+        }
+        std::fprintf(stderr, "AE_DIAG_REC_TOTAL reachable=%zu recursive=%zu construct=%zu construct_sites=%zu\n",
+                     reach.size(), recursive, construct, constructSites);
+        if (std::string(diag) == "exit")
+            std::exit(0);
+    }
     componentMemoChecks_.clear();
     componentMemo_.activations.beginPass(!ComponentMemoCheckOption() &&
                                     Options::AESparsity() == AESparsity::Sparse &&

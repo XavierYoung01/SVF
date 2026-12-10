@@ -811,6 +811,11 @@ static std::vector<void (*)(void*)> drops;
 static std::vector<void (*)(void*, std::size_t)> keeps;
 std::atomic<std::uint64_t> made{0}, live{0}, peak{0}, fallbacks{0}, viaReads{0}, prevTaken{0},
     recordsStored{0}, recordsMoved{0}, hitsFromPrev{0}, viaAbsent{0};
+/// Diagnostic (AE_OVL_STRICT_LOG, Room #4050): fallbacks split by whether the read is an entry probe of a
+/// call site (set by SemiSparseAbstractInterpretation::mergeStatesFromPredecessors around call edges).
+thread_local int probeKind = 0;
+thread_local std::size_t readerNode = 0; // diagnostic: node + 1 of the innermost OvlAt scope
+std::atomic<std::uint64_t> fallbacksEntryProbe{0}, fallbacksOther{0}, fallbacksSharedReader{0}, fallbacksOtherReader{0};
 // Checks under AE_OVL_STRICT, one thread. The context of each head's latest run or hit, as
 // C's global lastContexts would hold it, to count hits C's check also allows.
 std::unordered_map<NodeID, summary::Cache::Context> shadowLast;
@@ -954,6 +959,30 @@ Frame* resolve(std::size_t node)
         return nullptr;
     }
     fallbacks.fetch_add(1, std::memory_order_relaxed);
+    (probeKind == 1 ? fallbacksEntryProbe : fallbacksOther).fetch_add(1, std::memory_order_relaxed);
+    {
+        const std::size_t r = readerNode ? readerNode - 1 : funOf.size();
+        const bool sharedReader = r < funOf.size() && funOf[r] < 0;
+        (sharedReader ? fallbacksSharedReader : fallbacksOtherReader).fetch_add(1, std::memory_order_relaxed);
+    }
+    static const bool strictLog = std::getenv("AE_OVL_STRICT_LOG") != nullptr;
+    if (strict && strictLog)
+    {
+        static std::atomic<int> printed{0};
+        if (printed.fetch_add(1) < 40)
+        {
+            std::fprintf(stderr, "AE_OVL_FALLBACK kind=%s node %zu of overlay function %d (via=%u) reader=%zd\n",
+                         probeKind == 1 ? "entry-probe" : "other", node, f, via ? via - 1 : 0u,
+                         (std::ptrdiff_t)readerNode - 1);
+            if (describe)
+            {
+                describe(node);
+                if (readerNode)
+                    describe(readerNode - 1);
+            }
+        }
+        return nullptr;
+    }
     if (strict)
     {
         std::fprintf(stderr, "AE_OVL_STRICT: node %zu of overlay function %d read outside its activation (via=%u)\n",
@@ -1000,6 +1029,8 @@ bool AbstractInterpretation::ovlHead(const ICFGNode* node)
 
 AbstractInterpretation::OvlAt::OvlAt(const ICFGNode* node) : saved(ovl::via)
 {
+    if (node)
+        ovl::readerNode = node->getId() + 1; // diagnostic only; not restored (innermost scope wins)
     const auto* ret = node ? SVFUtil::dyn_cast<RetICFGNode>(node) : nullptr;
     ovl::via = ret ? ret->getCallICFGNode()->getId() + 1 : 0;
 }
@@ -1034,6 +1065,10 @@ void AbstractInterpretation::ovlReport()
                  (unsigned long long)ovl::viaAbsent.load(),
                  (unsigned long long)ovl::fallbacks.load(), sharedTables, componentMemo_.inputs.size(),
                  (unsigned long long)ovl::memoStored.load(), (unsigned long long)ovl::splitOverlay.load());
+    std::fprintf(stderr, "AE_OVL_FALLBACKS entry_probe=%llu other=%llu reader_shared=%llu reader_other=%llu\n",
+                 (unsigned long long)ovl::fallbacksEntryProbe.load(), (unsigned long long)ovl::fallbacksOther.load(),
+                 (unsigned long long)ovl::fallbacksSharedReader.load(),
+                 (unsigned long long)ovl::fallbacksOtherReader.load());
     // Post-analysis reads (digest, reports) see the shared slots only.
     ovl::sharedRecords.clear();
     ovl::on = false;
@@ -1915,8 +1950,18 @@ bool AbstractInterpretation::entryJoins(const ICFGNode* entry, const ICFGNode* c
     if (!entryCallerOnly())
         return true;
     const ComponentContext& context = callContext();
-    if (context.empty() || !context.back() || isRecursiveFun(entry->getFun()))
+    if (context.empty() || !context.back())
         return true;
+    if (isRecursiveFun(entry->getFun()))
+    {
+        // Prototype (Room #4050): a recursive callee's entry joins its activating site and the call sites inside
+        // its own call-graph SCC (the recursion's back calls, in shared tables); other callers' sites are read by
+        // their own activations. AE_REC_ENTRY_ALL=1 restores the join over every call site.
+        static const bool all = std::getenv("AE_REC_ENTRY_ALL") != nullptr;
+        if (all || callSite == context.back())
+            return true;
+        return preAnalysis->getPointerAnalysis()->inSameCallGraphSCC(callSite->getFun(), entry->getFun());
+    }
     return callSite == context.back();
 }
 
