@@ -1933,8 +1933,17 @@ bool AbstractInterpretation::entryJoins(const ICFGNode* entry, const ICFGNode* c
     if (capOn() && capTopEntry(entry))
         return false;
     const ComponentContext& context = callContext();
+    static const bool recEntryAll = std::getenv("AE_REC_ENTRY_ALL") != nullptr;
     if (context.empty() || !context.back())
+    {
+        // A root's empty call string (main, or a post-pass root): the root's own entry has no activating site. Another
+        // member of a recursive root's SCC is entered through a skipped back call, so like any recursive entry it
+        // joins the call sites inside its SCC only; its outside callers run in their own activations (under the
+        // post-pass they have no frame at all: Room #4956, regress ctxdepth/rec_root_member).
+        if (!recEntryAll && isRecursiveFun(entry->getFun()))
+            return preAnalysis->getPointerAnalysis()->inSameCallGraphSCC(callSite->getFun(), entry->getFun());
         return true;
+    }
     if (isRecursiveFun(entry->getFun()))
     {
         // A recursive callee's entry joins its activating site and the call sites
