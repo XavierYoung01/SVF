@@ -727,7 +727,7 @@ Location AbsExtAPI::getStringField(const ObjVar& object, u32_t index)
     if (offset < 0 || offset >= base->getNumOfElements() ||
             offset >= base->getMaxFieldOffsetLimit() || offset >= Options::MaxFieldLimit())
         return Location::null();
-    const NodeID field = svfir->getGepObjVar(object.getId(), index);
+    const NodeID field = ae->cappedGepObjVar(&object, index);
     return ae->locationOf(SVFUtil::cast<ObjVar>(svfir->getSVFVar(field)));
 }
 
@@ -849,6 +849,10 @@ Interval AbsExtAPI::getStrlen(const ValVar* var, const ICFGNode* node)
                 break;
             const Interval value = ae->getMemoryInterval(field, node);
             const bool zero = value.isZero();
+            // Past the summary field every offset reads the same cell: only a
+            // definite zero there bounds the length (Room #4780).
+            if (!zero && ae->isUnknownSizeSummary(ae->objectAt(field)))
+                break;
             const bool excludesZero = nonzeroPrefix && !value.isBottom() &&
                                       !value.contains(Rational(0));
             nonzeroPrefix = false;
@@ -984,7 +988,7 @@ void AbsExtAPI::handleStringCopy(const CallICFGNode* call,
                 continue;
             Interval stored = value;
             AddressSet addresses = AddressSet::bottom();
-            if (weak)
+            if (weak || ae->isUnknownSizeSummary(ae->objectAt(field)))
             {
                 if (ae->hasMemoryValue(field, call))
                 {

@@ -40,6 +40,7 @@ struct RelationalOptions
     static const Option<bool> ExternalGlobals;
     static const Option<bool> WidenLoopValues;
     static const Option<u32_t> LoopAddressGrowth;
+    static const Option<u32_t> UnknownSizeCap;
     static const Option<bool> HostedArgv;
     static const Option<bool> GetoptBounds;
     /// Check every strlen read, then apply the capacity bound on proved reads.

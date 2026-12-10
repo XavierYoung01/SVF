@@ -299,6 +299,54 @@ SVF::Interval AbstractInterpretation::getGepByteOffset(const GepStmt* gep, bool 
     return result;
 }
 
+void AbstractInterpretation::initUnknownSizeCap()
+{
+    const u32_t cap = RelationalOptions::UnknownSizeCap();
+    if (!cap || !unknownSizeBases_.empty())
+        return;
+    for (const SVFStmt* statement : svfir->getSVFStmtSet(SVFStmt::Addr))
+    {
+        const auto* address = SVFUtil::cast<AddrStmt>(statement);
+        const BaseObjVar* base = svfir->getBaseObject(address->getRHSVarID());
+        if (!base || base->isConstantByteSize() || svfir->isNullOrBlkObj(base->getId()))
+            continue;
+        bool constantSize = !address->getArrSize().empty();
+        for (const SVFVar* size : address->getArrSize())
+            constantSize = constantSize && SVFUtil::isa<ConstIntValVar>(size);
+        if (!constantSize)
+            unknownSizeBases_.insert(base->getId());
+    }
+    // Create each summary field now, so walks over the base's fields
+    // (memset, calloc, walk markers) always include it.
+    for (NodeID id : unknownSizeBases_)
+        unknownSizeSummaries_.insert(svfir->getGepObjVar(id, cap));
+}
+
+bool AbstractInterpretation::unknownSizeCapped(const BaseObjVar* base) const
+{
+    return base && !unknownSizeBases_.empty() && unknownSizeBases_.count(base->getId());
+}
+
+bool AbstractInterpretation::isUnknownSizeSummary(const ObjVar* object) const
+{
+    return object && !unknownSizeSummaries_.empty() && unknownSizeSummaries_.count(object->getId());
+}
+
+NodeID AbstractInterpretation::cappedGepObjVar(const ObjVar* object, APOffset index)
+{
+    const BaseObjVar* base = svfir->getBaseObject(object->getId());
+    if (unknownSizeCapped(base))
+    {
+        // Fold by the absolute field: the pointee's own field plus the index.
+        const auto* gep = SVFUtil::dyn_cast<GepObjVar>(object);
+        const APOffset field = (gep ? gep->getConstantFieldIdx() : 0) + index;
+        const auto cap = static_cast<APOffset>(RelationalOptions::UnknownSizeCap());
+        if (field >= cap)
+            return svfir->getGepObjVar(base->getId(), cap);
+    }
+    return svfir->getGepObjVar(object->getId(), index);
+}
+
 SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
     const ValVar* pointer, const SVF::Interval& offset, const ICFGNode* node)
 {
@@ -330,7 +378,7 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
             const ObjVar* base = object;
             if (isFreedMemory(location, node))
                 base = SVFUtil::cast<ObjVar>(svfir->getGNode(svfir->getBlackHoleNode()));
-            const NodeID field = svfir->getGepObjVar(base->getId(), index);
+            const NodeID field = cappedGepObjVar(base, index);
             result.insert(locationOf(SVFUtil::cast<ObjVar>(svfir->getGNode(field))));
         }
     if (bases.contains(Location::searchInterior()))
@@ -1444,7 +1492,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
 bool AbstractInterpretation::canStrongStore(
     const SVF::AddressSet& pointees, const ObjVar& object, const State& state)
 {
-    if (!pointees.isSingleton())
+    if (!pointees.isSingleton() || isUnknownSizeSummary(&object))
         return false;
     const BaseObjVar* base = staticMemoryCell(object).base;
     {
