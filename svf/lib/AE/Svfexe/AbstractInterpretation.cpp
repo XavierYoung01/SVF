@@ -707,8 +707,8 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         preparePreSchedule();
         pre::beginPhase();
     }
-    else if (preCountScatter())
-        preparePreCycles();
+    else if (preCountScatter() || cSameRules())
+        preparePreCycles(); // C: the unchanged-write skip applies at one thread too
     preCensusPrepare();
     {
         std::vector<const FunObjVar*> roots;
@@ -1563,8 +1563,9 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         record = entry || requests >= 3;
     }
     aeLoopProfileActivation(fun);
-    // Plain map: kept at one thread only; above that, split hits are refused.
-    if (entryCallerOnly() && pre::threads() <= 1)
+    // Plain map: kept at one thread only, and read only with AE_C_SPLIT_LASTCTX=1
+    // (under C split hits on shared-slot callees are refused at every thread count).
+    if (entryCallerOnly() && pre::threads() <= 1 && !cSameRules())
         lastActivationContext_[fun] = callContext();
     CensusScope censusScope(fun, preCensusOn() && isRecursiveFun(fun), callContext());
     ActScope actScope(*this, fun, funEntry, caller == nullptr,
@@ -2207,7 +2208,8 @@ void AbstractInterpretation::noteEntryRun(const FunObjVar* fun, const ICFGNode* 
     // snapshots and the rule's timer are shared tables, so every entry run
     // counts as a change, with no snapshot. This only refuses more loop skips.
     // The call rule is off there above one thread (handleFunction aborts).
-    if (pre::inPhase() && !rule)
+    // Under C the one-thread baseline uses the same rule (Boss #4174).
+    if ((pre::inPhase() || cSameRules()) && !rule)
     {
         entryChanges_.fetch_add(1, std::memory_order_relaxed);
         return;

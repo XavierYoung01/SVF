@@ -1502,8 +1502,9 @@ const SVFType* AbstractInterpretation::accessCellType(const ObjVar& object,
                 (!access->isPointerTy() || access == cell.heapType) ? cell.heapType : nullptr);
     };
     // The one-entry cache is shared by every task; under the runtime it is
-    // bypassed.
-    if (pre::inPhase())
+    // bypassed, and under C in every run, the one-thread baseline included
+    // (Boss #4180: a per-thread cache would cost more than compute()).
+    if (pre::inPhase() || cSameRules())
         return compute();
     if (!cell.hasAccess || cell.access != access || cell.alignment != alignment)
     {

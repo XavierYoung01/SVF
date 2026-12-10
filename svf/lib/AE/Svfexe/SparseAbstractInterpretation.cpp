@@ -579,11 +579,13 @@ void SemiSparseAbstractInterpretation::scatterCycleValues(const State& snapshot,
             // Pre-scheduled runtime: a value defined outside the cycle is not
             // in the cycle's write set and other tasks may read or write it.
             // Write it only when the write changes it (counted; Room #1714).
-            if ((pre::inPhase() || preCountScatter()) && !preInCycle(node, target))
+            // Under C the one-thread baseline skips the same writes (Boss #4180).
+            const bool skipRule = pre::inPhase() || cSameRules();
+            if ((skipRule || preCountScatter()) && !preInCycle(node, target))
             {
                 const bool unchanged = preValueUnchanged(var, interval, addresses, target);
                 preNoteOutsideWrite(!unchanged);
-                if (unchanged && pre::inPhase())
+                if (unchanged && skipRule)
                     continue;
             }
             updateValue(var, interval, addresses, node);
