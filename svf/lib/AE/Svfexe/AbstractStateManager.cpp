@@ -903,9 +903,23 @@ static Interval unroutedInterval(const SVFType* type)
 /// slot is initialized once a store through the local's own alloca lies on every path from the function entry; a
 /// callee cannot unwrite it (the weak join already covers its values). Other frames' unwritten slots are other
 /// concrete cells, so a read of the current frame's slot need not include them.
-bool AbstractInterpretation::recursiveLocalMustWritten(const ObjVar& object, const ICFGNode* node) const
+bool AbstractInterpretation::recursiveLocalMustWritten(const ObjVar& object, const SVFVar* pointer,
+        const ICFGNode* node) const
 {
-    if (!RelationalOptions::AbsentTop() || !node || !SVFUtil::isa<BaseObjVar>(&object))
+    if (!RelationalOptions::AbsentTop() || !node || !pointer || !SVFUtil::isa<BaseObjVar>(&object))
+        return false;
+    // Only a direct read (Reviewer #4701): a pointer to the local may reach another frame's slot, still unwritten.
+    const auto direct = [&]
+    {
+        if (!pointer->hasIncomingEdges(SVFStmt::Addr))
+            return false;
+        for (auto it = pointer->getIncomingEdgesBegin(SVFStmt::Addr);
+                it != pointer->getIncomingEdgesEnd(SVFStmt::Addr); ++it)
+            if ((*it)->getSrcID() == object.getId())
+                return true;
+        return false;
+    };
+    if (!direct())
         return false;
     const auto* pta = preAnalysis->getPointerAnalysis();
     if (!pta->isLocalVarInRecursiveFun(object.getId()))
@@ -1002,8 +1016,7 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
     const Interval interval = denseState.interval(content);
     // Decision B prototype (Reviewer #4674 item 5): model and detector reads resolve a maybe-uninitialized cell as
     // loadValue does, to the type's full value.
-    if (RelationalOptions::AbsentTop() && reachable && denseState.numericalMayBeUninitialized(content) &&
-            !recursiveLocalMustWritten(*var, node))
+    if (RelationalOptions::AbsentTop() && reachable && denseState.numericalMayBeUninitialized(content))
     {
         Interval joined = interval;
         joined.joinWith(unroutedInterval(boxMemoryCellType(*var)));
@@ -1067,8 +1080,7 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     SVF::AddressSet contents = denseState.addressSet(content);
     if (RelationalOptions::AbsentTop() && reachable &&
             (static_cast<unsigned>(denseState.addressInitialization().value(content)) &
-             static_cast<unsigned>(InitializationState::Uninitialized)) != 0 &&
-            !recursiveLocalMustWritten(*var, node))
+             static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
         return AddressSet::top();
     // A sparse route can start at a later write, and subobjects may use
     // separate cells. The vector summary still includes its startup values.
@@ -1384,7 +1396,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
             // Decision B prototype (Reviewer #4574 part (b)): a cell that may be uninitialized on some path reads as
             // the type's full value, as the unrouted branch above does; the Box getter returns only the initialized
             // payload.
-            if (RelationalOptions::AbsentTop() && !recursiveLocalMustWritten(*object, node))
+            if (RelationalOptions::AbsentTop() && !recursiveLocalMustWritten(*object, pointer, node))
             {
                 const bool addressMayBeUninitialized =
                     (static_cast<unsigned>(denseState.addressInitialization().value(content)) &

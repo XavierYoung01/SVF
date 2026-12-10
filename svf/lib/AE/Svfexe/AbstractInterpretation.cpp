@@ -1322,9 +1322,17 @@ bool AbstractInterpretation::recordBranchRefinement(
     Interval value = incoming.interval(content);
     // Decision B prototype (-ae-absent-top): the refined cell is assigned as initialized, so a maybe-uninitialized
     // cell starts from Top, not only its initialized payload.
-    if (RelationalOptions::AbsentTop() && incoming.numericalMayBeUninitialized(content) &&
-            !recursiveLocalMustWritten(*object, loadIcfg))
-        value = Interval::top();
+    if (RelationalOptions::AbsentTop() && incoming.numericalMayBeUninitialized(content))
+    {
+        // Skip only for a direct load of a must-written recursive local (Reviewer #4701).
+        const SVFVar* pointer = nullptr;
+        if (loadIcfg)
+            for (const SVFStmt* stmt : loadIcfg->getSVFStmts())
+                if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
+                    pointer = load->getRHSVar();
+        if (!recursiveLocalMustWritten(*object, pointer, loadIcfg))
+            value = Interval::top();
+    }
     value.meetWith(narrowed);
     assignInterval(incoming, content, value);
     return !value.isBottom();
