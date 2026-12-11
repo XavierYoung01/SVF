@@ -2780,8 +2780,20 @@ void AbstractInterpretation::preparePreSchedule()
         if (SVFUtil::isa<ValVar>(var) && var->isPointer())
             (void)pointsTo->getPts(id);
     }
+    // Scratch (Boss #5187): stage times of the schedule build under AE_PRE_SCHEDULE_TIMES.
+    const bool stageOn = std::getenv("AE_PRE_SCHEDULE_TIMES") != nullptr;
+    auto stageAt = start;
+    const auto stage = [&](const char* name)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (stageOn)
+            std::fprintf(stderr, "AE_PRE_SCHEDULE_STAGE %s %.3f\n", name, std::chrono::duration<double>(now - stageAt).count());
+        stageAt = now;
+    };
+    stage("prefill");
     const auto& funcToWTO = preAnalysis->getFuncToWTO();
     preparePreCycles();
+    stage("cycles");
 
     // Nodes per function and the local sets of every node.
     Map<const FunObjVar*, std::vector<const ICFGNode*>> funNodes;
@@ -2829,6 +2841,7 @@ void AbstractInterpretation::preparePreSchedule()
         }
     }
 
+    stage("node_sets");
     // Function closures: a function's nodes' sets and those of every
     // function it may activate.
     Map<const FunObjVar*, Sets> closure;
@@ -2866,6 +2879,7 @@ void AbstractInterpretation::preparePreSchedule()
         }
     }
 
+    stage("closures");
     // Parallel C step 3: under overlays (AE_OVL, AE_ENTRY_CALLER) a callee
     // activation keeps its nodes, and those of every overlay function it
     // activates, in per-activation frames; the caller sees them only through
@@ -2937,6 +2951,7 @@ void AbstractInterpretation::preparePreSchedule()
     }
 
     static const bool span = std::getenv("AE_PRE_SPAN") != nullptr;
+    stage("overlay_trim");
     // AE_PRE_SPAN: what a callee activation touches outside the functions it
     // may activate (if those had per-activation states): extReads are the
     // other call sites and their actual parameters, which v2.2's entry join
@@ -2992,6 +3007,7 @@ void AbstractInterpretation::preparePreSchedule()
                         local.reads.reset(edge->getSrcNode()->getId());
         }
     }
+    stage("span_ext");
     // Local sets of a component (callees private) and its call-site reads.
     const auto altSets = [&](const ICFGWTOComp* comp, Sets& local, NodeBS& sites)
     {
@@ -3287,6 +3303,9 @@ void AbstractInterpretation::preparePreSchedule()
             build(cycle, body);
         }
     }
+    stage("lists_and_edges");
+    if (stageOn)
+        std::fprintf(stderr, "AE_PRE_SCHEDULE_STAGE functions %zu\n", funcToWTO.size());
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     std::fprintf(stderr, "AE_PRE_SCHEDULE lists=%llu components=%llu edges=%llu longest_sum=%llu seconds=%.3f "
