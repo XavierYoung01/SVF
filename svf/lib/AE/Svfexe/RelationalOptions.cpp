@@ -74,7 +74,7 @@ const Option<bool> RelationalOptions::Integrated(
 const OptionMap<u32_t> RelationalOptions::StringModel(
     "ae-string-model", "String and byte-copy models (Room #5006)", 0,
     {{0, "precise", "walk string cells for strlen and copy strings cell by cell (default)"},
-     {1, "coarse", "IKOS-style: strlen is [0, size - offset - 1] or [0, +inf) without a walk, and checks see "
+     {1, "coarse", "IKOS-style: strlen returns [0, max allocation size - 1] (offset taken as 0) or [0, +inf) without a walk, and checks see "
                    "[0, +inf); strcpy/strcat/strncat havoc every destination base"}});
 
 bool RelationalOptions::coarseStrings()
