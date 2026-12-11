@@ -74,7 +74,7 @@ protected:
     std::set<SVF::Variable> scalarVariables(const State& state) const;
     void forgetScalarValues(State& state) const;
     void updateFlowState(const ICFGNode*, State state);
-    void collectComponentScalarInputs(const ICFGNode*, State&) override;
+    void collectComponentScalarInputs(const ICFGNode*, State&, const ICFGNode* readAt = nullptr) override;
     void scatterCycleValues(const State&, const ICFGNode*);
     /// AE_READ_CHECK: report a read of var that the node's NodeScalarReads
     /// list (the memo key's source) lacks.

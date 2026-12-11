@@ -510,7 +510,8 @@ protected:
     std::uint64_t summaryGeneration() const;
     virtual std::optional<ComponentInput> probeComponentInput(const ICFGNode* node, bool exact);
     virtual void installComponentInput(const ICFGNode* node, ComponentInput input);
-    virtual void collectComponentScalarInputs(const ICFGNode*, State&) {}
+    /// readAt: the node whose activation the reads resolve in (default: node itself).
+    virtual void collectComponentScalarInputs(const ICFGNode*, State&, const ICFGNode* readAt = nullptr) {}
     virtual void collectComponentRouteInputs(const ICFGNode*,
             const Set<const ICFGNode*>&, ComponentRoutes&) {}
     bool hasOutsideCalleeCaller(const ICFGNode*, const Set<const ICFGNode*>&) const;

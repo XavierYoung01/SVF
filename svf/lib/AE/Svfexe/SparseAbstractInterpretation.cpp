@@ -548,10 +548,10 @@ static const Option<bool> ComponentMemoTransferOperands(
     true);
 
 void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
-    const ICFGNode* node, State& input)
+    const ICFGNode* node, State& input, const ICFGNode* readAt)
 {
     readcheck::Mute mute;
-    OvlAt ovlAt(node);
+    OvlAt ovlAt(readAt ? readAt : node);
     const auto copyValue = [&](const SVFVar* operand)
     {
         const auto* var = SVFUtil::dyn_cast<ValVar>(operand);
@@ -955,7 +955,11 @@ void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNod
         if (inside.count(source) || inputs.count(source->getId()) || !hasAbsState(source))
             continue;
         auto sourceState = state(source);
-        collectComponentScalarInputs(source, sourceState);
+        // A source in another function (a callee's exit at a return site whose call is outside the component,
+        // e.g. on the return path of a recursive SCC's WTO; a caller's call node at an entry) is read where its
+        // state was just read: in node's activation, so a return site reaches the callee through the call's
+        // record. In its own context the callee has no frame on the chain (Room #5151: wget, dot_set_params).
+        collectComponentScalarInputs(source, sourceState, source->getFun() != node->getFun() ? node : nullptr);
         const auto support = std::as_const(memoryDefinitionSupport_).find(source);
         inputs.emplace(source->getId(), ComponentRouteInput{std::move(sourceState),
                        support == memoryDefinitionSupport_.end() ? NodeBS{} : support->second});
