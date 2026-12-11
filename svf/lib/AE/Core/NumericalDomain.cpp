@@ -2293,6 +2293,12 @@ Interval shiftLeft(const Interval& lhs, const Interval& rhs)
 {
     if (lhs.isBottom() || rhs.isBottom())
         return Interval::bottom();
+    // A shift amount beyond any integer width the engine models makes the result unknown (LLVM: poison). Computing
+    // value << 2^63 with GMP aborts (__gmp_overflow_in_mpz; regress arith/shl_huge_shift, pixiewps at -field-limit=0),
+    // and shifts of 2^20 or more bits already allocate megabytes per candidate. 0 << n stays 0.
+    static const Rational maxShift(1024);
+    if (!rhs.upper().isFinite() || rhs.upper().value() > maxShift)
+        return lhs.isZero() ? lhs : Interval::top();
     return shiftedRange(lhs, rhs,
                         [](const mpz_class& value, unsigned long shift)
     {
