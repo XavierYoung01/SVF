@@ -44,6 +44,10 @@ struct RelationalOptions
     static const Option<bool> GetoptBounds;
     /// Check every strlen read, then apply the capacity bound on proved reads.
     static const Option<bool> StrlenBound;
+    /// Room #5006: "precise" (default) walks string cells; "coarse" follows IKOS: no strlen walk, string copies
+    /// havoc their destination, memcpy copies only the exact singleton case (it already does).
+    static const OptionMap<u32_t> StringModel;
+    static bool coarseStrings();
     /// Integrated mode: reuse pass-1 Box states in forced functions (#430).
     static const Option<bool> IntegratedReuse;
     /// Print the computed packs.

@@ -71,6 +71,17 @@ const Option<std::string> RelationalOptions::Demand(
 const Option<bool> RelationalOptions::Integrated(
     "ae-relational-integrated", "On-demand packing in one process: Box pass, then relational pass on demanded packs", false);
 
+const OptionMap<u32_t> RelationalOptions::StringModel(
+    "ae-string-model", "String and byte-copy models (Room #5006)", 0,
+    {{0, "precise", "walk string cells for strlen and copy strings cell by cell (default)"},
+     {1, "coarse", "IKOS-style: strlen is [0, size - offset - 1] or [0, +inf) without a walk, and checks see "
+                   "[0, +inf); strcpy/strcat/strncat havoc every destination base"}});
+
+bool RelationalOptions::coarseStrings()
+{
+    return StringModel() == 1;
+}
+
 bool RelationalOptions::usesPublishedPacking()
 {
     return !ClosurePacking() && Packing() != RelationalPackingPolicy::LegacyDuetCapped;

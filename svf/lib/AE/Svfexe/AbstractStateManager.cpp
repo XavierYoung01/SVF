@@ -1529,6 +1529,9 @@ bool AbstractInterpretation::canStrongStore(
                !hostedArgvAllocation(base) &&
                !pta->isLocalVarInRecursiveFun(id) &&
                (!pta->isArrayMemObj(id) || svfir->isGepObjVar(id)) &&
+               // Room #5006/#5012: with -model-arrays=false one field object stands for every element of
+               // an array, so a store through it may not replace the others.
+               (Options::ModelArrays() || !pta->isArrayMemObj(base->getId())) &&
                base->getType()->getTypeInfo()->getNumOfFlattenElements() <=
                base->getMaxFieldOffsetLimit() &&
                !state.lifetimes().mayBeFreed(adapter_.location(object));
@@ -1935,6 +1938,7 @@ void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFG
 
 void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, const ICFGNode* node)
 {
+    const WalkTimerScope timer(WalkTimer::WeakenByteCopy);
     const AddressSet targets = getAddressSet(pointer, node);
     NodeBS destinations;
     bool unknown = targets.hasUnknownObject();

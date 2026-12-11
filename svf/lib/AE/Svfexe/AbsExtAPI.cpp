@@ -37,7 +37,12 @@
 #include "Util/Options.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <optional>
 #include <string_view>
 #include <unordered_set>
@@ -50,6 +55,49 @@ namespace
 // The strlen read reused by the detector, per thread (pre-scheduled runtime).
 thread_local std::pair<const AbsExtAPI*, std::optional<std::pair<const CallICFGNode*, Interval>>> tlsStrlenRead;
 } // namespace
+
+namespace
+{
+struct WalkTimes
+{
+    std::array<std::atomic<std::uint64_t>, static_cast<unsigned>(WalkTimer::Count)> ns{}, calls{};
+    const bool enabled = std::getenv("AE_WALK_TIME") != nullptr;
+    ~WalkTimes()
+    {
+        if (!enabled)
+            return;
+        static const char* names[] = {"strlen", "string_copy", "memcpy", "memset", "weaken_byte_copy"};
+        for (unsigned i = 0; i < static_cast<unsigned>(WalkTimer::Count); ++i)
+            std::fprintf(stderr, "AE_WALK_TIME model=%s calls=%llu seconds=%.3f\n", names[i],
+                         static_cast<unsigned long long>(calls[i].load()), ns[i].load() / 1e9);
+    }
+};
+WalkTimes& walkTimes()
+{
+    static WalkTimes times;
+    return times;
+}
+std::int64_t nowNs()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} // namespace
+
+WalkTimerScope::WalkTimerScope(WalkTimer which) : which_(which)
+{
+    if (walkTimes().enabled)
+        start_ = nowNs();
+}
+
+WalkTimerScope::~WalkTimerScope()
+{
+    if (start_ < 0)
+        return;
+    const auto i = static_cast<unsigned>(which_);
+    walkTimes().ns[i].fetch_add(static_cast<std::uint64_t>(nowNs() - start_), std::memory_order_relaxed);
+    walkTimes().calls[i].fetch_add(1, std::memory_order_relaxed);
+}
 
 std::optional<std::pair<const CallICFGNode*, Interval>>& AbsExtAPI::lastStrlenRead()
 {
@@ -323,6 +371,10 @@ void AbsExtAPI::initExtFunMap()
         Interval length = getStrlen(callNode->getArgument(0), callNode);
         if (callNode->getCalledFunction()->getName() == "strlen")
             lastStrlenRead().emplace(callNode, length);
+        // Coarse model (Room #5006): the detector keeps getStrlen's [0, +inf) (no terminator is proved, so the
+        // read check stays May); the returned value takes the allocation bound without a walk.
+        if (RelationalOptions::coarseStrings())
+            length = coarseStrlenValue(callNode->getArgument(0), callNode);
         if (RelationalOptions::StrlenBound() && callNode->getCalledFunction()->getName() == "strlen")
             if (const auto cap = checkedStrlenCap(callNode->getArgument(0), callNode, length))
                 length.meetWith(Interval::closed(Rational(0), Rational(*cap)));
@@ -834,9 +886,40 @@ Interval AbsExtAPI::strlenReadLength(const CallICFGNode* call)
     return getStrlen(call->getArgument(0), call);
 }
 
+Interval AbsExtAPI::coarseStrlenValue(const ValVar* var, const ICFGNode* node)
+{
+    // strlen(p) <= max over p's bases of (allocation size upper bound) - 1, if p's string ends inside its
+    // object; a string that does not is an overflow the detector reports (May) at this call. The offset of p
+    // is taken as 0, so an interior or negative offset never shrinks the bound. An unknown, freed, BlackHole
+    // or argv target, or an unknown size, gives [0, +inf).
+    const Interval unknown(Bound::finite(Rational(0)), Bound::plusInfinity());
+    const AddressSet targets = ae->getAddressSet(var, node);
+    if (!targets.isFinite() || targets.empty())
+        return unknown;
+    u32_t largest = 0;
+    for (Location target : targets)
+    {
+        const ObjVar* object = target.isNull() ? nullptr : ae->objectAt(target);
+        if (!object || svfir->isNullOrBlkObj(object->getId()) || ae->isFreedMemory(target, node))
+            return unknown;
+        const auto* base = svfir->getBaseObject(object->getId());
+        const AddrStmt* allocation = nullptr;
+        const auto size = base ? ae->getAllocationSizeAt(*base, node, allocation) : std::nullopt;
+        if (!size || (allocation && allocation->isHostedArgv()) || size->upperBound == 0 ||
+                size->upperBound == std::numeric_limits<u32_t>::max())
+            return unknown;
+        largest = std::max(largest, size->upperBound);
+    }
+    return Interval::closed(Rational(0), Rational(static_cast<s64_t>(largest) - 1));
+}
+
 Interval AbsExtAPI::getStrlen(const ValVar* var, const ICFGNode* node)
 {
+    const WalkTimerScope timer(WalkTimer::Strlen);
     const Interval unknown(Bound::finite(Rational(0)), Bound::plusInfinity());
+    // Coarse model (Room #5006): no cell walk. Checks and copies see an unbounded length.
+    if (RelationalOptions::coarseStrings())
+        return unknown;
     const AddressSet targets = ae->getAddressSet(var, node);
     const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
     if (call && call->getCalledFunction() &&
@@ -919,6 +1002,15 @@ Interval AbsExtAPI::getStrncatLength(const CallICFGNode* call)
 void AbsExtAPI::handleStringCopy(const CallICFGNode* call,
                                  const Interval& length, const Interval& start)
 {
+    const WalkTimerScope timer(WalkTimer::StringCopy);
+    // Coarse model (Room #5006): no per-cell copy. Every destination base is weakened as the inexact copy
+    // below already does (all fields Top and may-uninitialized, a weak walk marker, BlackHole or unknown
+    // destinations through the points-to set or every cell). The result pointer is dst (PAG copy edge).
+    if (RelationalOptions::coarseStrings())
+    {
+        ae->weakenByteCopyDestination(call->getArgument(0), call);
+        return;
+    }
     const auto* src = call->getArgument(1);
     const auto* dst = call->getArgument(0);
     const AddressSet targets = ae->getAddressSet(dst, call);
@@ -1022,6 +1114,9 @@ void AbsExtAPI::handleMemcpy(const ValVar* dst, const ValVar* src,
                              const SVF::Interval& len, u32_t start_idx,
                              const ICFGNode* node)
 {
+    // Both models: an exact copy only for singleton direct addresses and a constant full-cell length;
+    // otherwise the destination is weakened (Room #5006 "coarse" needs no change here).
+    const WalkTimerScope timer(WalkTimer::Memcpy);
     if (len.isZero())
         return;
     const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
@@ -1063,6 +1158,7 @@ void AbsExtAPI::handleMemcpy(const ValVar* dst, const ValVar* src,
 void AbsExtAPI::handleMemset(const ValVar* dst, const SVF::Interval& elem,
                              const SVF::Interval& len, const ICFGNode* node)
 {
+    const WalkTimerScope timer(WalkTimer::Memset);
     if (len.isZero())
         return;
     const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);

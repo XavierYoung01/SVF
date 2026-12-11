@@ -72,15 +72,20 @@ int main(int argc, char** argv)
     int arg_num = 0;
     int extraArgc = 3;
     char **arg_value = new char *[argc + extraArgc];
+    // Room #5006: -model-arrays stays true by default but may be set on the command line.
+    bool userModelArrays = false;
     for (; arg_num < argc; ++arg_num)
     {
         arg_value[arg_num] = argv[arg_num];
+        const std::string arg = argv[arg_num];
+        userModelArrays |= arg == "-model-arrays" || arg.rfind("-model-arrays=", 0) == 0;
     }
     // add extra options
     arg_value[arg_num++] = (char*) "-model-consts=true";
-    arg_value[arg_num++] = (char*) "-model-arrays=true";
+    if (!userModelArrays)
+        arg_value[arg_num++] = (char*) "-model-arrays=true";
     arg_value[arg_num++] = (char*) "-pre-field-sensitive=false";
-    assert(arg_num == (argc + extraArgc) && "more extra arguments? Change the value of extraArgc");
+    assert(arg_num <= (argc + extraArgc) && "more extra arguments? Change the value of extraArgc");
 
     std::vector<std::string> moduleNameVec;
     moduleNameVec = OptionBase::parseOptions(

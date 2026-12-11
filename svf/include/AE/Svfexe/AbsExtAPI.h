@@ -26,6 +26,7 @@
 //
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 
@@ -37,6 +38,21 @@
 
 namespace SVF
 {
+
+/// Walk-model timer (Room #5006): with AE_WALK_TIME set, inclusive wall time and calls per model are
+/// accumulated and printed to stderr at exit as AE_WALK_TIME lines. Off: one cached getenv test per call.
+enum class WalkTimer : unsigned { Strlen, StringCopy, Memcpy, Memset, WeakenByteCopy, Count };
+class WalkTimerScope
+{
+public:
+    explicit WalkTimerScope(WalkTimer which);
+    ~WalkTimerScope();
+    WalkTimerScope(const WalkTimerScope&) = delete;
+    WalkTimerScope& operator=(const WalkTimerScope&) = delete;
+private:
+    WalkTimer which_;
+    std::int64_t start_ = -1;
+};
 
 class AbstractInterpretation;
 class CallICFGNode;
@@ -114,6 +130,8 @@ public:
     SVF::Interval strlenReadLength(const CallICFGNode* call);
 
     /// Calculate the length of a null-terminated string in abstract state.
+    /// Coarse strlen result value (Room #5006): [0, max allocation size - 1] or [0, +inf), no walk.
+    SVF::Interval coarseStrlenValue(const ValVar* var, const ICFGNode* node);
     SVF::Interval getStrlen(const ValVar* strValue,
                             const ICFGNode* node);
 
