@@ -601,7 +601,6 @@ void exclusive(const std::function<bool()>& needed, const std::function<void()>&
         return;
     }
     const int held = tlsShared;
-    r.growthPending.fetch_add(1, std::memory_order_seq_cst);
     for (int i = 0; i < held; ++i)
         releaseShared();
     {
@@ -611,16 +610,20 @@ void exclusive(const std::function<bool()>& needed, const std::function<void()>&
     // Room #5288: every fn runs under growthMutex, so a growth another thread
     // finished while this one queued is ordered before this test (its unlock,
     // this lock). When the caller's test finds nothing left to do, skip fn and
-    // the drain; leave exactly as the normal path does below.
+    // the drain and take the holds back.
     if (needed && !needed())
     {
         r.gateSkips.fetch_add(1, std::memory_order_relaxed);
         r.growthMutex.unlock();
-        r.growthPending.fetch_sub(1, std::memory_order_seq_cst);
         for (int i = 0; i < held; ++i)
             acquireShared();
         return;
     }
+    // Room #5317 (1b): announce the growth only once it is certain, so a thread
+    // queued on growthMutex does not stop task starts elsewhere. This increment
+    // pairs with acquireShared (store held, then load growthPending, both
+    // seq_cst): after it, the drain below sees every task that started.
+    r.growthPending.fetch_add(1, std::memory_order_seq_cst);
     {
         ProfWait wait(&Prof::exclWait);
         for (unsigned i = 0; i < r.threads; ++i)
