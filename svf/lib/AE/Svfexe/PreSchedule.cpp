@@ -2899,39 +2899,192 @@ void AbstractInterpretation::preparePreSchedule()
             sets.adds = nodeSets[entry].adds;
         }
         preEntryCallerSets_ = false;
-        for (const auto& [fun, nodes] : funNodes)
+        // An overlay function's trimmed sets: the union of the local sets (overlay entries without call-site reads)
+        // of every function it reaches through `callees`, itself included, minus the nodes of the overlay functions
+        // among them. localSets adds one function's part of both unions.
+        const auto localSets = [&](const FunObjVar* f, Sets& sets, NodeBS& inside)
         {
-            if (!overlay(fun))
-                continue;
-            Set<const FunObjVar*> seen{fun};
-            std::vector<const FunObjVar*> work{fun};
-            NodeBS inside;
-            Sets& trimmed = ovlTrimmed[fun];
-            while (!work.empty())
+            for (const ICFGNode* node : funNodes.at(f))
             {
-                const FunObjVar* f = work.back();
-                work.pop_back();
-                const auto fn = funNodes.find(f);
-                if (fn == funNodes.end())
+                if (overlay(f))
+                    inside.set(node->getId());
+                const auto c = entrySets.find(node);
+                const Sets& own = c != entrySets.end() ? c->second : nodeSets[node];
+                sets.reads |= own.reads;
+                sets.writes |= own.writes;
+                sets.adds |= own.adds;
+            }
+        };
+        // Reference: one walk per overlay function over the functions it reaches (quadratic in program size).
+        const auto trimByWalk = [&](Map<const FunObjVar*, Sets>& out)
+        {
+            for (const auto& [fun, nodes] : funNodes)
+            {
+                if (!overlay(fun))
                     continue;
-                for (const ICFGNode* node : fn->second)
+                Set<const FunObjVar*> seen{fun};
+                std::vector<const FunObjVar*> work{fun};
+                NodeBS inside;
+                Sets& trimmed = out[fun];
+                while (!work.empty())
                 {
-                    if (overlay(f))
-                        inside.set(node->getId());
-                    const auto c = entrySets.find(node);
-                    const Sets& sets = c != entrySets.end() ? c->second : nodeSets[node];
-                    trimmed.reads |= sets.reads;
-                    trimmed.writes |= sets.writes;
-                    trimmed.adds |= sets.adds;
+                    const FunObjVar* f = work.back();
+                    work.pop_back();
+                    const auto fn = funNodes.find(f);
+                    if (fn == funNodes.end())
+                        continue;
+                    localSets(f, trimmed, inside);
+                    for (const ICFGNode* node : fn->second)
+                        if (const auto t = callees.find(node); t != callees.end())
+                            for (const FunObjVar* callee : t->second)
+                                if (seen.insert(callee).second)
+                                    work.push_back(callee);
+                }
+                trimmed.reads.intersectWithComplement(inside);
+                trimmed.writes.intersectWithComplement(inside);
+            }
+        };
+        // Boss #5218 step 1: both unions are reachability closures over `callees`, so one pass over its strongly
+        // connected components in reverse topological order (Tarjan's order) computes them for every function. A
+        // component's union is its members' local sets plus the unions of the components its members call, all of
+        // which Tarjan finishes first. Callees without nodes contribute nothing, as in the walk. Same sets by
+        // construction; AE_PRE_TRIM_CHECK=1 compares them with the walk's and aborts on any difference, and
+        // AE_PRE_TRIM_OLD=1 uses the walk.
+        const auto trimBySccs = [&](Map<const FunObjVar*, Sets>& out)
+        {
+            std::unordered_map<const FunObjVar*, std::vector<const FunObjVar*>> succ;
+            for (const auto& [fun, nodes] : funNodes)
+            {
+                std::vector<const FunObjVar*>& next = succ[fun];
+                for (const ICFGNode* node : nodes)
                     if (const auto t = callees.find(node); t != callees.end())
                         for (const FunObjVar* callee : t->second)
-                            if (seen.insert(callee).second)
-                                work.push_back(callee);
+                            if (funNodes.count(callee))
+                                next.push_back(callee);
+            }
+            struct Component
+            {
+                Sets sets;
+                NodeBS inside;
+            };
+            std::vector<Component> comps;
+            std::unordered_map<const FunObjVar*, std::size_t> compOf;
+            std::unordered_map<const FunObjVar*, std::pair<unsigned, unsigned>> order; // index, lowlink
+            std::vector<const FunObjVar*> stack;
+            Set<const FunObjVar*> onStack;
+            unsigned counter = 0;
+            struct Frame
+            {
+                const FunObjVar* fun;
+                std::size_t next;
+            };
+            const auto open = [&](const FunObjVar* f, std::vector<Frame>& frames)
+            {
+                order[f] = {counter, counter};
+                ++counter;
+                stack.push_back(f);
+                onStack.insert(f);
+                frames.push_back({f, 0});
+            };
+            for (const auto& [root, rootNodes] : funNodes)
+            {
+                if (order.count(root))
+                    continue;
+                std::vector<Frame> frames;
+                open(root, frames);
+                while (!frames.empty())
+                {
+                    const FunObjVar* v = frames.back().fun;
+                    const std::vector<const FunObjVar*>& next = succ.at(v);
+                    if (frames.back().next < next.size())
+                    {
+                        const FunObjVar* w = next[frames.back().next++];
+                        const auto seen = order.find(w);
+                        if (seen == order.end())
+                            open(w, frames);
+                        else if (onStack.count(w))
+                            order[v].second = std::min(order[v].second, seen->second.first);
+                        continue;
+                    }
+                    frames.pop_back();
+                    const auto [index, low] = order.at(v);
+                    if (!frames.empty())
+                    {
+                        unsigned& parentLow = order[frames.back().fun].second;
+                        parentLow = std::min(parentLow, low);
+                    }
+                    if (low != index)
+                        continue;
+                    const std::size_t id = comps.size();
+                    std::vector<const FunObjVar*> members;
+                    for (const FunObjVar* w = nullptr; w != v;)
+                    {
+                        w = stack.back();
+                        stack.pop_back();
+                        onStack.erase(w);
+                        compOf[w] = id;
+                        members.push_back(w);
+                    }
+                    Component comp;
+                    for (const FunObjVar* m : members)
+                    {
+                        localSets(m, comp.sets, comp.inside);
+                        for (const FunObjVar* callee : succ.at(m))
+                        {
+                            const std::size_t other = compOf.at(callee);
+                            if (other == id)
+                                continue;
+                            comp.sets.reads |= comps[other].sets.reads;
+                            comp.sets.writes |= comps[other].sets.writes;
+                            comp.sets.adds |= comps[other].sets.adds;
+                            comp.inside |= comps[other].inside;
+                        }
+                    }
+                    comps.push_back(std::move(comp));
                 }
             }
+            for (const auto& [fun, nodes] : funNodes)
+            {
+                if (!overlay(fun))
+                    continue;
+                const Component& comp = comps[compOf.at(fun)];
+                Sets& trimmed = out[fun];
+                trimmed = comp.sets;
+                trimmed.reads.intersectWithComplement(comp.inside);
+                trimmed.writes.intersectWithComplement(comp.inside);
+            }
+        };
+        static const bool trimOld = std::getenv("AE_PRE_TRIM_OLD") != nullptr;
+        static const bool trimCheck = std::getenv("AE_PRE_TRIM_CHECK") != nullptr;
+        if (trimOld)
+            trimByWalk(ovlTrimmed);
+        else
+            trimBySccs(ovlTrimmed);
+        if (trimCheck)
+        {
+            Map<const FunObjVar*, Sets> other;
+            if (trimOld)
+                trimBySccs(other);
+            else
+                trimByWalk(other);
+            std::size_t differ = 0;
+            for (const auto& [fun, sets] : ovlTrimmed)
+            {
+                const auto o = other.find(fun);
+                if (o != other.end() && o->second.reads == sets.reads && o->second.writes == sets.writes &&
+                        o->second.adds == sets.adds)
+                    continue;
+                if (++differ <= 5)
+                    std::fprintf(stderr, "AE_PRE_TRIM_CHECK differ %s\n", fun->getName().c_str());
+            }
+            std::fprintf(stderr, "AE_PRE_TRIM_CHECK funs=%zu other=%zu differ=%zu\n", ovlTrimmed.size(),
+                         other.size(), differ);
+            if (differ || other.size() != ovlTrimmed.size())
+                std::abort();
+        }
+        for (const auto& [fun, trimmed] : ovlTrimmed)
+        {
             trimmedNodes += closure[fun].writes.count();
-            trimmed.reads.intersectWithComplement(inside);
-            trimmed.writes.intersectWithComplement(inside);
             trimmedNodes -= trimmed.writes.count();
         }
     }
