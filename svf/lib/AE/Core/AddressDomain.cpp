@@ -836,8 +836,10 @@ const AddressDomain& AddressDomain::requireAddress(
 
 std::shared_ptr<AddressDomain::SmallValues> AddressDomain::emptySmallValues()
 {
-    static const std::shared_ptr<SmallValues> empty =
-        std::make_shared<SmallValues>();
+    // No control block (Room #5288; see LifetimeDomain::emptyLocationIDs):
+    // use_count() is 0, so writableSmallValues() clones it before any write.
+    // Never deleted.
+    static const std::shared_ptr<SmallValues> empty(std::shared_ptr<SmallValues>(), new SmallValues());
     return empty;
 }
 

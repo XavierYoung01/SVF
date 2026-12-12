@@ -876,7 +876,7 @@ void AbstractInterpretation::fillUndefinedValue(const ValVar* var, const SVF::Va
         definedValues_[node].set(var->getId());
     };
     if (pre::inPhase())
-        pre::exclusive(fill);
+        pre::exclusive(missing, fill);  // skips the drain once another thread has filled it (Room #5288)
     else
         fill();
 }

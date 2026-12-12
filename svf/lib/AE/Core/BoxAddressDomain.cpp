@@ -938,7 +938,11 @@ std::unique_ptr<AbstractDomain> LifetimeDomain::clone() const
 std::shared_ptr<LifetimeDomain::LocationIDs>
 LifetimeDomain::emptyLocationIDs()
 {
-    static const auto empty = std::make_shared<LocationIDs>();
+    // No control block (Room #5288): copying or destroying the shared empty
+    // touches no reference count, which every thread would otherwise update on
+    // one cache line. use_count() is 0, so writableExceptions() clones it
+    // before any write. The object is never deleted.
+    static const std::shared_ptr<LocationIDs> empty(std::shared_ptr<LocationIDs>(), new LocationIDs());
     return empty;
 }
 
@@ -1212,7 +1216,9 @@ void BoxAddressDomain::restoreMissingAddressFrom(
 
 std::shared_ptr<InitializationDomain::Directory> InitializationDomain::emptyPages()
 {
-    static const auto empty = std::make_shared<Directory>();
+    // No control block (Room #5288; see emptyLocationIDs): use_count() is 0, so
+    // assign() copies the directory before any write. Never deleted.
+    static const std::shared_ptr<Directory> empty(std::shared_ptr<Directory>(), new Directory());
     return empty;
 }
 
