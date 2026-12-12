@@ -9,10 +9,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <string>
 #include <thread>
+#include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 namespace SVF
 {
@@ -31,6 +38,13 @@ struct GraphRun
     std::vector<double> span, spanSite, spanLocal;
     // The same with large merges split over unbounded threads (route b).
     std::vector<double> spanB, spanSiteB;
+    // AE_PRE_HANDOFF (diagnostic, Room #5230): the L3 group and thread each task started and finished on, the
+    // predecessor whose finish released it, whether it ran as its releaser's continuation, and its wall time.
+    std::vector<int> startGroup, finishGroup;
+    std::vector<unsigned> startThread, finishThread;
+    std::vector<std::uint32_t> releaser;
+    std::vector<char> continued;
+    std::vector<double> taskTime;
 };
 
 // AE_PRE_SPAN (meaningful at one thread): a task's span is its own time
@@ -53,6 +67,43 @@ double now()
 {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+// AE_PRE_HANDOFF=1 (diagnostic, Room #5230; off by default): counts task handoffs that cross L3 cache groups. A
+// CPU's group is the first CPU in its L3 `shared_cpu_list` (Linux sysfs). Without that topology (macOS) every thread
+// counts as its own group, so the counts become cross-thread handoffs.
+bool handoffOn()
+{
+    static const bool on = std::getenv("AE_PRE_HANDOFF") != nullptr;
+    return on;
+}
+struct CacheGroups
+{
+    std::vector<int> ofCpu;
+    bool sysfs = false;
+};
+const CacheGroups& cacheGroups()
+{
+    static const CacheGroups groups = [] {
+        CacheGroups g;
+#ifdef __linux__
+        for (int cpu = 0, misses = 0; cpu < 4096 && misses < 64; ++cpu)
+        {
+            std::ifstream list("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache/index3/shared_cpu_list");
+            int first = -1;
+            if (list >> first)
+            {
+                g.sysfs = true;
+                misses = 0;
+            }
+            else
+                ++misses;
+            g.ofCpu.push_back(first);
+        }
+#endif
+        return g;
+    }();
+    return groups;
+}
+
 double rootWall = 0, rootSpan = 0, rootSite = 0, rootLocal = 0, rootSpanB = 0, rootSiteB = 0, rootSplittable = 0;
 double rootOwnSplittable = 0; // splittable time outside any task
 
@@ -98,6 +149,86 @@ Runtime& rt()
 thread_local int tlsShared = 0;
 thread_local int tlsExclusive = 0;
 thread_local unsigned tlsIndex = 0;
+
+int currentGroup()
+{
+#ifdef __linux__
+    const CacheGroups& g = cacheGroups();
+    const int cpu = sched_getcpu();
+    if (g.sysfs && cpu >= 0 && static_cast<std::size_t>(cpu) < g.ofCpu.size() && g.ofCpu[cpu] >= 0)
+        return g.ofCpu[cpu];
+#endif
+    return -1 - static_cast<int>(tlsIndex);
+}
+
+struct HandoffTotals
+{
+    std::mutex mutex;
+    unsigned long long tasks = 0, released = 0, cross = 0, continued = 0, continuedCross = 0, pushed = 0,
+                       pushedCross = 0, pushedOtherThread = 0, edges = 0, edgeCross = 0, migrated = 0;
+    double releasedTime = 0, crossTime = 0;
+    std::map<int, unsigned long long> groupTasks;
+};
+HandoffTotals& handoffTotals()
+{
+    static HandoffTotals totals;
+    return totals;
+}
+
+// Called by run() once every task of the graph has finished.
+void addHandoffs(const GraphRun& graph)
+{
+    const Dag& dag = *graph.dag;
+    HandoffTotals local;
+    for (std::uint32_t i = 0; i < dag.n; ++i)
+    {
+        ++local.tasks;
+        ++local.groupTasks[graph.startGroup[i]];
+        local.migrated += graph.startGroup[i] != graph.finishGroup[i];
+        for (std::uint32_t j : dag.succ[i])
+        {
+            ++local.edges;
+            local.edgeCross += graph.finishGroup[i] != graph.startGroup[j];
+        }
+        const std::uint32_t p = graph.releaser[i];
+        if (p == UINT32_MAX)
+            continue;
+        const bool cross = graph.finishGroup[p] != graph.startGroup[i];
+        ++local.released;
+        local.cross += cross;
+        local.releasedTime += graph.taskTime[i];
+        if (cross)
+            local.crossTime += graph.taskTime[i];
+        if (graph.continued[i])
+        {
+            ++local.continued;
+            local.continuedCross += cross;
+        }
+        else
+        {
+            ++local.pushed;
+            local.pushedCross += cross;
+            local.pushedOtherThread += graph.finishThread[p] != graph.startThread[i];
+        }
+    }
+    HandoffTotals& t = handoffTotals();
+    std::lock_guard<std::mutex> lock(t.mutex);
+    t.tasks += local.tasks;
+    t.released += local.released;
+    t.cross += local.cross;
+    t.continued += local.continued;
+    t.continuedCross += local.continuedCross;
+    t.pushed += local.pushed;
+    t.pushedCross += local.pushedCross;
+    t.pushedOtherThread += local.pushedOtherThread;
+    t.edges += local.edges;
+    t.edgeCross += local.edgeCross;
+    t.migrated += local.migrated;
+    t.releasedTime += local.releasedTime;
+    t.crossTime += local.crossTime;
+    for (const auto& [group, n] : local.groupTasks)
+        t.groupTasks[group] += n;
+}
 
 void acquireShared()
 {
@@ -183,6 +314,12 @@ void execute(GraphRun* graph, std::uint32_t index)
             std::this_thread::sleep_for(std::chrono::microseconds(random() % (stress + 1)));
         }
         acquireShared();
+        const double handoffStart = handoffOn() ? now() : 0;
+        if (handoffOn())
+        {
+            graph->startGroup[index] = currentGroup();
+            graph->startThread[index] = tlsIndex;
+        }
         if (spanOn())
         {
             SpanFrame frame;
@@ -202,6 +339,12 @@ void execute(GraphRun* graph, std::uint32_t index)
         }
         else
             (*graph->body)(index);
+        if (handoffOn())
+        {
+            graph->finishGroup[index] = currentGroup();
+            graph->finishThread[index] = tlsIndex;
+            graph->taskTime[index] = now() - handoffStart;
+        }
         releaseShared();
         r.tasks.fetch_add(1, std::memory_order_relaxed);
         std::uint32_t next = UINT32_MAX;
@@ -210,11 +353,19 @@ void execute(GraphRun* graph, std::uint32_t index)
             std::vector<std::uint32_t> released;
             for (std::uint32_t successor : graph->dag->succ[index])
                 if (graph->pending[successor].fetch_sub(1, std::memory_order_acq_rel) == 1)
+                {
+                    if (handoffOn())
+                        graph->releaser[successor] = index;
                     released.push_back(successor);
+                }
             std::shuffle(released.begin(), released.end(), shuffleRandom());
             for (std::uint32_t successor : released)
                 if (next == UINT32_MAX && shuffleRandom()() % 2 == 0)
+                {
                     next = successor;
+                    if (handoffOn())
+                        graph->continued[successor] = 1;
+                }
                 else
                     push(graph, successor);
         }
@@ -222,8 +373,14 @@ void execute(GraphRun* graph, std::uint32_t index)
         for (std::uint32_t successor : graph->dag->succ[index])
             if (graph->pending[successor].fetch_sub(1, std::memory_order_acq_rel) == 1)
             {
+                if (handoffOn())
+                    graph->releaser[successor] = index;
                 if (next == UINT32_MAX)
+                {
                     next = successor;
+                    if (handoffOn())
+                        graph->continued[successor] = 1;
+                }
                 else
                     push(graph, successor);
             }
@@ -318,6 +475,16 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
         graph.pending[i].store(dag.indeg[i], std::memory_order_relaxed);
     graph.remaining.store(dag.n, std::memory_order_relaxed);
     const double runStart = spanOn() ? now() : 0;
+    if (handoffOn())
+    {
+        graph.startGroup.assign(dag.n, 0);
+        graph.finishGroup.assign(dag.n, 0);
+        graph.startThread.assign(dag.n, 0);
+        graph.finishThread.assign(dag.n, 0);
+        graph.releaser.assign(dag.n, UINT32_MAX);
+        graph.continued.assign(dag.n, 0);
+        graph.taskTime.assign(dag.n, 0);
+    }
     if (spanOn())
     {
         graph.span.assign(dag.n, 0);
@@ -353,6 +520,8 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
             return !r.ready.empty() || graph.remaining.load(std::memory_order_acquire) == 0;
         });
     }
+    if (handoffOn())
+        addHandoffs(graph);
     if (spanOn())
     {
         std::vector<double> finish(dag.n, 0);
@@ -482,6 +651,29 @@ void printStats()
                  r.threads, (unsigned long long)r.tasks.load(), (unsigned long long)r.dags.load(),
                  (unsigned long long)r.edges.load(), (unsigned long long)r.growths.load(),
                  (unsigned long long)r.steals.load(), (unsigned long long)r.pushes.load());
+    if (handoffOn())
+    {
+        HandoffTotals& t = handoffTotals();
+        std::lock_guard<std::mutex> lock(t.mutex);
+        const auto pct = [](unsigned long long a, unsigned long long b) { return b ? 100.0 * a / b : 0.0; };
+        double same = 0; // chance that two tasks drawn by the observed group shares start in the same group
+        std::string shares;
+        for (const auto& [group, n] : t.groupTasks)
+        {
+            const double p = t.tasks ? static_cast<double>(n) / t.tasks : 0;
+            same += p * p;
+            shares += (shares.empty() ? "" : ",") + std::to_string(group) + ":" + std::to_string(n);
+        }
+        std::fprintf(stderr, "AE_PRE_HANDOFF topology=%s groups_used=%zu tasks=%llu released=%llu cross=%llu "
+                     "cross_pct=%.1f time_weighted_cross_pct=%.1f continued=%llu continued_cross=%llu pushed=%llu "
+                     "pushed_cross=%llu pushed_cross_pct=%.1f pushed_other_thread=%llu edges=%llu edge_cross=%llu "
+                     "edge_cross_pct=%.1f migrated=%llu random_cross_pct=%.1f group_tasks=%s\n",
+                     cacheGroups().sysfs ? "sysfs" : "thread", t.groupTasks.size(), t.tasks, t.released, t.cross,
+                     pct(t.cross, t.released), t.releasedTime > 0 ? 100.0 * t.crossTime / t.releasedTime : 0.0,
+                     t.continued, t.continuedCross, t.pushed, t.pushedCross, pct(t.pushedCross, t.pushed),
+                     t.pushedOtherThread, t.edges, t.edgeCross, pct(t.edgeCross, t.edges), t.migrated,
+                     100.0 * (1 - same), shares.c_str());
+    }
     if (spanOn())
         std::fprintf(stderr, "AE_PRE_SPAN work=%.3f span=%.3f parallelism=%.2f c_v22_span=%.3f c_v22_parallelism=%.2f "
                      "c_full_span=%.3f c_full_parallelism=%.2f (root DAGs only; one thread)\n",
