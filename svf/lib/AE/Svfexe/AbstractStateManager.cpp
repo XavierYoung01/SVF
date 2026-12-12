@@ -1629,7 +1629,15 @@ AbstractInterpretation::staticMemoryCell(const ObjVar& object) const
     if (auto entry = staticMemoryCells_.find(&object); entry != staticMemoryCells_.end())
         return entry->second;
     StaticMemoryCell* created = nullptr;
-    pre::exclusive([&] { created = &createStaticMemoryCell(object); });
+    // Room #5288: threads that queued on the growth mutex for the same object
+    // find its cell once they hold the mutex and skip the drain (cells are
+    // only added here and never removed; createStaticMemoryCell would return
+    // the existing entry). The lookup after a skip runs with this thread's
+    // shared hold back, so no insert can run beside it.
+    pre::exclusive([&] { return staticMemoryCells_.find(&object) == staticMemoryCells_.end(); },
+                   [&] { created = &createStaticMemoryCell(object); });
+    if (!created)
+        created = &staticMemoryCells_.find(&object)->second;
     return *created;
 }
 
