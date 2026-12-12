@@ -27,6 +27,7 @@
 //
 
 #include <mutex>
+#include "AE/Core/HotCounters.h"
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/ReadCheck.h"
 #include <chrono>
@@ -2044,7 +2045,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         // its Box input. The next execution supersedes the old Box key too.
         if (exactInput && !overlayHead)
         {
-            std::lock_guard<std::mutex> guard(componentMemoMutex());
+            hot::CountedLock<std::mutex> guard(componentMemoMutex(), hot::LockMemo);
             componentMemo_.inputs.erase(key);
         }
         return false;
@@ -2117,7 +2118,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         prior = ovlMemoPrev(head);
     else
     {
-        std::lock_guard<std::mutex> guard(componentMemoMutex());
+        hot::CountedLock<std::mutex> guard(componentMemoMutex(), hot::LockMemo);
         const auto previous = std::as_const(componentMemo_.inputs).find(key);
         prior = previous != componentMemo_.inputs.end() ? &previous->second : nullptr;
     }
@@ -2203,7 +2204,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                 ovlMemoStore(head, std::move(*input));
             else
             {
-                std::lock_guard<std::mutex> guard(componentMemoMutex());
+                hot::CountedLock<std::mutex> guard(componentMemoMutex(), hot::LockMemo);
                 componentMemo_.inputs.insert_or_assign(key, std::move(*input));
             }
         }
@@ -2219,7 +2220,7 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         ovlMemoStore(head, std::move(*input));
     else
     {
-        std::lock_guard<std::mutex> guard(componentMemoMutex());
+        hot::CountedLock<std::mutex> guard(componentMemoMutex(), hot::LockMemo);
         componentMemo_.inputs.insert_or_assign(key, std::move(*input));
     }
     return false;

@@ -22,6 +22,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AE/Core/AddressDomain.h"
+#include "AE/Core/HotCounters.h"
 
 #include <cstdlib>
 #include <cassert>
@@ -836,6 +837,7 @@ const AddressDomain& AddressDomain::requireAddress(
 
 std::shared_ptr<AddressDomain::SmallValues> AddressDomain::emptySmallValues()
 {
+    hot::count(hot::EmptySmallValues);
     static const std::shared_ptr<SmallValues> empty =
         std::make_shared<SmallValues>();
     return empty;

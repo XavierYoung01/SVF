@@ -30,6 +30,7 @@
 //
 
 #include <shared_mutex>
+#include "AE/Core/HotCounters.h"
 #include "AE/Svfexe/AbstractInterpretation.h"
 
 #include "Graphs/PAG.h"
@@ -1003,7 +1004,7 @@ bool AbstractInterpretation::recursiveLocalMustWritten(const ObjVar& object, con
     if (!fun || object.getFunction() != fun)
         return false;
     // The C modes read from several threads; the per-function result is computed once under the lock.
-    std::lock_guard<std::mutex> lock(recursiveMustWrittenMutex_);
+    hot::CountedLock<std::mutex> lock(recursiveMustWrittenMutex_, hot::LockRecursiveMust);
     auto found = recursiveMustWritten_.find(fun);
     if (found == recursiveMustWritten_.end())
     {
@@ -1717,7 +1718,7 @@ void AbstractInterpretation::s1Walk(const BaseObjVar* base, const ICFGNode* node
 {
     if (!base)
         return;
-    std::lock_guard<std::mutex> guard(s1Mutex_);
+    hot::CountedLock<std::mutex> guard(s1Mutex_, hot::LockS1);
     ++s1Walks_;
     const auto found = s1Marks_.find(base->getId());
     if (found != s1Marks_.end())
@@ -1740,7 +1741,7 @@ void AbstractInterpretation::s1Walk(const BaseObjVar* base, const ICFGNode* node
 
 void AbstractInterpretation::s1WalkAll(const ICFGNode* node, const char* kind) const
 {
-    std::lock_guard<std::mutex> guard(s1Mutex_);
+    hot::CountedLock<std::mutex> guard(s1Mutex_, hot::LockS1);
     ++s1Walks_;
     if (s1AllMark_)
     {
@@ -1766,7 +1767,7 @@ void AbstractInterpretation::s1WalkAll(const ICFGNode* node, const char* kind) c
 
 void AbstractInterpretation::s1Report() const
 {
-    std::lock_guard<std::mutex> guard(s1Mutex_);
+    hot::CountedLock<std::mutex> guard(s1Mutex_, hot::LockS1);
     struct Late
     {
         NodeID field;

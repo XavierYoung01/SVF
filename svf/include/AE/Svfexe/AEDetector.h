@@ -27,6 +27,7 @@
 //
 #pragma once
 #include <mutex>
+#include "AE/Core/HotCounters.h"
 #include <optional>
 #include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/SummaryCache.h"
@@ -305,7 +306,7 @@ public:
     {
         if (observer_ || !reportFindings_)
             return;
-        std::lock_guard<std::recursive_mutex> reportLock(detectorReportMutex());
+        hot::CountedLock<std::recursive_mutex> reportLock(detectorReportMutex(), hot::LockDetector);
         // A summary-cache effect; the ledger alarm below is part of it.
         summary::Journal::effect([this, node, info, stmt]
         {
@@ -453,7 +454,7 @@ public:
     {
         if (!reportFindings_)
             return;
-        std::lock_guard<std::recursive_mutex> reportLock(detectorReportMutex());
+        hot::CountedLock<std::recursive_mutex> reportLock(detectorReportMutex(), hot::LockDetector);
         summary::Journal::effect([this, node, stmt]
         {
             addBugToReporter(node, stmt);

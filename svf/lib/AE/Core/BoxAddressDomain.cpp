@@ -22,6 +22,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AE/Core/BoxAddressDomain.h"
+#include "AE/Core/HotCounters.h"
 
 #include <cstdlib>
 #include <cassert>
@@ -84,12 +85,14 @@ BoxAddressDomain::BoxAddressDomain(const BoxAddressDomain& other)
       numericalInitialization_(other.numericalInitialization_),
       addressInitialization_(other.addressInitialization_)
 {
+    hot::count(hot::BoxCopy);
 }
 
 BoxAddressDomain& BoxAddressDomain::operator=(const BoxAddressDomain& other)
 {
     if (this == &other)
         return *this;
+    hot::count(hot::BoxAssign);
     numerical_ = cloneNumerical(*other.numerical_);
     memoryLayout_ = other.memoryLayout_;
     addresses_ = other.addresses_;
@@ -938,6 +941,7 @@ std::unique_ptr<AbstractDomain> LifetimeDomain::clone() const
 std::shared_ptr<LifetimeDomain::LocationIDs>
 LifetimeDomain::emptyLocationIDs()
 {
+    hot::count(hot::EmptyLocationIDs);
     static const auto empty = std::make_shared<LocationIDs>();
     return empty;
 }
@@ -1212,6 +1216,7 @@ void BoxAddressDomain::restoreMissingAddressFrom(
 
 std::shared_ptr<InitializationDomain::Directory> InitializationDomain::emptyPages()
 {
+    hot::count(hot::EmptyPages);
     static const auto empty = std::make_shared<Directory>();
     return empty;
 }

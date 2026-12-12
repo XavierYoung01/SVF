@@ -1,6 +1,7 @@
 //===- PreRuntime.cpp -- Pre-scheduled parallel runtime for the AE engine -===//
 
 #include "AE/Svfexe/PreRuntime.h"
+#include "AE/Core/HotCounters.h"
 
 #include <algorithm>
 #include <atomic>
@@ -127,7 +128,7 @@ void push(GraphRun* graph, std::uint32_t index)
 {
     Runtime& r = rt();
     {
-        std::lock_guard<std::mutex> lock(r.mutex);
+        hot::CountedLock<std::mutex> lock(r.mutex, hot::LockRuntimePush);
         r.ready.push_back(Item{graph, index});
     }
     r.pushes.fetch_add(1, std::memory_order_relaxed);
@@ -150,7 +151,7 @@ std::minstd_rand& shuffleRandom()
 bool tryPop(Item& item)
 {
     Runtime& r = rt();
-    std::lock_guard<std::mutex> lock(r.mutex);
+    hot::CountedLock<std::mutex> lock(r.mutex, hot::LockRuntimePop);
     if (r.ready.empty())
         return false;
     if (shuffleSeed())
