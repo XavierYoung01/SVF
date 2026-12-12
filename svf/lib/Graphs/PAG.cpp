@@ -540,6 +540,7 @@ NodeID PAG::getGepObjVar(const BaseObjVar* baseObj, const APOffset& apOffset)
         // Under the pre-scheduled AE runtime a new field is created with every
         // other task stopped at a task boundary.
         NodeID result = 0;
+        pre::countSite(3);
         pre::exclusive([&]
         {
             OffsetToGepVarMap::iterator again = GepObjVarMap.find(std::make_pair(base, newLS));
@@ -591,6 +592,7 @@ NodeBS& PAG::getAllFieldsObjVars(const BaseObjVar* obj)
     if (found != memToFieldsMap.end())
         return found->second;
     NodeBS* fields = nullptr;
+    pre::countSite(4);
     pre::exclusive([&] { fields = &memToFieldsMap[base]; });
     return *fields;
 }

@@ -870,13 +870,14 @@ void AbstractInterpretation::fillUndefinedValue(const ValVar* var, const SVF::Va
     {
         if (!missing())
             return;
+        pre::countSite(1);
         assignValue(ensureState(node), variable,
                     var->isPointer() ? SVF::Interval::bottom() : SVF::Interval::top(),
                     var->isPointer() ? blackHoleAddressSet() : SVF::AddressSet::bottom());
         definedValues_[node].set(var->getId());
     };
     if (pre::inPhase())
-        pre::exclusive(missing, fill);  // skips the drain once another thread has filled it (Room #5288)
+        pre::countSite(0), pre::exclusive(missing, fill);  // skips the drain once another thread has filled it (Room #5288)
     else
         fill();
 }
@@ -1629,6 +1630,7 @@ AbstractInterpretation::staticMemoryCell(const ObjVar& object) const
     if (auto entry = staticMemoryCells_.find(&object); entry != staticMemoryCells_.end())
         return entry->second;
     StaticMemoryCell* created = nullptr;
+    pre::countSite(2);
     pre::exclusive([&] { created = &createStaticMemoryCell(object); });
     return *created;
 }

@@ -63,6 +63,8 @@ void exclusive(const std::function<void()>& fn);
 void exclusive(const std::function<bool()>& needed, const std::function<void()>& fn);
 /// True when the current thread holds the engine lock exclusively.
 bool inExclusive();
+/// Scratch diagnostic (Room #5288): count entries per exclusive call site.
+void countSite(int site);
 
 void printStats();
 

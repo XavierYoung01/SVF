@@ -149,7 +149,7 @@ void SVFIRAdapter::registerObject(const ObjVar& object) const
 {
     const Location key = location(object);
     if (!memoryLayout_.contains(key))
-        pre::exclusive([&]
+        pre::countSite(5), pre::exclusive([&]
         {
             if (!memoryLayout_.contains(key))
                 memoryLayout_.extend(key, contentVariable(object));

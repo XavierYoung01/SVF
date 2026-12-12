@@ -493,8 +493,12 @@ bool inExclusive()
     return tlsExclusive > 0;
 }
 
+std::atomic<unsigned long long> siteCount[8];
+void countSite(int site) { siteCount[site].fetch_add(1, std::memory_order_relaxed); }
+
 void printStats()
 {
+    std::fprintf(stderr, "AE_GATE_SITES fill_entry=%llu fill_done=%llu static_cell=%llu pag_field=%llu pag_fields_map=%llu adapter=%llu fill_inphase_precheck=%llu\n", siteCount[0].load(), siteCount[1].load(), siteCount[2].load(), siteCount[3].load(), siteCount[4].load(), siteCount[5].load(), siteCount[6].load());
     Runtime& r = rt();
     std::fprintf(stderr, "AE_PRE_STATS threads=%u tasks=%llu dags=%llu edges=%llu growths=%llu gate_skips=%llu steals=%llu pushes=%llu\n",
                  r.threads, (unsigned long long)r.tasks.load(), (unsigned long long)r.dags.load(),
