@@ -81,7 +81,7 @@ struct Runtime
     std::unique_ptr<Flag[]> flags;
     std::mutex growthMutex;
     std::atomic<int> growthPending{0};
-    std::atomic<std::uint64_t> tasks{0}, dags{0}, edges{0}, growths{0}, steals{0}, pushes{0};
+    std::atomic<std::uint64_t> tasks{0}, dags{0}, edges{0}, growths{0}, gateSkips{0}, steals{0}, pushes{0};
 
     Runtime()
     {
@@ -434,6 +434,11 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
 
 void exclusive(const std::function<void()>& fn)
 {
+    exclusive(std::function<bool()>(), fn);
+}
+
+void exclusive(const std::function<bool()>& needed, const std::function<void()>& fn)
+{
     Runtime& r = rt();
     if (!inPhase() || tlsExclusive > 0)
     {
@@ -445,6 +450,19 @@ void exclusive(const std::function<void()>& fn)
     for (int i = 0; i < held; ++i)
         releaseShared();
     r.growthMutex.lock();
+    // Room #5288: every fn runs under growthMutex, so a growth another thread
+    // finished while this one queued is ordered before this test (its unlock,
+    // this lock). When the caller's test finds nothing left to do, skip fn and
+    // the drain; leave exactly as the normal path does below.
+    if (needed && !needed())
+    {
+        r.gateSkips.fetch_add(1, std::memory_order_relaxed);
+        r.growthMutex.unlock();
+        r.growthPending.fetch_sub(1, std::memory_order_seq_cst);
+        for (int i = 0; i < held; ++i)
+            acquireShared();
+        return;
+    }
     for (unsigned i = 0; i < r.threads; ++i)
         while (r.flags[i].held.load(std::memory_order_seq_cst) != 0)
             std::this_thread::yield();
@@ -479,10 +497,10 @@ bool inExclusive()
 void printStats()
 {
     Runtime& r = rt();
-    std::fprintf(stderr, "AE_PRE_STATS threads=%u tasks=%llu dags=%llu edges=%llu growths=%llu steals=%llu pushes=%llu\n",
+    std::fprintf(stderr, "AE_PRE_STATS threads=%u tasks=%llu dags=%llu edges=%llu growths=%llu gate_skips=%llu steals=%llu pushes=%llu\n",
                  r.threads, (unsigned long long)r.tasks.load(), (unsigned long long)r.dags.load(),
                  (unsigned long long)r.edges.load(), (unsigned long long)r.growths.load(),
-                 (unsigned long long)r.steals.load(), (unsigned long long)r.pushes.load());
+                 (unsigned long long)r.gateSkips.load(), (unsigned long long)r.steals.load(), (unsigned long long)r.pushes.load());
     if (spanOn())
         std::fprintf(stderr, "AE_PRE_SPAN work=%.3f span=%.3f parallelism=%.2f c_v22_span=%.3f c_v22_parallelism=%.2f "
                      "c_full_span=%.3f c_full_parallelism=%.2f (root DAGs only; one thread)\n",

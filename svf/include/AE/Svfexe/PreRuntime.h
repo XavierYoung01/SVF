@@ -56,6 +56,11 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body);
 /// Engine growth: run fn with every other task stopped at a task boundary.
 /// Outside the phase fn runs directly.
 void exclusive(const std::function<void()>& fn);
+/// As above, but once this thread holds the growth mutex it first evaluates
+/// needed; when that returns false, fn is skipped together with the drain of
+/// the other threads. needed must test exactly the condition under which fn
+/// does anything (Room #5288).
+void exclusive(const std::function<bool()>& needed, const std::function<void()>& fn);
 /// True when the current thread holds the engine lock exclusively.
 bool inExclusive();
 
