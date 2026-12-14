@@ -52,6 +52,7 @@
 #include <memory>
 #include <set>
 #include <utility>
+#include "AE/Svfexe/PreTrace.h"
 
 using namespace SVF;
 using namespace SVFUtil;
@@ -775,6 +776,12 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     }
     else if (preCountScatter() || cSameRules())
         preparePreCycles(); // C: the unchanged-write skip applies at one thread too
+    if (pretrace::on() && pre::threads() != 1)
+    {
+        SVFUtil::errs() << "AE_PRE_TRACE needs AE_PRE_THREADS=1\n";
+        std::exit(2);
+    }
+    pretrace::phaseBegin();
     preCensusPrepare();
     {
         std::vector<const FunObjVar*> roots;
@@ -818,11 +825,21 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     // -ae-context-depth: the callees of capped calls, each once from a Top entry, in function-id order.
     if (capOn())
         capPostPass();
+    pretrace::phaseEnd();
     if (pre::threads() > 0)
     {
         pre::endPhase();
         pre::printStats();
         preReportKeys();
+    }
+    if (pretrace::on())
+    {
+        preTraceDump();
+        if (!pretrace::write())
+        {
+            SVFUtil::errs() << "AE_PRE_TRACE: cannot write the trace\n";
+            std::exit(2);
+        }
     }
     else if (preCountScatter())
         preReportKeys();
@@ -1398,6 +1415,7 @@ bool AbstractInterpretation::recordBranchRefinement(
  */
 void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 {
+    pretrace::Scope traceTransfer(pretrace::Transfer, node->getId());
     OvlAt ovlAt(node);
     struct TransferScope
     {
@@ -1599,6 +1617,7 @@ static void componentNodes(const ICFGWTOComp* comp, std::vector<const ICFGNode*>
 void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller)
 {
     callContext().push_back(caller);
+    pretrace::Act traceAct(funEntry->getId(), caller ? caller->getId() : UINT32_MAX);
     OvlAt ovlAt(nullptr);
     const FunObjVar* fun = funEntry->getFun();
     if (activationCounts())
@@ -1849,7 +1868,7 @@ AbstractInterpretation::probeComponentInput(const ICFGNode* node, bool)
         previousDefinitions = definition->second;
 
     std::optional<ComponentInput> input;
-    if (mergeStatesFromPredecessors(node))
+    if (tracedMerge(node))
     {
         const auto current = std::as_const(definedValues_).find(node);
         input = ComponentInput{state(node),
@@ -2428,14 +2447,20 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
     if (const ICFGSingletonWTO* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
     {
         const ICFGNode* node = singleton->getICFGNode();
-        if (inputInstalled || mergeStatesFromPredecessors(node))
+        if (inputInstalled || tracedMerge(node))
             handleICFGNode(node);
     }
     else if (const ICFGCycleWTO* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
     {
-        if (inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
+        if (inputInstalled || tracedMerge(cycle->head()->getICFGNode()))
             handleLoopOrRecursion(cycle, caller);
     }
+}
+
+bool AbstractInterpretation::tracedMerge(const ICFGNode* node)
+{
+    pretrace::Scope traceMerge(pretrace::Merge, node->getId());
+    return mergeStatesFromPredecessors(node);
 }
 
 void AbstractInterpretation::handleCallSite(const ICFGNode* node)

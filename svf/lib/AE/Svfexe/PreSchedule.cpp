@@ -2671,6 +2671,81 @@ void AbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads, No
     preAddAllocationSizeReads(node, reads);
 }
 
+void AbstractInterpretation::preTraceDump()
+{
+    // Lines: "N id fun kind overlay pair | reads | writes | adds" for every
+    // node (fun = function id or -1; kind G/E/X/C/R/I; pair = return site of
+    // a call, call of a return site, else -1), and "S entry site | reads" for
+    // each call site of an overlay entry, whose own reads leave out the call
+    // sites under C (preEntryCallerSets_), as the schedule builds them.
+    const char* prefix = std::getenv("AE_PRE_TRACE");
+    std::FILE* out = prefix ? std::fopen((std::string(prefix) + ".nodes").c_str(), "w") : nullptr;
+    if (!out)
+    {
+        SVFUtil::errs() << "AE_PRE_TRACE: cannot write the node sets\n";
+        std::exit(2);
+    }
+    const bool trimmed = std::getenv("AE_OVL") && entryCallerOnly() && !std::getenv("AE_PRE_OVL_CLOSURE");
+    std::fprintf(out, "# key_offset=%u key_edges=%d overlay_entries_trimmed=%d\n", (unsigned)keyOffset,
+                 keyEdges() ? 1 : 0, trimmed ? 1 : 0);
+    const auto list = [&](const NodeBS& bs)
+    {
+        for (NodeID id : bs)
+            std::fprintf(out, " %u", id);
+    };
+    for (const auto& item : *icfg)
+    {
+        const ICFGNode* node = item.second;
+        const FunObjVar* fun = node->getFun();
+        const bool overlay = fun && ovlCallee(fun);
+        char kind = 'I';
+        long pair = -1;
+        if (SVFUtil::isa<GlobalICFGNode>(node))
+            kind = 'G';
+        else if (SVFUtil::isa<FunEntryICFGNode>(node))
+            kind = 'E';
+        else if (SVFUtil::isa<FunExitICFGNode>(node))
+            kind = 'X';
+        else if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+        {
+            kind = 'C';
+            pair = call->getRetICFGNode()->getId();
+        }
+        else if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+        {
+            kind = 'R';
+            pair = ret->getCallICFGNode()->getId();
+        }
+        NodeBS reads, writes, adds;
+        const bool callerOnly = trimmed && kind == 'E' && overlay;
+        preEntryCallerSets_ = callerOnly;
+        preNodeSets(node, reads, writes);
+        if (keyEdges())
+            preBaseKeys(node, reads, adds);
+        preEntryCallerSets_ = false;
+        std::fprintf(out, "N %u %ld %c %d %ld |", node->getId(), fun ? (long)fun->getId() : -1L, kind,
+                     overlay ? 1 : 0, pair);
+        list(reads);
+        std::fprintf(out, " |");
+        list(writes);
+        std::fprintf(out, " |");
+        list(adds);
+        std::fprintf(out, "\n");
+        if (!callerOnly)
+            continue;
+        for (const ICFGEdge* edge : node->getInEdges())
+            if (SVFUtil::isa<CallCFGEdge>(edge))
+            {
+                NodeBS site;
+                preEntrySiteReads(node, edge->getSrcNode(), site);
+                std::fprintf(out, "S %u %u |", node->getId(), edge->getSrcNode()->getId());
+                list(site);
+                std::fprintf(out, "\n");
+            }
+    }
+    std::fclose(out);
+}
+
 void AbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads)
 {
     (void)entry;

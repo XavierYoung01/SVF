@@ -379,6 +379,8 @@ protected:
     /// Virtual so full-sparse can layer per-MRSVFGNode obj pulls on top of the
     /// base ICFG-edge merge.
     virtual bool mergeStatesFromPredecessors(const ICFGNode* node);
+    /// mergeStatesFromPredecessors as one AE_PRE_TRACE merge event (PreTrace.h).
+    bool tracedMerge(const ICFGNode* node);
 
     /// Representation-independent feasibility query used by shared transfer
     /// code.  Native dense domains apply the constraint directly.
@@ -1148,6 +1150,9 @@ protected:
     /// Size the node-slot tables for node ids below slots (before the phase).
     virtual void preReserve(std::size_t slots);
     void preparePreSchedule();
+    /// AE_PRE_TRACE: write <prefix>.nodes, every node's declared read and
+    /// write sets (measurement only; one thread, after the phase).
+    void preTraceDump();
     void fillUndefinedValue(const ValVar* var, const SVF::Variable& variable, const ICFGNode* node);
     const PreList& preList(const void* owner) const;
     Map<const void*, PreList> preLists_;

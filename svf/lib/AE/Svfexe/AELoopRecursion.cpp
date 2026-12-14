@@ -48,6 +48,7 @@
 #include <map>
 #include <mutex>
 #include <vector>
+#include "AE/Svfexe/PreTrace.h"
 
 using namespace SVF;
 using namespace SVFUtil;
@@ -600,8 +601,11 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                 nestedSame = now[i].has_value() == nestedStart[i].has_value() &&
                              (!now[i] || now[i]->isIdenticalTo(*nestedStart[i]));
         }
-        if (mergeStatesFromPredecessors(cycle_head))
+        if (tracedMerge(cycle_head))
             handleICFGNode(cycle_head);
+        // AE_PRE_TRACE: the head's stabilization check, up to the body pass.
+        std::optional<pretrace::Scope> traceHead;
+        traceHead.emplace(pretrace::Head, cycle_head->getId());
 
         // AE_READ_CHECK: the iteration's snapshots and comparisons read for
         // the head (ReadCheck.h); the body's transfers below read for their nodes.
@@ -818,7 +822,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                         // the read check's head scope (a call head's callee
                         // reads count against their own nodes).
                         atHead.reset();
-                        if (mergeStatesFromPredecessors(cycle_head))
+                        if (tracedMerge(cycle_head))
                             handleICFGNode(cycle_head);
                         break;
                     }
@@ -854,6 +858,13 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             nestedStart = nestedStates();
         }
         passEnd.reset();
+        traceHead.reset();
+        pretrace::mark(pretrace::IterBegin, cycle_head->getId());
+        struct IterEnd
+        {
+            NodeID head;
+            ~IterEnd() { pretrace::mark(pretrace::IterEnd, head); }
+        } traceIterEnd{cycle_head->getId()};
         if (pre::inPhase())
         {
             const PreList& list = preList(cycle);
