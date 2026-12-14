@@ -31,7 +31,28 @@ struct GraphRun
     std::vector<double> span, spanSite, spanLocal;
     // The same with large merges split over unbounded threads (route b).
     std::vector<double> spanB, spanSiteB;
+    // Own-DAG waiting (below): items of this DAG in the ready deque, the
+    // DAG's completion, and the condition its waiting thread sleeps on. All
+    // three are read and written under Runtime::mutex only.
+    std::uint32_t queued = 0;
+    bool done = false;
+    std::condition_variable cv;
 };
+
+// Own-DAG waiting (Boss #5469; on unless AE_PRE_WAIT_OWN=0): a thread waiting
+// in run() for its DAG runs only that DAG's tasks and sleeps on the DAG's own
+// condition while none is ready, so it resumes its caller as soon as the DAG
+// is done. Free workers still take any task. Only which thread runs a task
+// changes; the DAG order and every task's work are the same.
+// AE_PRE_WAIT_OWN=0 restores v1.7's waiting (the waiter runs any ready task).
+bool ownWait()
+{
+    static const bool on = [] {
+        const char* value = std::getenv("AE_PRE_WAIT_OWN");
+        return value == nullptr || value[0] != '0';
+    }();
+    return on;
+}
 
 // AE_PRE_SPAN (meaningful at one thread): a task's span is its own time
 // outside nested DAGs plus the spans of the nested DAGs it ran; a DAG's span
@@ -126,12 +147,40 @@ void releaseShared()
 void push(GraphRun* graph, std::uint32_t index)
 {
     Runtime& r = rt();
+    if (ownWait())
+    {
+        // The DAG is alive here: this item is one of its unfinished tasks, so
+        // its waiter can't have returned.
+        std::lock_guard<std::mutex> lock(r.mutex);
+        r.ready.push_back(Item{graph, index});
+        ++graph->queued;
+        graph->cv.notify_one(); // the DAG's own waiter, if asleep
+        r.cv.notify_one();      // a free worker (only workers sleep on r.cv)
+        r.pushes.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(r.mutex);
         r.ready.push_back(Item{graph, index});
     }
     r.pushes.fetch_add(1, std::memory_order_relaxed);
     r.cv.notify_one();
+}
+
+// Own-DAG waiting: take the most recently pushed item of graph. The caller
+// holds r.mutex and has seen graph->queued > 0.
+Item popOwnLocked(GraphRun* graph)
+{
+    Runtime& r = rt();
+    for (std::size_t k = r.ready.size(); k-- > 0;)
+        if (r.ready[k].graph == graph)
+        {
+            Item item = r.ready[k];
+            r.ready.erase(r.ready.begin() + static_cast<std::ptrdiff_t>(k));
+            --graph->queued;
+            return item;
+        }
+    std::abort(); // queued > 0 promised an item of graph
 }
 
 // AE_PRE_SHUFFLE=<seed> (test): pick ready tasks and released successors at
@@ -232,7 +281,15 @@ void execute(GraphRun* graph, std::uint32_t index)
             if (graph->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
             {
                 std::lock_guard<std::mutex> lock(r.mutex);
-                r.cv.notify_all();
+                if (ownWait())
+                {
+                    // The waiter returns only after seeing done under the
+                    // mutex, so graph stays alive until this block ends.
+                    graph->done = true;
+                    graph->cv.notify_all();
+                }
+                else
+                    r.cv.notify_all();
             }
             return;
         }
@@ -255,6 +312,8 @@ void workerMain(unsigned index)
                 return;
             item = r.ready.back();
             r.ready.pop_back();
+            if (ownWait())
+                --item.graph->queued;
         }
         r.steals.fetch_add(1, std::memory_order_relaxed);
         execute(item.graph, item.index);
@@ -340,7 +399,25 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
                 push(&graph, i);
         }
     execute(&graph, first);
-    while (graph.remaining.load(std::memory_order_acquire) != 0)
+    // Own-DAG waiting: run only this DAG's tasks until it is done. The shared
+    // holds stay released (above), so a growth never waits for this thread.
+    // Progress: every queued item of this DAG can be taken by this thread or
+    // a free worker, and each push wakes both; a task of it running on another
+    // thread finishes after its own nested DAGs, whose depth is finite.
+    while (ownWait())
+    {
+        Item item;
+        {
+            std::unique_lock<std::mutex> lock(r.mutex);
+            if (!graph.done && graph.queued == 0)
+                graph.cv.wait(lock, [&] { return graph.done || graph.queued != 0; });
+            if (graph.done)
+                break;
+            item = popOwnLocked(&graph);
+        }
+        execute(item.graph, item.index);
+    }
+    while (!ownWait() && graph.remaining.load(std::memory_order_acquire) != 0)
     {
         Item item;
         if (tryPop(item))
@@ -499,10 +576,11 @@ bool inExclusive()
 void printStats()
 {
     Runtime& r = rt();
-    std::fprintf(stderr, "AE_PRE_STATS threads=%u tasks=%llu dags=%llu edges=%llu growths=%llu gate_skips=%llu steals=%llu pushes=%llu\n",
+    std::fprintf(stderr, "AE_PRE_STATS threads=%u tasks=%llu dags=%llu edges=%llu growths=%llu gate_skips=%llu steals=%llu pushes=%llu wait_own=%d\n",
                  r.threads, (unsigned long long)r.tasks.load(), (unsigned long long)r.dags.load(),
                  (unsigned long long)r.edges.load(), (unsigned long long)r.growths.load(),
-                 (unsigned long long)r.gateSkips.load(), (unsigned long long)r.steals.load(), (unsigned long long)r.pushes.load());
+                 (unsigned long long)r.gateSkips.load(), (unsigned long long)r.steals.load(), (unsigned long long)r.pushes.load(),
+                 ownWait() ? 1 : 0);
     if (spanOn())
         std::fprintf(stderr, "AE_PRE_SPAN work=%.3f span=%.3f parallelism=%.2f c_v22_span=%.3f c_v22_parallelism=%.2f "
                      "c_full_span=%.3f c_full_parallelism=%.2f (root DAGs only; one thread)\n",
