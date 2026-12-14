@@ -38,7 +38,27 @@ struct GraphRun
     std::vector<double> spanB, spanSiteB;
     // AE_PRE_PROF: when the last task finished (continuation delay).
     std::atomic<double> doneAt{0};
+    // AE_PRE_WAIT_OWN (below): items of this DAG in the ready deque, the
+    // DAG's completion, and the condition its waiting thread sleeps on. All
+    // three are read and written under Runtime::mutex only.
+    std::uint32_t queued = 0;
+    bool done = false;
+    std::condition_variable cv;
 };
+
+// AE_PRE_WAIT_OWN=1 (Boss #5469, measurement switch; default off): a thread
+// waiting in run() for its DAG runs only that DAG's tasks, and sleeps on the
+// DAG's own condition while none is ready. Workers still take any task. Only
+// which thread runs a task changes; the DAG order and every task's work are
+// the same.
+bool ownWait()
+{
+    static const bool on = [] {
+        const char* value = std::getenv("AE_PRE_WAIT_OWN");
+        return value != nullptr && value[0] == '1';
+    }();
+    return on;
+}
 
 // AE_PRE_SPAN (meaningful at one thread): a task's span is its own time
 // outside nested DAGs plus the spans of the nested DAGs it ran; a DAG's span
@@ -228,12 +248,40 @@ void releaseShared()
 void push(GraphRun* graph, std::uint32_t index)
 {
     Runtime& r = rt();
+    if (ownWait())
+    {
+        // The DAG is alive here: this item is one of its unfinished tasks, so
+        // its waiter can't have returned. Notify under the mutex anyway.
+        hot::CountedLock<std::mutex> lock(r.mutex, hot::LockRuntimePush);
+        r.ready.push_back(Item{graph, index});
+        ++graph->queued;
+        graph->cv.notify_one(); // the DAG's own waiter, if asleep
+        r.cv.notify_one();      // a free worker (only workers sleep on r.cv)
+        r.pushes.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     {
         hot::CountedLock<std::mutex> lock(r.mutex, hot::LockRuntimePush);
         r.ready.push_back(Item{graph, index});
     }
     r.pushes.fetch_add(1, std::memory_order_relaxed);
     r.cv.notify_one();
+}
+
+// AE_PRE_WAIT_OWN: take the most recently pushed item of graph; the caller
+// holds r.mutex and has checked graph->queued > 0.
+Item popOwnLocked(GraphRun* graph)
+{
+    Runtime& r = rt();
+    for (std::size_t k = r.ready.size(); k-- > 0;)
+        if (r.ready[k].graph == graph)
+        {
+            Item item = r.ready[k];
+            r.ready.erase(r.ready.begin() + static_cast<std::ptrdiff_t>(k));
+            --graph->queued;
+            return item;
+        }
+    std::abort(); // queued > 0 promised an item of graph
 }
 
 // AE_PRE_SHUFFLE=<seed> (test): pick ready tasks and released successors at
@@ -335,6 +383,17 @@ void execute(GraphRun* graph, std::uint32_t index)
         {
             if (graph->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
             {
+                if (ownWait())
+                {
+                    // The waiter returns only after seeing done under the
+                    // mutex, so graph stays alive until this block ends.
+                    std::lock_guard<std::mutex> lock(r.mutex);
+                    if (profs)
+                        graph->doneAt.store(now(), std::memory_order_relaxed);
+                    graph->done = true;
+                    graph->cv.notify_all();
+                    return;
+                }
                 if (profs)
                     graph->doneAt.store(now(), std::memory_order_relaxed);
                 std::lock_guard<std::mutex> lock(r.mutex);
@@ -370,6 +429,8 @@ void workerMain(unsigned index)
             }
             item = r.ready.back();
             r.ready.pop_back();
+            if (ownWait())
+                --item.graph->queued;
         }
         r.steals.fetch_add(1, std::memory_order_relaxed);
         execute(item.graph, item.index);
@@ -480,7 +541,28 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
                 push(&graph, i);
         }
     execute(&graph, first);
-    while (graph.remaining.load(std::memory_order_acquire) != 0)
+    // AE_PRE_WAIT_OWN: run only this DAG's tasks until it is done. The shared
+    // holds stay released (above), so a growth never waits for this thread.
+    // Progress: every queued item of this DAG can be taken by this thread or
+    // a free worker; a task of it running on another thread finishes after
+    // its own nested DAGs, whose depth is finite.
+    while (ownWait())
+    {
+        Item item;
+        {
+            std::unique_lock<std::mutex> lock(r.mutex);
+            if (!graph.done && graph.queued == 0)
+            {
+                ProfWait wait(&Prof::idle);
+                graph.cv.wait(lock, [&] { return graph.done || graph.queued != 0; });
+            }
+            if (graph.done)
+                break;
+            item = popOwnLocked(&graph);
+        }
+        execute(item.graph, item.index);
+    }
+    while (!ownWait() && graph.remaining.load(std::memory_order_acquire) != 0)
     {
         Item item;
         if (tryPop(item))
@@ -718,10 +800,11 @@ void printStats()
                 std::fprintf(stderr, " busy%u=%.1f%%", k, samples ? 100.0 * busyHist[k] / samples : 0.0);
         std::fprintf(stderr, "\n");
     }
-    std::fprintf(stderr, "AE_PRE_STATS threads=%u tasks=%llu dags=%llu edges=%llu growths=%llu gate_skips=%llu steals=%llu pushes=%llu\n",
+    std::fprintf(stderr, "AE_PRE_STATS threads=%u tasks=%llu dags=%llu edges=%llu growths=%llu gate_skips=%llu steals=%llu pushes=%llu%s\n",
                  r.threads, (unsigned long long)r.tasks.load(), (unsigned long long)r.dags.load(),
                  (unsigned long long)r.edges.load(), (unsigned long long)r.growths.load(),
-                 (unsigned long long)r.gateSkips.load(), (unsigned long long)r.steals.load(), (unsigned long long)r.pushes.load());
+                 (unsigned long long)r.gateSkips.load(), (unsigned long long)r.steals.load(), (unsigned long long)r.pushes.load(),
+                 ownWait() ? " wait_own=1" : "");
     if (spanOn())
         std::fprintf(stderr, "AE_PRE_SPAN work=%.3f span=%.3f parallelism=%.2f c_v22_span=%.3f c_v22_parallelism=%.2f "
                      "c_full_span=%.3f c_full_parallelism=%.2f (root DAGs only; one thread)\n",
