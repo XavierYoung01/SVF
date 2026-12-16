@@ -3442,6 +3442,42 @@ void AbstractInterpretation::preparePreSchedule()
     }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    // AE_PRE_SCHEDULE_HASH=1 (Boss #5610): one hash over every list's components, DAG edges, in-degrees and
+    // field-set keys, the schedule the runtime reads. Lists are summed, so the order they were built in does not
+    // matter; a list is named by its components' node ids.
+    if (std::getenv("AE_PRE_SCHEDULE_HASH"))
+    {
+        const auto nodeOf = [](const ICFGWTOComp* c) -> NodeID
+        {
+            if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(c))
+                return single->getICFGNode()->getId();
+            return SVFUtil::cast<ICFGCycleWTO>(c)->head()->getICFGNode()->getId();
+        };
+        std::uint64_t total = 0;
+        for (const auto& [owner, list] : preLists_)
+        {
+            (void)owner;
+            std::uint64_t h = census::mix(0x9e3779b97f4a7c15ULL, list.dag.n);
+            h = census::mix(h, list.dag.edges);
+            for (std::uint32_t i = 0; i < list.dag.n; ++i)
+            {
+                h = census::mix(h, nodeOf(list.comps[i]));
+                h = census::mix(h, list.dag.indeg[i]);
+                h = census::mix(h, list.dag.succ[i].size());
+                for (std::uint32_t j : list.dag.succ[i])
+                    h = census::mix(h, j);
+                h = census::mix(h, list.keyReads[i].count());
+                for (NodeID k : list.keyReads[i])
+                    h = census::mix(h, k);
+                h = census::mix(h, list.keyAdds[i].count());
+                for (NodeID k : list.keyAdds[i])
+                    h = census::mix(h, k);
+            }
+            total += h;
+        }
+        std::fprintf(stderr, "AE_PRE_SCHEDULE_HASH lists=%zu hash=%016llx\n", preLists_.size(),
+                     (unsigned long long)total);
+    }
     std::fprintf(stderr, "AE_PRE_SCHEDULE lists=%llu components=%llu edges=%llu longest_sum=%llu seconds=%.3f "
                  "ovl_trimmed_funs=%zu ovl_trimmed_writes=%llu\n",
                  (unsigned long long)lists, (unsigned long long)components,
