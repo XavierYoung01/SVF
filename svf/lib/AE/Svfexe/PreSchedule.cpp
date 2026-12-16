@@ -3236,52 +3236,52 @@ void AbstractInterpretation::preparePreSchedule()
         return preds;
     };
 
-    const auto componentSets = [&](const ICFGWTOComp* comp)
+    // One node's part of a component's sets: its own sets and, at a call, those of every callee (an overlay
+    // callee's trimmed sets plus this site's entry reads, else the callee's whole closure).
+    const auto addNodeSets = [&](const ICFGNode* node, Sets& sets)
     {
-        std::vector<const ICFGNode*> nodes;
-        collectNodes(comp, nodes);
-        Sets sets;
-        for (const ICFGNode* node : nodes)
+        const Sets& own = nodeSets[node];
+        sets.reads |= own.reads;
+        sets.writes |= own.writes;
+        sets.adds |= own.adds;
+        const auto targets = callees.find(node);
+        if (targets == callees.end())
+            return;
+        for (const FunObjVar* callee : targets->second)
         {
-            sets.reads |= nodeSets[node].reads;
-            sets.writes |= nodeSets[node].writes;
-            sets.adds |= nodeSets[node].adds;
-            const auto targets = callees.find(node);
-            if (targets == callees.end())
-                continue;
-            for (const FunObjVar* callee : targets->second)
+            const Sets* other = nullptr;
+            if (const auto trimmed = ovlTrimmed.find(callee); trimmed != ovlTrimmed.end())
             {
-                const Sets* other = nullptr;
-                if (const auto trimmed = ovlTrimmed.find(callee); trimmed != ovlTrimmed.end())
-                {
-                    other = &trimmed->second;
-                    preEntrySiteReads(icfg->getFunEntryICFGNode(callee), node, sets.reads);
-                }
-                else if (const auto whole = closure.find(callee); whole != closure.end())
-                    other = &whole->second;
-                if (!other)
-                    continue;
-                sets.reads |= other->reads;
-                sets.writes |= other->writes;
-                sets.adds |= other->adds;
+                other = &trimmed->second;
+                preEntrySiteReads(icfg->getFunEntryICFGNode(callee), node, sets.reads);
             }
+            else if (const auto whole = closure.find(callee); whole != closure.end())
+                other = &whole->second;
+            if (!other)
+                continue;
+            sets.reads |= other->reads;
+            sets.writes |= other->writes;
+            sets.adds |= other->adds;
         }
-        return sets;
     };
 
     std::uint64_t lists = 0, components = 0, edges = 0, depth = 0;
     static const bool debug = std::getenv("AE_PRE_DEBUG") != nullptr;
-    const auto build = [&](const void* owner, const std::vector<const ICFGWTOComp*>& comps)
+    // v1.9 (Boss #5603/#5610): each list's component sets are built once, innermost cycle first. A cycle
+    // component's sets are its head's part plus the union of its body components' sets, which are the sets of the
+    // cycle's own list; finishList adds that union into `whole`. So each node's part (a call node's callee union and
+    // entry-site reads included) is computed once, where v1.8 collected every nested node again for each enclosing
+    // list (on i40e 367 times per node). Unions do not depend on order, so every set, edge and key is the same.
+    // finishList builds one list's DAG from its component sets `all`, which are complete.
+    const auto finishList = [&](const void* owner, const std::vector<const ICFGWTOComp*>& comps,
+                                const std::vector<Sets>& all, Sets* whole)
     {
+        const std::uint32_t n = static_cast<std::uint32_t>(comps.size());
         PreList& list = preLists_[owner];
         list.comps = comps;
-        const std::uint32_t n = static_cast<std::uint32_t>(comps.size());
         list.dag.n = n;
         list.dag.succ.assign(n, {});
         list.dag.indeg.assign(n, 0);
-        std::vector<Sets> all(n);
-        for (std::uint32_t j = 0; j < n; ++j)
-            all[j] = componentSets(comps[j]);
         const auto preds = conflictPreds(all);
         list.keyReads.assign(n, {});
         list.keyAdds.assign(n, {});
@@ -3424,20 +3424,53 @@ void AbstractInterpretation::preparePreSchedule()
         components += n;
         edges += list.dag.edges;
         depth += longest;
+        if (whole)
+            for (const Sets& sets : all)
+            {
+                whole->reads |= sets.reads;
+                whole->writes |= sets.writes;
+                whole->adds |= sets.adds;
+            }
+    };
+    // Lists of one function, innermost first, with an explicit stack (WTO nesting can be deep). A frame's `whole`
+    // points into its parent's `all`, whose buffer stays put while frames are pushed and popped.
+    struct ListFrame
+    {
+        const void* owner;
+        std::vector<const ICFGWTOComp*> comps;
+        std::vector<Sets> all;
+        std::size_t next;
+        Sets* whole;
     };
     for (const auto& [fun, wto] : funcToWTO)
     {
-        std::vector<const ICFGWTOComp*> top(wto->getWTOComponents().begin(),
-                                            wto->getWTOComponents().end());
-        build(fun, top);
-        std::vector<const ICFGCycleWTO*> cycles;
-        for (const ICFGWTOComp* comp : top)
-            collectCycles(comp, cycles);
-        for (const ICFGCycleWTO* cycle : cycles)
+        std::vector<ListFrame> frames;
+        std::vector<const ICFGWTOComp*> top(wto->getWTOComponents().begin(), wto->getWTOComponents().end());
+        const std::size_t topSize = top.size();
+        frames.push_back({fun, std::move(top), std::vector<Sets>(topSize), 0, nullptr});
+        while (!frames.empty())
         {
-            std::vector<const ICFGWTOComp*> body(cycle->getWTOComponents().begin(),
-                                                 cycle->getWTOComponents().end());
-            build(cycle, body);
+            ListFrame& frame = frames.back();
+            if (frame.next < frame.comps.size())
+            {
+                const std::size_t j = frame.next++;
+                if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(frame.comps[j]))
+                {
+                    addNodeSets(single->getICFGNode(), frame.all[j]);
+                    continue;
+                }
+                const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(frame.comps[j]);
+                addNodeSets(cycle->head()->getICFGNode(), frame.all[j]);
+                Sets* const into = &frame.all[j];
+                std::vector<const ICFGWTOComp*> body(cycle->getWTOComponents().begin(),
+                                                     cycle->getWTOComponents().end());
+                const std::size_t bodySize = body.size();
+                frames.push_back({cycle, std::move(body), std::vector<Sets>(bodySize), 0, into}); // frame now dangles
+                continue;
+            }
+            ListFrame done = std::move(frame);
+            frames.pop_back();
+            finishList(done.owner, done.comps, done.all, done.whole);
         }
     }
     const double seconds =
