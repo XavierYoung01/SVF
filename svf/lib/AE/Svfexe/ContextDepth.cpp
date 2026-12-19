@@ -36,6 +36,15 @@ static const Option<std::string> ContextDepth(
     "deeper than k (main is depth 1) treated as unknown calls. Default: inf under option C, else 0",
     "");
 
+// v1.10 (Boss #5948, owner): -ae-context-post=false skips the post-pass below. Capped calls keep their Top result,
+// weak/Top W and may-free F at the return site; only the later Top-entry runs of their callees go away. The flag is
+// read only inside capPostPass, which runs only under capOn() (1 <= k < inf), so k = 0 and k = inf are unchanged.
+static const Option<bool> ContextPost(
+    "ae-context-post",
+    "Under -ae-context-depth=k (1 <= k < inf), run every callee of a capped call once more after the fixpoint from a "
+    "Top entry so its checks are reported (default true; v1.10 paper 2 uses false)",
+    true);
+
 std::uint32_t AbstractInterpretation::capDepth()
 {
     static const std::uint32_t k = []
@@ -322,6 +331,12 @@ void AbstractInterpretation::capInstallTopEntry(const FunEntryICFGNode* entry)
 
 void AbstractInterpretation::capPostPass()
 {
+    if (!ContextPost())
+    {
+        std::fprintf(stderr, "AE_CONTEXT_DEPTH_POST capped_calls=%llu roots=0 post=off\n",
+                     (unsigned long long)capCalls_.load());
+        return;
+    }
     capPostPassOn_.store(true, std::memory_order_relaxed);
     std::set<NodeID> done;
     for (;;)
