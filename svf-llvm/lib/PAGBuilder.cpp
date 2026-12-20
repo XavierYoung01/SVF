@@ -39,6 +39,7 @@
 #include "SVF-LLVM/SymbolTableBuilder.h"
 #include "Graphs/PAGBuilderFromFile.h"
 #include "AE/Svfexe/DuetPacking.h"
+#include <algorithm>
 #include "AE/Svfexe/RelationalOptions.h"
 #include "llvm/IR/DebugProgramInstruction.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -631,20 +632,26 @@ void PAGBuilder::initialiseNodes()
         pag->varargFunObjSymMap[funObjVar] = iter->second;
     }
 
-    /// add address edges for constant nodes.
-    for (LLVMModuleSet::ValueToIDMapTy::iterator iter =
-                llvmModuleSet()->objSyms().begin(); iter != llvmModuleSet()->objSyms().end(); ++iter)
-    {
-        DBOUT(DPAGBuild, outs() << "add address edges for constant node " << iter->second << "\n");
-        const Value* val = iter->first;
+    /// add address edges for constant nodes, in object id order: objSyms()
+    /// is keyed by Value address, and the edge ids follow creation order
+    /// (determinism, DET.md §3 static-id check).
+    std::vector<std::pair<NodeID, const Value*>> constantObjs;
+    for (const auto& [val, id] : llvmModuleSet()->objSyms())
         if (isConstantObjSym(val))
+            constantObjs.emplace_back(id, val);
+    std::sort(constantObjs.begin(), constantObjs.end(),
+              [](const auto& a, const auto& b)
+    {
+        return a.first < b.first;
+    });
+    for (const auto& [id, val] : constantObjs)
+    {
+        DBOUT(DPAGBuild, outs() << "add address edges for constant node " << id << "\n");
+        NodeID ptr = llvmModuleSet()->getValueNode(val);
+        if(ptr!= pag->getBlkPtr() && ptr!= pag->getNullPtr())
         {
-            NodeID ptr = llvmModuleSet()->getValueNode(val);
-            if(ptr!= pag->getBlkPtr() && ptr!= pag->getNullPtr())
-            {
-                setCurrentLocation(val, (SVFBasicBlock*) nullptr);
-                addAddrEdge(iter->second, ptr);
-            }
+            setCurrentLocation(val, (SVFBasicBlock*) nullptr);
+            addAddrEdge(id, ptr);
         }
     }
 
