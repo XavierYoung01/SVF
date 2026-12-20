@@ -3,6 +3,8 @@
 #ifndef INCLUDE_GRAPHS_SPARSEOBJGRAPH_H_
 #define INCLUDE_GRAPHS_SPARSEOBJGRAPH_H_
 
+#include <optional>
+#include <functional>
 #include "Graphs/ICFG.h"
 
 #include <deque>
@@ -25,6 +27,10 @@ class CallICFGNode;
 /// Set by FullSparseAbstractInterpretation under -ae-dep-order; it only enables the AE_DEP_EVENTS report and is
 /// otherwise informational, since the meta graph is built only when the client asks for one.
 extern bool DepLifetimeSizeRoutes;
+/// -ae-dep-order (D-073, option 2 of Room #6675): bases that only pass a call skip it. Called once per call while the
+/// content graph is built. Returns false if no base may pass this call; otherwise adds to `keep` the bases that
+/// must still stop there (a capped call's write set). Empty (the default): every base stops at calls, as in v1.10.
+extern std::function<bool(const CallICFGNode*, NodeBS& keep)> DepCallPass;
 
 /// The free-model functions (AbsExtAPI's sse_free); one list for the AE model and the route build.
 const std::vector<std::string>& freeModelFunctions();
@@ -251,6 +257,8 @@ private:
     /// Bases with a callee-output to caller-return SVFG edge. The second map
     /// distinguishes callees when deciding whether a multi-target call bypasses.
     Map<const ICFGNode*, NodeBS> returnedGroups;
+    /// D-073 option 2: per call, the bases that must still stop there (nullopt: none may pass).
+    Map<const CallICFGNode*, std::optional<NodeBS>> callPass;
     Map<const ICFGNode*, Map<const FunObjVar*, NodeBS>> returnedGroupsByCallee;
 
     /// Worklist of connectFunction for the function being connected.

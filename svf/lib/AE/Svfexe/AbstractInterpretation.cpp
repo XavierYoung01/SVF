@@ -892,7 +892,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     handleGlobalNode();
     const ICFGNode* globalNode = icfg->getGlobalICFGNode();
     depPrepare();
-    if (capOn())
+    if (capOn() && capWrites_.empty())
         capPrepare();
     if (pre::threads() > 0)
     {

@@ -782,9 +782,50 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     if (RelationalOptions::DepOrder())
         metaRoutes_ = std::make_unique<SparseObjGraph>(MetaRoutes{}, *icfg, *preAnalysis->getPointerAnalysis(),
                       *svfir, SparseRoutesOption(), loopExits);
+    // D-073 option 2 (Room #6675/#6677): under -ae-dep-order a base that only passes a call skips the call and its
+    // return site, so neither copies it. It must stop where a callee may be external or recursive, or where a
+    // capped call could weaken it (capHavoc's capWrites_/capWritesAll_). AE_DEP_PASS_CALLS=0 keeps v1.10's stops.
+    static const bool passCalls = []
+    {
+        const char* value = std::getenv("AE_DEP_PASS_CALLS");
+        return !value || value[0] != '0';
+    }();
+    if (RelationalOptions::DepOrder() && passCalls)
+    {
+        if (capOn() && capWrites_.empty())
+            capPrepare();
+        auto* pta = preAnalysis->getPointerAnalysis();
+        DepCallPass = [this, pta](const CallICFGNode* call, NodeBS& keep)
+        {
+            std::vector<const FunObjVar*> callees;
+            if (const FunObjVar* callee = call->getCalledFunction())
+                callees.push_back(callee);
+            else if (callGraph->hasIndCSCallees(call))
+                for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
+                    callees.push_back(callee);
+            if (callees.empty() || isExtCall(call))
+                return false;
+            for (const FunObjVar* callee : callees)
+            {
+                if (callee->isDeclaration() || SVFUtil::isExtCall(callee))
+                    return false;
+                if (pta->inSameCallGraphSCC(call->getCaller(), callee))
+                    return false;
+                if (capOn())
+                {
+                    if (capWritesAll_.count(callee))
+                        return false;
+                    if (const auto found = capWrites_.find(callee); found != capWrites_.end())
+                        keep |= found->second;
+                }
+            }
+            return true;
+        };
+    }
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
                      *svfir, SparseRoutesOption(), std::move(loopExits));
+    DepCallPass = nullptr;
     aetime::routesEnd = aetime::Clock::now();
     // AE_DET_STATIC_DUMP=<file> (diagnostic, DET.md §3): write the static id
     // maps; AE_DET_STATIC_EXIT=1 then stops before the analysis.

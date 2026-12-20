@@ -31,6 +31,7 @@ std::string labelText(const PAG& pag, const NodeBS& bases)
 } // namespace
 
 bool SVF::DepLifetimeSizeRoutes = false;
+std::function<bool(const SVF::CallICFGNode*, SVF::NodeBS&)> SVF::DepCallPass;
 DepRouteCounts SVF::depRouteCounts;
 
 const std::vector<std::string>& SVF::freeModelFunctions()
@@ -726,6 +727,8 @@ void SparseObjGraph::connectSegment(
         const ICFGNode* node;
         NodeBS travelling;
         const IntraCFGEdge* passedEdge;
+        // D-073 option 2: these bases passed the call of this return site, so the return site is not a stop for them.
+        bool throughCall = false;
     };
     std::map<std::pair<const ICFGNode*, const IntraCFGEdge*>, NodeBS> arrived;
     std::deque<Step> walk;
@@ -738,7 +741,8 @@ void SparseObjGraph::connectSegment(
         NodeBS travelling = std::move(step.travelling);
         if (!current || current->getFun() != fun)
             continue;
-        const bool boundary = isControlBoundary(current);
+        const bool boundary = isControlBoundary(current) &&
+                              !(step.throughCall && SVFUtil::isa<RetICFGNode>(current));
         // A loop's exit test stays a stop: a base passing it would carry a
         // definition from the end of the loop's last iteration past the loop,
         // where v2.2 reads the exit branch's state from that iteration's start.
@@ -746,6 +750,42 @@ void SparseObjGraph::connectSegment(
                               isBranch(current) && !loopExits.count(current) &&
                               !SVFUtil::isa<CallICFGNode>(current) &&
                               !SVFUtil::isa<RetICFGNode>(current);
+        // D-073 option 2: a base that only passes a call (no event at the call or its return site, not returned by
+        // any callee, not in a capped call's write set) goes on past the return site without stopping.
+        if (boundary && !meta && DepCallPass)
+            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(current))
+            {
+                auto cached = callPass.find(call);
+                if (cached == callPass.end())
+                {
+                    NodeBS keep;
+                    std::optional<NodeBS> allowed;
+                    if (DepCallPass(call, keep))
+                    {
+                        const RetICFGNode* ret = call->getRetICFGNode();
+                        keep |= getEvents(eventsAt, call);
+                        keep |= getEvents(eventsAt, ret);
+                        if (const auto r = returnedGroups.find(ret); r != returnedGroups.end())
+                            keep |= r->second;
+                        allowed = std::move(keep);
+                    }
+                    cached = callPass.emplace(call, std::move(allowed)).first;
+                }
+                if (cached->second)
+                {
+                    NodeBS through = travelling;
+                    through.intersectWithComplement(*cached->second);
+                    if (!through.empty())
+                    {
+                        travelling.intersectWithComplement(through);
+                        Step next{call->getRetICFGNode(), std::move(through), step.passedEdge};
+                        next.throughCall = true;
+                        walk.push_back(std::move(next));
+                        if (travelling.empty())
+                            continue;
+                    }
+                }
+            }
         if (passBranches)
         {
             // Record every arrival at a stop, before the per-node dedup.
