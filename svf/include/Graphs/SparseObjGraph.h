@@ -8,6 +8,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <tuple>
 
 namespace SVF
 {
@@ -130,6 +131,26 @@ public:
 private:
     typedef std::pair<const ICFGNode*, const IntraCFGEdge*> NodeKey;
     typedef std::pair<NodeKey, NodeKey> EdgeKey;
+    /// Orders route keys by ICFG ids, so finalize numbers route nodes and
+    /// fills each input list in id order, not heap-address order
+    /// (determinism, DET.md §3 static-id check). A branch edge sorts by the
+    /// key GEdgeCmp uses for out-edge sets: (flag, src id, dst id).
+    struct EdgeKeyLess
+    {
+        static std::tuple<NodeID, bool, u64_t, NodeID, NodeID> key(const NodeKey& k)
+        {
+            const IntraCFGEdge* b = k.second;
+            return {k.first->getId(), b != nullptr, b ? b->getEdgeKindWithoutMask() : 0,
+                    b ? b->getSrcID() : 0, b ? b->getDstID() : 0};
+        }
+        bool operator()(const EdgeKey& a, const EdgeKey& b) const
+        {
+            const auto ka = key(a.first), kb = key(b.first);
+            if (ka != kb)
+                return ka < kb;
+            return key(a.second) < key(b.second);
+        }
+    };
 
     bool isBranch(const ICFGNode* node) const;
     bool isControlBoundary(const ICFGNode* node) const;
@@ -174,10 +195,10 @@ private:
     bool passBranches;
     Set<const ICFGNode*> loopExits;
     Map<const ICFGNode*, NodeBS> refinable;
-    std::map<EdgeKey, Arrivals> arrivalLabels;
+    std::map<EdgeKey, Arrivals, EdgeKeyLess> arrivalLabels;
     Map<const Edge*, Arrivals> arrivals;
     Map<NodeKey, Node*> nodes;
-    std::map<EdgeKey, NodeBS> routeLabels;
+    std::map<EdgeKey, NodeBS, EdgeKeyLess> routeLabels;
     Map<const ICFGNode*, std::vector<const Edge*>> inputs;
     /// Interned labels, bucketed by hash.
     Map<u64_t, std::vector<std::unique_ptr<NodeBS>>> labels;
