@@ -18,9 +18,11 @@ class SVFG;
 class SparseObjNode;
 class CallICFGNode;
 
-/// -ae-dep-order item 3 (owner model #6457, Reviewer #6467, PS #6492): lifetimes and allocation sizes ride the
-/// object routes. Set by FullSparseAbstractInterpretation before the SVFG is built; off, nothing changes.
-/// On: MRGenerator adds free, GEP and external-call mod/ref (L1), and the route build adds the events e1-e4 (L2).
+/// -ae-dep-order item 3 (owner model #6457, Reviewer #6467, PS #6492, Boss #6497/#6503): an object's lifetime and
+/// allocation size are SSA variables of their own, separate from its contents. They travel on a second
+/// SparseObjGraph built with MetaRoutes (option A); the content graph, the memory SSA and the SVFG are unchanged.
+/// Set by FullSparseAbstractInterpretation under -ae-dep-order; it only enables the AE_DEP_EVENTS report and is
+/// otherwise informational, since the meta graph is built only when the client asks for one.
 extern bool DepLifetimeSizeRoutes;
 
 /// The free-model functions (AbsExtAPI's sse_free); one list for the AE model and the route build.
@@ -32,11 +34,14 @@ bool isFreeModelCall(const CallICFGNode* call, PointerAnalysis& pta);
 NodeBS depLifetimeSizeBases(const PAG& pag, PointerAnalysis& pta);
 /// The base ids of pts(var), without null and black hole.
 NodeBS depPtsBases(const PAG& pag, PointerAnalysis& pta, NodeID var);
-/// Counts for the one-line AE_DEP_EVENTS report; mod_added/ref_added are filled by MRGenerator.
+/// Counts for the one-line AE_DEP_EVENTS report of the meta graph: (node, base) event pairs per kind, and the
+/// sizes of the per-function meta summaries (mod: frees and allocations, ref: reads) after the call-graph closure.
 struct DepRouteCounts
 {
     std::size_t e1 = 0, e2 = 0, e3 = 0, e4 = 0, modAdded = 0, refAdded = 0;
 };
+/// Tag for the meta-route constructor.
+struct MetaRoutes {};
 extern DepRouteCounts depRouteCounts;
 
 typedef GenericEdge<SparseObjNode> GenericSparseObjEdgeTy;
@@ -114,6 +119,20 @@ public:
                    bool passBranches = false,
                    Set<const ICFGNode*> loopExits = {});
 
+    /// The meta graph (-ae-dep-order item 3): routes for the lifetime and allocation size of the bases in
+    /// S = F u V, built from static points-to only (no SVFG, no memory SSA). Per base:
+    ///   defs: its AddrStmts (allocation: size and lifetime), free-model calls on it (e1), external calls on it;
+    ///   uses: GEPs (e3), loads and stores (accesses), external calls (e4) on it;
+    ///   calls: call -> callee entry for a base in the callee's meta mod or ref (closed over the call graph),
+    ///   callee exit -> return site for a base in its meta mod; other bases bypass the call.
+    /// Branches never refine a meta base. getInputs(node) gives the lifetime/size inputs at node.
+    SparseObjGraph(MetaRoutes, ICFG& icfg, PointerAnalysis& pta, const PAG& pag,
+                   bool passBranches = false, Set<const ICFGNode*> loopExits = {});
+    bool isMeta() const
+    {
+        return meta;
+    }
+
     /// For a route edge whose bases may have passed a conditional branch
     /// without stopping: the bases that also arrive on a path with no passed
     /// branch (direct), and, per branch edge passed, the bases that arrive
@@ -187,6 +206,8 @@ private:
     static const NodeBS& getEvents(const Map<const ICFGNode*, NodeBS>& eventsAt,
                                    const ICFGNode* node);
     Node* getOrCreateNode(const ICFGNode* location, const IntraCFGEdge* branch);
+    /// Index the events, connect globals and walk every function (both constructors).
+    void connectEvents(const Map<NodeID, Set<const ICFGNode*>>& eventsByBase);
     const NodeBS* intern(const NodeBS& bases);
     void finalize();
 
@@ -194,6 +215,7 @@ private:
     const PAG& pag;
     PointerAnalysis& pta;
     bool passBranches;
+    bool meta = false;
     Set<const ICFGNode*> loopExits;
     Map<const ICFGNode*, NodeBS> refinable;
     std::map<EdgeKey, Arrivals> arrivalLabels;

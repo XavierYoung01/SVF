@@ -190,63 +190,6 @@ SparseObjGraph::SparseObjGraph(const SVFG& svfg, ICFG& graph,
         }
     }
 
-    // Step 1b (-ae-dep-order item 3, PS #6492): lifetime and size events. With the switch off nothing is added.
-    //   e1: a free-model call, the bases of pts(arg 0) (it writes their lifetime);
-    //   e2: the AddrStmt of a variable-size base (it writes the size);
-    //   e3: a GEP, pts(base pointer) n S (the overflow detector reads size and lifetime, AEDetector.cpp);
-    //   e4: an external call, pts(each pointer argument) n S (AbsExtAPI reads them).
-    // Loads and stores are events already. Only in-function nodes take part, as above.
-    if (DepLifetimeSizeRoutes)
-    {
-        depRouteCounts.e1 = depRouteCounts.e2 = depRouteCounts.e3 = depRouteCounts.e4 = 0;
-        const NodeBS lifetimeSizeBases = depLifetimeSizeBases(pag, pta);
-        const auto note = [&](const ICFGNode* node, const NodeBS& bases, std::size_t& count)
-        {
-            if (!node->getFun())
-                return;
-            // Counted whether or not the node was already an event of the base (a free call usually is,
-            // through its new call-site chi).
-            for (NodeID base : bases)
-            {
-                eventsByBase[base].insert(node);
-                ++count;
-            }
-        };
-        PAG& ir = const_cast<PAG&>(pag);
-        for (auto it = ir.begin(); it != ir.end(); ++it)
-        {
-            const auto* base = SVFUtil::dyn_cast<BaseObjVar>(it->second);
-            if (!base || !lifetimeSizeBases.test(base->getId()) || base->isConstantByteSize() ||
-                    base->isBlackHoleObj() || base->isFunction())
-                continue;
-            NodeBS one;
-            one.set(base->getId());
-            for (const SVFStmt* out : base->getOutEdges())
-                if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(out))
-                    if (const ICFGNode* node = address->getICFGNode())
-                        note(node, one, depRouteCounts.e2);
-        }
-        for (auto it = icfg.begin(); it != icfg.end(); ++it)
-        {
-            const ICFGNode* node = it->second;
-            for (const SVFStmt* stmt : node->getSVFStmts())
-                if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
-                    note(node, depPtsBases(pag, pta, gep->getRHSVarID()) & lifetimeSizeBases, depRouteCounts.e3);
-            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
-            if (!call)
-                continue;
-            if (isFreeModelCall(call, pta))
-                note(call, depPtsBases(pag, pta, call->getArgument(0)->getId()), depRouteCounts.e1);
-            bool external = SVFUtil::isExtCall(call);
-            if (!external && pta.hasIndCSCallees(call))
-                for (const FunObjVar* callee : pta.getIndCSCallees(call))
-                    external |= SVFUtil::isExtCall(callee);
-            if (external)
-                for (const ValVar* argument : call->getActualParms())
-                    note(call, depPtsBases(pag, pta, argument->getId()) & lifetimeSizeBases, depRouteCounts.e4);
-        }
-    }
-
     // Step 2: connect callee Obj outputs to the caller return location.
     // For C: f(&x); R: return from the call, a RetIndSVFGEdge for x gives
     // callee-output -> R, where AE can read the computed Obj value.
@@ -284,6 +227,196 @@ SparseObjGraph::SparseObjGraph(const SVFG& svfg, ICFG& graph,
         }
     }
 
+    connectEvents(eventsByBase);
+}
+
+SparseObjGraph::SparseObjGraph(MetaRoutes, ICFG& graph, PointerAnalysis& pointers, const PAG& ir,
+                               bool passBranches, Set<const ICFGNode*> exits)
+    : icfg(graph), pag(ir), pta(pointers), passBranches(passBranches), meta(true),
+      loopExits(std::move(exits))
+{
+    // The meta graph (-ae-dep-order item 3, Boss #6497/#6503): lifetime and size are their own SSA variables, so
+    // their defs and uses split only these routes, never the content routes. Built from points-to alone.
+    depRouteCounts = DepRouteCounts();
+    const NodeBS lifetimeSizeBases = depLifetimeSizeBases(pag, pta);
+    Map<NodeID, Set<const ICFGNode*>> eventsByBase;
+    Map<const FunObjVar*, NodeBS> localMod, localRef;
+    const auto note = [&](const ICFGNode* node, const NodeBS& bases, std::size_t* count, bool def, bool use)
+    {
+        // Only in-function nodes take part; globals reach function entries in connectEvents.
+        if (bases.empty() || !node->getFun())
+            return;
+        for (NodeID base : bases)
+        {
+            eventsByBase[base].insert(node);
+            if (count)
+                ++*count;
+        }
+        if (def)
+            localMod[node->getFun()] |= bases;
+        if (use)
+            localRef[node->getFun()] |= bases;
+    };
+    const auto inS = [&](NodeID var)
+    {
+        return depPtsBases(pag, pta, var) & lifetimeSizeBases;
+    };
+    // The defined callees of a call: its direct callee or its Andersen callees.
+    const auto callees = [&](const CallICFGNode* call)
+    {
+        std::vector<const FunObjVar*> out;
+        if (const FunObjVar* callee = call->getCalledFunction())
+            out.push_back(callee);
+        else if (pta.hasIndCSCallees(call))
+            for (const FunObjVar* callee : pta.getIndCSCallees(call))
+                out.push_back(callee);
+        return out;
+    };
+
+    // e2: an allocation defines the size and starts the lifetime.
+    PAG& mutablePag = const_cast<PAG&>(pag);
+    for (auto it = mutablePag.begin(); it != mutablePag.end(); ++it)
+    {
+        const auto* base = SVFUtil::dyn_cast<BaseObjVar>(it->second);
+        if (!base || !lifetimeSizeBases.test(base->getId()))
+            continue;
+        NodeBS one;
+        one.set(base->getId());
+        for (const SVFStmt* out : base->getOutEdges())
+            if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(out))
+                if (const ICFGNode* node = address->getICFGNode())
+                    note(node, one, &depRouteCounts.e2, true, false);
+    }
+    // e1, e3, e4 and the accesses.
+    for (auto it = icfg.begin(); it != icfg.end(); ++it)
+    {
+        const ICFGNode* node = it->second;
+        for (const SVFStmt* stmt : node->getSVFStmts())
+        {
+            if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
+                note(node, inS(gep->getRHSVarID()), &depRouteCounts.e3, false, true);
+            else if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
+                note(node, inS(load->getRHSVarID()), nullptr, false, true);
+            else if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
+                note(node, inS(store->getLHSVarID()), nullptr, false, true);
+        }
+        const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+        if (!call)
+            continue;
+        if (isFreeModelCall(call, pta))
+            note(call, depPtsBases(pag, pta, call->getArgument(0)->getId()), &depRouteCounts.e1, true, true);
+        bool external = false;
+        for (const FunObjVar* callee : callees(call))
+            external |= SVFUtil::isExtCall(callee);
+        if (external)
+        {
+            // An external model may read the size and lifetime of what it is given, and may free or reallocate it.
+            NodeBS bases;
+            for (const ValVar* argument : call->getActualParms())
+                bases |= inS(argument->getId());
+            note(call, bases, &depRouteCounts.e4, true, true);
+        }
+    }
+
+    // Meta summaries, closed over the call graph: what a function and its callees may define (mod) or read (ref),
+    // without the function's own non-recursive stack objects (as MRGenerator::isNonLocalObject).
+    const auto* sccs = pta.getCallGraphSCC();
+    const auto isNonLocal = [&](NodeID id, const FunObjVar* fun)
+    {
+        const BaseObjVar* base = pag.getBaseObject(id);
+        const auto* stack = SVFUtil::dyn_cast<StackObjVar>(base);
+        if (!stack || stack->getFunction() != fun)
+            return true;
+        return !sccs || sccs->isInCycle(pta.getCallGraph()->getCallGraphNode(fun)->getId());
+    };
+    std::vector<const CallICFGNode*> calls;
+    Map<const FunObjVar*, std::vector<const FunObjVar*>> callers;
+    for (auto it = icfg.begin(); it != icfg.end(); ++it)
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(it->second))
+            if (call->getFun())
+            {
+                calls.push_back(call);
+                for (const FunObjVar* callee : callees(call))
+                    if (!callee->isDeclaration())
+                        callers[callee].push_back(call->getFun());
+            }
+    Map<const FunObjVar*, NodeBS> sumMod, sumRef;
+    std::deque<const FunObjVar*> work;
+    Set<const FunObjVar*> queued;
+    const auto filtered = [&](const NodeBS& bases, const FunObjVar* fun)
+    {
+        NodeBS out;
+        for (NodeID base : bases)
+            if (isNonLocal(base, fun))
+                out.set(base);
+        return out;
+    };
+    for (const auto& [fun, bases] : localMod)
+        if ((sumMod[fun] |= filtered(bases, fun)) && queued.insert(fun).second)
+            work.push_back(fun);
+    for (const auto& [fun, bases] : localRef)
+        if ((sumRef[fun] |= filtered(bases, fun)) && queued.insert(fun).second)
+            work.push_back(fun);
+    while (!work.empty())
+    {
+        const FunObjVar* callee = work.front();
+        work.pop_front();
+        queued.erase(callee);
+        const auto up = callers.find(callee);
+        if (up == callers.end())
+            continue;
+        const NodeBS mod = sumMod[callee], ref = sumRef[callee];
+        for (const FunObjVar* caller : up->second)
+        {
+            bool changed = sumMod[caller] |= filtered(mod, caller);
+            changed |= sumRef[caller] |= filtered(ref, caller);
+            if (changed && queued.insert(caller).second)
+                work.push_back(caller);
+        }
+    }
+    for (const auto& [fun, bases] : sumMod)
+        depRouteCounts.modAdded += bases.count();
+    for (const auto& [fun, bases] : sumRef)
+        depRouteCounts.refAdded += bases.count();
+
+    // Calls: into the callee for what it may define or read, back to the return site for what it may define.
+    for (const CallICFGNode* call : calls)
+    {
+        const RetICFGNode* ret = call->getRetICFGNode();
+        for (const FunObjVar* callee : callees(call))
+        {
+            if (callee->isDeclaration())
+                continue;
+            const ICFGNode* entry = icfg.getFunEntryICFGNode(callee);
+            const ICFGNode* exit = icfg.getFunExitICFGNode(callee);
+            const NodeBS in = sumMod[callee] | sumRef[callee];
+            for (NodeID base : in)
+            {
+                eventsByBase[base].insert(call);
+                eventsByBase[base].insert(entry);
+                addRoute(base, call, entry, nullptr);
+            }
+            for (NodeID base : sumMod[callee])
+            {
+                eventsByBase[base].insert(exit);
+                eventsByBase[base].insert(ret);
+                returnedGroups[ret].set(base);
+                returnedGroupsByCallee[ret][callee].set(base);
+                addRoute(base, exit, ret, nullptr);
+            }
+        }
+    }
+
+    connectEvents(eventsByBase);
+    if (DepLifetimeSizeRoutes)
+        SVFUtil::errs() << "AE_DEP_EVENTS e1=" << depRouteCounts.e1 << " e2=" << depRouteCounts.e2
+                        << " e3=" << depRouteCounts.e3 << " e4=" << depRouteCounts.e4
+                        << " mod_added=" << depRouteCounts.modAdded << " ref_added=" << depRouteCounts.refAdded
+                        << " meta_nodes=" << getTotalNodeNum() << " meta_edges=" << getTotalEdgeNum() << "\n";
+}
+
+void SparseObjGraph::connectEvents(const Map<NodeID, Set<const ICFGNode*>>& eventsByBase)
+{
     // Index events by location and by function: a base is routed inside a
     // function only if it has an event there (as in the per-base walk, whose
     // sources are the base's events and the entries of their functions).
@@ -328,10 +461,6 @@ SparseObjGraph::SparseObjGraph(const SVFG& svfg, ICFG& graph,
         connectFunction(fun, bases, eventsAt);
 
     finalize();
-    if (DepLifetimeSizeRoutes)
-        SVFUtil::errs() << "AE_DEP_EVENTS e1=" << depRouteCounts.e1 << " e2=" << depRouteCounts.e2
-                        << " e3=" << depRouteCounts.e3 << " e4=" << depRouteCounts.e4
-                        << " mod_added=" << depRouteCounts.modAdded << " ref_added=" << depRouteCounts.refAdded << "\n";
 }
 
 SparseObjGraph::~SparseObjGraph() = default;
@@ -377,6 +506,11 @@ const LoadStmt* backingLoad(const SVFVar* var)
 
 const NodeBS& SparseObjGraph::getRefinable(const ICFGNode* node)
 {
+    if (meta) // a branch never refines a lifetime or a size
+    {
+        static const NodeBS none;
+        return none;
+    }
     auto [it, fresh] = refinable.try_emplace(node);
     if (!fresh)
         return it->second;

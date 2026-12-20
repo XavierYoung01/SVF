@@ -34,22 +34,8 @@
 #include "MSSA/MemRegion.h"
 #include "MSSA/MSSAMuChi.h"
 #include "Graphs/CallGraph.h"
-#include "Graphs/SparseObjGraph.h"
 
 using namespace SVF;
-
-namespace
-{
-/// -ae-dep-order item 3 (PS #6492): S = F u V (SparseObjGraph.h, depLifetimeSizeBases), computed once per
-/// generateMRs while DepLifetimeSizeRoutes is on. One MRGenerator builds the memory SSA per run.
-NodeBS depLifetimeSizeSet;
-std::size_t countNew(const NodeBS& have, const NodeBS& add)
-{
-    NodeBS fresh = add;
-    fresh.intersectWithComplement(have);
-    return fresh.count();
-}
-} // namespace
 using namespace SVFUtil;
 
 u32_t MemRegion::totalMRNum = 0;
@@ -147,12 +133,6 @@ void MRGenerator::generateMRs()
 
     callGraphSCC->find();
 
-    if (DepLifetimeSizeRoutes)
-    {
-        depLifetimeSizeSet = depLifetimeSizeBases(*pta->getPAG(), *pta);
-        depRouteCounts.modAdded = depRouteCounts.refAdded = 0;
-    }
-
     DBOUT(DGENERAL, outs() << pasMsg("\tCollect ModRef For Load/Store \n"));
 
     /// collect mod-ref for loads/stores
@@ -223,19 +203,6 @@ void MRGenerator::collectModRefForLoadStore()
                             continue;
                         assert(!cpts.empty() && "null pointer!!");
                         addCPtsToStore(cpts, st, &fun);
-                    }
-
-                    else if (const GepStmt* gep = SVFUtil::dyn_cast<GepStmt>(inst); gep && DepLifetimeSizeRoutes)
-                    {
-                        // L1 (item 3): the overflow detector reads the size and lifetime of the GEP's base, so a
-                        // base in S becomes a ref of the function and its route enters from the callers.
-                        NodeBS bases = depPtsBases(*pta->getPAG(), *pta, gep->getRHSVarID()) & depLifetimeSizeSet;
-                        if (!bases.empty())
-                        {
-                            const std::size_t before = funToRefsMap[&fun].count();
-                            addRefSideEffectOfFunction(&fun, bases);
-                            depRouteCounts.refAdded += funToRefsMap[&fun].count() - before;
-                        }
                     }
 
                     else if (const LoadStmt *ld = SVFUtil::dyn_cast<LoadStmt>(inst))
@@ -666,43 +633,6 @@ bool MRGenerator::handleCallsiteModRef(NodeBS& mod, NodeBS& ref, const CallICFGN
         {
             refchanged |= addRefSideEffectOfCallSite(cs, written);
             modchanged |= addUnfilteredModSideEffectOfCallSite(cs, written);
-        }
-    }
-    if (DepLifetimeSizeRoutes && callee)
-    {
-        PAG* pag = pta->getPAG();
-        const auto& frees = freeModelFunctions();
-        if (cs->arg_size() >= 1 && std::find(frees.begin(), frees.end(), callee->getName()) != frees.end())
-        {
-            // L1 (item 3): a free writes the lifetime of every object arg 0 may point to: its bases and all their
-            // fields, unfiltered, as ExtUnmodelledWrites does.
-            NodeBS freed;
-            for (NodeID base : depPtsBases(*pag, *pta, cs->getArgument(0)->getId()))
-            {
-                freed.set(base);
-                freed |= pag->getAllFieldsObjVars(pag->getBaseObject(base));
-            }
-            if (!freed.empty())
-            {
-                depRouteCounts.modAdded += countNew(csToModsMap[cs], freed);
-                depRouteCounts.refAdded += countNew(csToRefsMap[cs], freed);
-                addRefSideEffectOfFunction(cs->getCaller(), freed);
-                refchanged |= (csToRefsMap[cs] |= freed);
-                modchanged |= addUnfilteredModSideEffectOfCallSite(cs, freed);
-            }
-        }
-        if (SVFUtil::isExtCall(callee))
-        {
-            // L1 (item 3): an external model reads the size and lifetime of what its pointer arguments point to.
-            NodeBS read;
-            for (const ValVar* argument : cs->getActualParms())
-                read |= depPtsBases(*pag, *pta, argument->getId()) & depLifetimeSizeSet;
-            if (!read.empty())
-            {
-                const std::size_t before = csToRefsMap[cs].count();
-                refchanged |= addRefSideEffectOfCallSite(cs, read);
-                depRouteCounts.refAdded += csToRefsMap[cs].count() - before;
-            }
         }
     }
 
