@@ -3330,64 +3330,118 @@ void AbstractInterpretation::preparePreSchedule()
         }
     };
     // Conflict edges (i<j) of a list given each component's sets.
-    const auto conflictPreds = [](const std::vector<Sets>& all)
+    // Per-key scratch of conflictPreds, indexed by key and reused across lists (the hash maps and vectors rebuilt
+    // for every list were about 60% of the schedule build on i40e). A slot is live in the current call only if its
+    // stamp equals `epoch`; otherwise it reads as absent/empty, exactly like a fresh map.
+    struct ConflictScratch
+    {
+        std::uint32_t epoch = 0;
+        std::vector<std::uint32_t> writerStamp, lastWriter;
+        std::vector<std::uint32_t> readerStamp, adderStamp, keyReaderStamp;
+        std::vector<std::vector<std::uint32_t>> readers, keyAdders, keyReaders;
+        std::vector<std::uint32_t> mark;
+        void fit(NodeID key)
+        {
+            if (key < writerStamp.size())
+                return;
+            const std::size_t size = std::max<std::size_t>(key + 1, writerStamp.size() * 2);
+            writerStamp.resize(size, 0);
+            lastWriter.resize(size);
+            readerStamp.resize(size, 0);
+            adderStamp.resize(size, 0);
+            keyReaderStamp.resize(size, 0);
+            readers.resize(size);
+            keyAdders.resize(size);
+            keyReaders.resize(size);
+        }
+        // The list of `key` in `lists`, emptied first if it is stale.
+        std::vector<std::uint32_t>& list(std::vector<std::vector<std::uint32_t>>& lists,
+                                         std::vector<std::uint32_t>& stamps, NodeID key)
+        {
+            if (stamps[key] != epoch)
+            {
+                stamps[key] = epoch;
+                lists[key].clear();
+            }
+            return lists[key];
+        }
+        const std::vector<std::uint32_t>* find(const std::vector<std::vector<std::uint32_t>>& lists,
+                                               const std::vector<std::uint32_t>& stamps, NodeID key) const
+        {
+            return key < stamps.size() && stamps[key] == epoch ? &lists[key] : nullptr;
+        }
+    } scratch;
+    const auto conflictPreds = [&scratch](const std::vector<Sets>& all)
     {
         const std::uint32_t n = static_cast<std::uint32_t>(all.size());
         std::vector<std::vector<std::uint32_t>> preds(n);
-        Map<NodeID, std::uint32_t> lastWriter;
-        Map<NodeID, std::vector<std::uint32_t>> readers;
+        ConflictScratch& s = scratch;
+        ++s.epoch;
         // Field-set keys: every walk follows every earlier creation of its
         // key and every creation follows every earlier walk.
-        Map<NodeID, std::vector<std::uint32_t>> keyAdders, keyReaders;
-        std::vector<std::uint32_t> mark(n, UINT32_MAX);
+        s.mark.assign(n, UINT32_MAX);
         for (std::uint32_t j = 0; j < n; ++j)
         {
             const auto depend = [&](std::uint32_t i)
             {
-                if (i != j && mark[i] != j)
+                if (i != j && s.mark[i] != j)
                 {
-                    mark[i] = j;
+                    s.mark[i] = j;
                     preds[j].push_back(i);
                 }
+            };
+            const auto writer = [&](NodeID key)
+            {
+                if (key < s.writerStamp.size() && s.writerStamp[key] == s.epoch)
+                    depend(s.lastWriter[key]);
             };
             for (NodeID key : all[j].reads)
             {
                 if (key >= keyOffset)
                 {
-                    if (const auto a = keyAdders.find(key); a != keyAdders.end())
-                        for (std::uint32_t i : a->second)
+                    if (const auto* a = s.find(s.keyAdders, s.adderStamp, key))
+                        for (std::uint32_t i : *a)
                             depend(i);
                     continue;
                 }
-                if (const auto w = lastWriter.find(key); w != lastWriter.end())
-                    depend(w->second);
+                writer(key);
             }
             for (NodeID key : all[j].adds)
-                if (const auto r = keyReaders.find(key); r != keyReaders.end())
-                    for (std::uint32_t i : r->second)
+                if (const auto* r = s.find(s.keyReaders, s.keyReaderStamp, key))
+                    for (std::uint32_t i : *r)
                         depend(i);
             for (NodeID key : all[j].writes)
             {
-                if (const auto w = lastWriter.find(key); w != lastWriter.end())
-                    depend(w->second);
-                if (const auto r = readers.find(key); r != readers.end())
-                    for (std::uint32_t i : r->second)
+                writer(key);
+                if (const auto* r = s.find(s.readers, s.readerStamp, key))
+                    for (std::uint32_t i : *r)
                         depend(i);
             }
             for (NodeID key : all[j].writes)
             {
-                lastWriter[key] = j;
-                readers[key].clear();
+                s.fit(key);
+                s.writerStamp[key] = s.epoch;
+                s.lastWriter[key] = j;
+                s.list(s.readers, s.readerStamp, key).clear();
             }
             for (NodeID key : all[j].reads)
             {
                 if (key >= keyOffset)
-                    keyReaders[key].push_back(j);
+                {
+                    s.fit(key);
+                    s.list(s.keyReaders, s.keyReaderStamp, key).push_back(j);
+                }
                 else if (!all[j].writes.test(key))
-                    readers[key].push_back(j);
+                {
+                    s.fit(key);
+                    s.list(s.readers, s.readerStamp, key).push_back(j);
+                }
             }
             for (NodeID key : all[j].adds)
-                keyAdders[key].push_back(j);
+            {
+                s.fit(key);
+                s.list(s.keyAdders, s.adderStamp, key).push_back(j);
+            }
         }
         return preds;
     };
