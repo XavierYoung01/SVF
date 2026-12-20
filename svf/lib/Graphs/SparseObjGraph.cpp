@@ -427,8 +427,16 @@ void SparseObjGraph::connectEvents(const Map<NodeID, Set<const ICFGNode*>>& even
     Map<const ICFGNode*, NodeBS> eventsAt;
     Map<const FunObjVar*, NodeBS> funBases;
     Set<NodeID> globalBases;
-    for (const auto& [base, events] : eventsByBase)
+    // Bases in ascending id order: each NodeBS::set then appends at the end of its element list instead of
+    // walking it from a random position (hash order made this loop quadratic on large programs, e.g. httpd).
+    std::vector<NodeID> baseOrder;
+    baseOrder.reserve(eventsByBase.size());
+    for (const auto& entry : eventsByBase)
+        baseOrder.push_back(entry.first);
+    std::sort(baseOrder.begin(), baseOrder.end());
+    for (NodeID base : baseOrder)
     {
+        const Set<const ICFGNode*>& events = eventsByBase.at(base);
         if (pag.getBaseObject(base)->isGlobalObj())
             globalBases.insert(base);
         for (const ICFGNode* event : events)
@@ -461,8 +469,17 @@ void SparseObjGraph::connectEvents(const Map<NodeID, Set<const ICFGNode*>>& even
 
     // Step 3: connect consecutive Obj events in ICFG order, one walk per
     // function carrying base sets.
+    // Bucket the events by function once, keeping eventsAt's order, instead of scanning every event of the
+    // program for each function (functions x events).
+    Map<const FunObjVar*, std::vector<std::pair<const ICFGNode*, const NodeBS*>>> eventsByFun;
+    for (const auto& event : eventsAt)
+        eventsByFun[event.first->getFun()].push_back({event.first, &event.second});
+    static const std::vector<std::pair<const ICFGNode*, const NodeBS*>> noEvents;
     for (const auto& [fun, bases] : funBases)
-        connectFunction(fun, bases, eventsAt);
+    {
+        const auto events = eventsByFun.find(fun);
+        connectFunction(fun, bases, eventsAt, events == eventsByFun.end() ? noEvents : events->second);
+    }
 
     finalize();
 }
@@ -596,7 +613,8 @@ void SparseObjGraph::addRoute(const NodeBS& bases, const ICFGNode* source,
 
 void SparseObjGraph::connectFunction(
     const FunObjVar* fun, const NodeBS& funBases,
-    const Map<const ICFGNode*, NodeBS>& eventsAt)
+    const Map<const ICFGNode*, NodeBS>& eventsAt,
+    const std::vector<std::pair<const ICFGNode*, const NodeBS*>>& funEvents)
 {
     // A source starts a route segment for some bases: their events, the
     // function entry, and the control boundaries they reach. Each source
@@ -607,9 +625,8 @@ void SparseObjGraph::connectFunction(
     sourceWorklist.clear();
 
     addSource(icfg.getFunEntryICFGNode(fun), funBases);
-    for (const auto& event : eventsAt)
-        if (event.first->getFun() == fun)
-            addSource(event.first, event.second);
+    for (const auto& [node, bases] : funEvents)
+        addSource(node, *bases);
 
     while (!sourceWorklist.empty())
     {

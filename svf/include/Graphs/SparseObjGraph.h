@@ -211,8 +211,10 @@ private:
     void addRoute(NodeID base, const ICFGNode* source,
                   const ICFGNode* target, const IntraCFGEdge* branch);
     /// Walk one function once, carrying base sets instead of one base.
+    /// funEvents: the entries of eventsAt in `fun`, in eventsAt's iteration order.
     void connectFunction(const FunObjVar* fun, const NodeBS& funBases,
-                         const Map<const ICFGNode*, NodeBS>& eventsAt);
+                         const Map<const ICFGNode*, NodeBS>& eventsAt,
+                         const std::vector<std::pair<const ICFGNode*, const NodeBS*>>& funEvents);
     /// Queue `bases` to start a route segment at `node`, skipping bases
     /// already processed there.
     void addSource(const ICFGNode* node, const NodeBS& bases);
