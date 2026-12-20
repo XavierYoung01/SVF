@@ -2818,7 +2818,10 @@ void AbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads, No
     }
     if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
         reads.set(ret->getCallICFGNode()->getId());
-    preAddAllocationSizeReads(node, reads);
+    // Under -ae-dep-order sizes arrive on the meta routes (D-072), so the legacy read of every variable-size base's
+    // allocation and size operands is not needed (Reviewer DAG-AUDIT row 11).
+    if (!RelationalOptions::DepOrder())
+        preAddAllocationSizeReads(node, reads);
 }
 
 void AbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads)
