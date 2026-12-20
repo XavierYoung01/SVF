@@ -33,6 +33,7 @@
 #include "Graphs/SVFGNode.h"
 #include "Graphs/VFG.h"
 #include "Util/GeneralType.h"
+#include "Util/IdOrder.h"
 #include "Util/Options.h"
 #include "Util/SVFUtil.h"
 
@@ -506,11 +507,14 @@ void VFG::addVFGNodes()
             addActualParmVFGNode(forkedge->getOpVar(i), forkedge->getOpCallICFGNode(i));
     }
 
+    // The four parameter/return maps below are keyed by pointer; iterate
+    // them in id order, since VFG node ids follow creation order
+    // (determinism, DET.md §3).
     // initialize actual parameter nodes
-    for(PAG::CSToArgsListMap::iterator it = pag->getCallSiteArgsMap().begin(), eit = pag->getCallSiteArgsMap().end(); it !=eit; ++it)
+    for (const auto& it : byKeyId(pag->getCallSiteArgsMap()))
     {
 
-        for(PAG::ValVarList::iterator pit = it->second.begin(), epit = it->second.end(); pit!=epit; ++pit)
+        for(PAG::ValVarList::const_iterator pit = it->second.begin(), epit = it->second.end(); pit!=epit; ++pit)
         {
             const ValVar* svfVar = *pit;
             if (isInterestedSVFVar(svfVar))
@@ -519,7 +523,7 @@ void VFG::addVFGNodes()
     }
 
     // initialize actual return nodes (callsite return)
-    for(PAG::CSToRetMap::iterator it = pag->getCallSiteRets().begin(), eit = pag->getCallSiteRets().end(); it !=eit; ++it)
+    for (const auto& it : byKeyId(pag->getCallSiteRets()))
     {
 
         /// for external function we do not create acutalRet VFGNode
@@ -532,11 +536,11 @@ void VFG::addVFGNodes()
     }
 
     // initialize formal parameter nodes
-    for(PAG::FunToArgsListMap::iterator it = pag->getFunArgsMap().begin(), eit = pag->getFunArgsMap().end(); it !=eit; ++it)
+    for (const auto& it : byKeyId(pag->getFunArgsMap()))
     {
         const FunObjVar* func = it->first;
 
-        for(PAG::ValVarList::iterator pit = it->second.begin(), epit = it->second.end(); pit!=epit; ++pit)
+        for(PAG::ValVarList::const_iterator pit = it->second.begin(), epit = it->second.end(); pit!=epit; ++pit)
         {
             const ValVar* param = *pit;
             if (isInterestedSVFVar(param) == false || hasBlackHoleConstObjAddrAsDef(param))
@@ -558,7 +562,7 @@ void VFG::addVFGNodes()
     }
 
     // initialize formal return nodes (callee return)
-    for (PAG::FunToRetMap::iterator it = pag->getFunRets().begin(), eit = pag->getFunRets().end(); it != eit; ++it)
+    for (const auto& it : byKeyId(pag->getFunRets()))
     {
         const FunObjVar* func = it->first;
 

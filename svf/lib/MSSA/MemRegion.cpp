@@ -30,6 +30,7 @@
 #include "Util/Options.h"
 #include "Util/ExtAPI.h"
 #include <algorithm>
+#include "Util/IdOrder.h"
 #include "MemoryModel/PointerAnalysisImpl.h"
 #include "MSSA/MemRegion.h"
 #include "MSSA/MSSAMuChi.h"
@@ -352,24 +353,17 @@ void MRGenerator::partitionMRs()
     /// TODO: we may need some refined region partitioning algorithm here
     /// For now, we just collapse all refs/mods objects at callsites into one region
     /// Consider modularly partition memory regions to speed up analysis (only partition regions within function scope)
-    for(FunToPointsTosMap::iterator it = getFunToPointsToList().begin(), eit = getFunToPointsToList().end();
-            it!=eit; ++it)
-    {
-        for(PointsToList::iterator cit = it->second.begin(), ecit = it->second.end(); cit!=ecit; ++cit)
-        {
-            sortPointsTo(*cit);
-        }
-    }
+    /// Functions in id order: getFunToPointsToList() is keyed by pointer, and
+    /// MemRegion ids follow creation order (determinism, DET.md §3). The
+    /// partitions in MemPartition.cpp iterate the same way.
+    const auto funs = byKeyId(getFunToPointsToList());
+    for (const auto& it : funs)
+        for (const NodeBS& cpts : it->second)
+            sortPointsTo(cpts);
     /// Generate memory regions according to condition pts after computing superset
-    for(FunToPointsTosMap::iterator it = getFunToPointsToList().begin(), eit = getFunToPointsToList().end();
-            it!=eit; ++it)
-    {
-        const FunObjVar* fun = it->first;
-        for(PointsToList::iterator cit = it->second.begin(), ecit = it->second.end(); cit!=ecit; ++cit)
-        {
-            createMR(fun,*cit);
-        }
-    }
+    for (const auto& it : funs)
+        for (const NodeBS& cpts : it->second)
+            createMR(it->first, cpts);
 
 }
 

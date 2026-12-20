@@ -34,6 +34,7 @@
 #include "Graphs/PAGBase.h"
 #include "Util/GeneralType.h"
 #include "Util/SVFUtil.h"
+#include "Util/IdOrder.h"
 
 namespace SVF
 {
@@ -53,7 +54,9 @@ class PAG : public PAGBase
 
 public:
     typedef Set<const CallICFGNode*> CallSiteSet;
-    typedef OrderedMap<const CallICFGNode*,NodeID> CallSiteToFunPtrMap;
+    /// Id order, not address order (determinism, DET.md §3): Andersen
+    /// resolves indirect call sites in this order.
+    typedef OrderedMap<const CallICFGNode*,NodeID,IdLess> CallSiteToFunPtrMap;
     typedef Map<NodeID,CallSiteSet> FunPtrToCallSitesMap;
     typedef Map<NodeID,NodeBS> MemObjToFieldsMap;
     typedef std::vector<const SVFStmt*> SVFStmtList;

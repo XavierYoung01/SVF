@@ -34,6 +34,7 @@
 #include "Graphs/SVFGStat.h"
 #include "Graphs/ICFG.h"
 #include "Util/Options.h"
+#include "Util/IdOrder.h"
 #include "MemoryModel/PointerAnalysisImpl.h"
 #include <fstream>
 #include "Util/Options.h"
@@ -269,10 +270,20 @@ void SVFG::addSVFGNodesForAddrTakenVars()
     /// set defs for address-taken vars defined at phi/chi/call
     /// create corresponding def and use nodes for address-taken vars (a.k.a MRVers)
     /// initialize memory SSA phi nodes (phi of address-taken variables)
-    for(MemSSA::BBToPhiSetMap::iterator it = mssa->getBBToPhiSetMap().begin(),
-            eit = mssa->getBBToPhiSetMap().end(); it!=eit; ++it)
+    /// The maps below are keyed by pointer; iterate them in id order, since
+    /// SVFG node ids follow creation order (determinism, DET.md §3).
+    /// Basic-block ids are per function, so phis go by (function id, block id).
+    std::vector<MemSSA::BBToPhiSetMap::const_iterator> phiBlocks;
+    for (auto it = mssa->getBBToPhiSetMap().cbegin(); it != mssa->getBBToPhiSetMap().cend(); ++it)
+        phiBlocks.push_back(it);
+    std::sort(phiBlocks.begin(), phiBlocks.end(), [](const auto& x, const auto& y)
     {
-        for(PHISet::iterator pi = it->second.begin(), epi = it->second.end(); pi!=epi; ++pi)
+        return std::make_pair(x->first->getParent()->getId(), x->first->getId()) <
+               std::make_pair(y->first->getParent()->getId(), y->first->getId());
+    });
+    for (const auto& it : phiBlocks)
+    {
+        for(PHISet::const_iterator pi = it->second.begin(), epi = it->second.end(); pi!=epi; ++pi)
         {
             MemSSA::PHI* phi =  *pi;
             const ICFGNode* inst = phi->getBasicBlock()->front();
@@ -280,42 +291,36 @@ void SVFG::addSVFGNodesForAddrTakenVars()
         }
     }
     /// initialize memory SSA entry chi nodes
-    for(MemSSA::FunToEntryChiSetMap::iterator it = mssa->getFunToEntryChiSetMap().begin(),
-            eit = mssa->getFunToEntryChiSetMap().end(); it!=eit; ++it)
+    for (const auto& it : byKeyId(mssa->getFunToEntryChiSetMap()))
     {
-        for(CHISet::iterator pi = it->second.begin(), epi = it->second.end(); pi!=epi; ++pi)
+        for(CHISet::const_iterator pi = it->second.begin(), epi = it->second.end(); pi!=epi; ++pi)
         {
             const MemSSA::ENTRYCHI* chi = SVFUtil::cast<ENTRYCHI>(*pi);
             addFormalINSVFGNode(pag->getICFG()->getFunEntryICFGNode(chi->getFunction()), chi->getResVer(), totalVFGNode++);
         }
     }
     /// initialize memory SSA return mu nodes
-    for(MemSSA::FunToReturnMuSetMap::iterator it = mssa->getFunToRetMuSetMap().begin(),
-            eit = mssa->getFunToRetMuSetMap().end(); it!=eit; ++it)
+    for (const auto& it : byKeyId(mssa->getFunToRetMuSetMap()))
     {
-        for(MUSet::iterator pi = it->second.begin(), epi = it->second.end(); pi!=epi; ++pi)
+        for(MUSet::const_iterator pi = it->second.begin(), epi = it->second.end(); pi!=epi; ++pi)
         {
             const MemSSA::RETMU* mu = SVFUtil::cast<RETMU>(*pi);
             addFormalOUTSVFGNode(pag->getICFG()->getFunExitICFGNode(mu->getFunction()), mu->getMRVer(), totalVFGNode++);
         }
     }
     /// initialize memory SSA callsite mu nodes
-    for(MemSSA::CallSiteToMUSetMap::iterator it = mssa->getCallSiteToMuSetMap().begin(),
-            eit = mssa->getCallSiteToMuSetMap().end();
-            it!=eit; ++it)
+    for (const auto& it : byKeyId(mssa->getCallSiteToMuSetMap()))
     {
-        for(MUSet::iterator pi = it->second.begin(), epi = it->second.end(); pi!=epi; ++pi)
+        for(MUSet::const_iterator pi = it->second.begin(), epi = it->second.end(); pi!=epi; ++pi)
         {
             const MemSSA::CALLMU* mu = SVFUtil::cast<CALLMU>(*pi);
             addActualINSVFGNode(mu->getCallSite(), mu->getMRVer(), totalVFGNode++);
         }
     }
     /// initialize memory SSA callsite chi nodes
-    for(MemSSA::CallSiteToCHISetMap::iterator it = mssa->getCallSiteToChiSetMap().begin(),
-            eit = mssa->getCallSiteToChiSetMap().end();
-            it!=eit; ++it)
+    for (const auto& it : byKeyId(mssa->getCallSiteToChiSetMap()))
     {
-        for(CHISet::iterator pi = it->second.begin(), epi = it->second.end(); pi!=epi; ++pi)
+        for(CHISet::const_iterator pi = it->second.begin(), epi = it->second.end(); pi!=epi; ++pi)
         {
             const MemSSA::CALLCHI* chi = SVFUtil::cast<CALLCHI>(*pi);
             addActualOUTSVFGNode(chi->getCallSite(), chi->getResVer(), totalVFGNode++);

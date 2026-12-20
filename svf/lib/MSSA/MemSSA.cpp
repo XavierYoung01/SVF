@@ -30,6 +30,7 @@
 #include "Util/Options.h"
 #include "MemoryModel/PointerAnalysisImpl.h"
 #include "MSSA/MemPartition.h"
+#include <algorithm>
 #include "MSSA/MemSSA.h"
 #include "Graphs/SVFGStat.h"
 #include "Graphs/CallGraph.h"
@@ -321,7 +322,13 @@ void MemSSA::SSARenameBB(const SVFBasicBlock& bb)
     Map<const SVFBasicBlock*,Set<const SVFBasicBlock*>>::const_iterator mapIter = dtBBsMap.find(&bb);
     if (mapIter != dtBBsMap.end())
     {
-        const Set<const SVFBasicBlock*>& dtBBs = mapIter->second;
+        // Children in id order: the dominator-tree set is hashed by address,
+        // and SSA versions follow the visit order (determinism, DET.md §3).
+        std::vector<const SVFBasicBlock*> dtBBs(mapIter->second.begin(), mapIter->second.end());
+        std::sort(dtBBs.begin(), dtBBs.end(), [](const SVFBasicBlock* a, const SVFBasicBlock* b)
+        {
+            return a->getId() < b->getId();
+        });
         for (const SVFBasicBlock* dtbb : dtBBs)
         {
             SSARenameBB(*dtbb);

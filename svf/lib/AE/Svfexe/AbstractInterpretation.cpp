@@ -27,6 +27,7 @@
 //
 
 #include <mutex>
+#include <functional>
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/ReadCheck.h"
 #include <chrono>
@@ -58,6 +59,23 @@
 using namespace SVF;
 using namespace SVFUtil;
 namespace SVF { void aeLoopProfileActivation(const FunObjVar* fun); }
+namespace
+{
+// Determinism diagnostics (Boss #6301/#6304, test only).
+// AE_DET_TRACE=<file>: one line per activation and per indirect call, for first-divergence diffs between runs.
+// AE_DET_SORT_CALLEES=1: visit an indirect call's Andersen targets in id order instead of hash-set order.
+std::FILE* detTrace()
+{
+    static std::FILE* file = std::getenv("AE_DET_TRACE") ? std::fopen(std::getenv("AE_DET_TRACE"), "w") : nullptr;
+    return file;
+}
+std::mutex detTraceMutex;
+bool detSortCallees()
+{
+    static const bool on = std::getenv("AE_DET_SORT_CALLEES") != nullptr;
+    return on;
+}
+} // namespace
 namespace
 {
 std::mutex& componentMemoMutex()
@@ -1566,6 +1584,31 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
             watchInit.before = watchInit.status();
         }
     }
+    // AE_DET_TRACE_FUN=<name> (with AE_DET_TRACE): every handling of a node of that function, with whether
+    // the node has a state when handling starts and when it ends.
+    static const char* detFun = std::getenv("AE_DET_TRACE_FUN");
+    struct DetNodeTrace
+    {
+        AbstractInterpretation* self = nullptr;
+        const ICFGNode* node = nullptr;
+        ~DetNodeTrace()
+        {
+            if (!self)
+                return;
+            std::lock_guard<std::mutex> lock(detTraceMutex);
+            std::fprintf(detTrace(), "N %u end=%d\n", node->getId(), self->hasAbsState(node) ? 1 : 0);
+        }
+    } detNodeTrace;
+    if (detFun && detTrace() && node->getFun() && node->getFun()->getName() == detFun)
+    {
+        {
+            std::lock_guard<std::mutex> lock(detTraceMutex);
+            std::fprintf(detTrace(), "N %u start=%d kind=%d ctx=%zu\n", node->getId(), hasAbsState(node) ? 1 : 0,
+                         static_cast<int>(node->getNodeKind()), callContext().size());
+        }
+        detNodeTrace.self = this;
+        detNodeTrace.node = node;
+    }
     if (traceNodeText && node->getId() == std::strtoul(traceNodeText, nullptr, 10))
     {
         std::string context;
@@ -1693,6 +1736,11 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     callContext().push_back(caller);
     OvlAt ovlAt(nullptr);
     const FunObjVar* fun = funEntry->getFun();
+    if (std::FILE* trace = detTrace())
+    {
+        std::lock_guard<std::mutex> lock(detTraceMutex);
+        std::fprintf(trace, "F %u %u %zu %s\n", funEntry->getId(), caller ? caller->getId() : 0u, callContext().size(), fun->getName().c_str());
+    }
     if (activationCounts())
         ++activations()[fun->getName()];
     // The call rule's epochs, snapshots and records are shared tables written
@@ -2529,7 +2577,42 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
     else if (const ICFGCycleWTO* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
     {
         if (inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
+        {
+            static const char* watch = std::getenv("AE_DET_WATCH");
+            if (watch && detTrace())
+            {
+                std::lock_guard<std::mutex> lock(detTraceMutex);
+                std::fprintf(detTrace(), "R head=%u fun=%s ctx=%zu\n", cycle->head()->getICFGNode()->getId(),
+                             cycle->head()->getICFGNode()->getFun()->getName().c_str(), callContext().size());
+            }
             handleLoopOrRecursion(cycle, caller);
+        }
+        else if (const char* watch = std::getenv("AE_DET_WATCH"); watch && detTrace())
+        {
+            // AE_DET_WATCH=<node id>: name each skipped cycle (head without a state) that contains the node,
+            // and whether the node has a state at the time.
+            const NodeID target = static_cast<NodeID>(std::strtoul(watch, nullptr, 10));
+            std::function<bool(const ICFGWTOComp*)> contains = [&](const ICFGWTOComp* c)
+            {
+                if (const auto* one = SVFUtil::dyn_cast<ICFGSingletonWTO>(c))
+                    return one->getICFGNode()->getId() == target;
+                const auto* cyc = SVFUtil::cast<ICFGCycleWTO>(c);
+                if (cyc->head()->getICFGNode()->getId() == target)
+                    return true;
+                for (const ICFGWTOComp* sub : cyc->getWTOComponents())
+                    if (contains(sub))
+                        return true;
+                return false;
+            };
+            if (contains(cycle))
+            {
+                std::lock_guard<std::mutex> lock(detTraceMutex);
+                std::fprintf(detTrace(), "S head=%u fun=%s ctx=%zu watched_state=%d\n",
+                             cycle->head()->getICFGNode()->getId(),
+                             cycle->head()->getICFGNode()->getFun()->getName().c_str(), callContext().size(),
+                             hasAbsState(icfg->getICFGNode(target)) ? 1 : 0);
+            }
+        }
     }
 }
 
@@ -2753,7 +2836,19 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
     // Indirect call: use Andersen's call graph to get all resolved callees.
     if (callGraph->hasIndCSCallees(callNode))
     {
-        const auto& callees = callGraph->getIndCSCallees(callNode);
+        const auto& calleeSet = callGraph->getIndCSCallees(callNode);
+        std::vector<const FunObjVar*> callees(calleeSet.begin(), calleeSet.end());
+        if (detSortCallees())
+            std::sort(callees.begin(), callees.end(),
+                      [](const FunObjVar* a, const FunObjVar* b) { return a->getId() < b->getId(); });
+        if (std::FILE* trace = detTrace())
+        {
+            std::lock_guard<std::mutex> lock(detTraceMutex);
+            std::fprintf(trace, "I %u", callNode->getId());
+            for (const FunObjVar* callee : callees)
+                std::fprintf(trace, " %s", callee->getName().c_str());
+            std::fprintf(trace, "\n");
+        }
         for (const FunObjVar* callee : callees)
         {
             if (callee->isDeclaration() ||

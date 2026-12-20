@@ -1038,9 +1038,14 @@ void LLVMModuleSet::collectExtFunAnnotations(const Module* mod)
 */
 void LLVMModuleSet::buildFunToFunMap()
 {
-    Set<const Function*> appFunDecls, appFunDefs, extFuncs, clonedFuncs;
+    // Determinism (DET.md §3, static-id check): every container this
+    // function iterates keeps module order. A pointer-keyed Set or Map would
+    // order the cloned ExtAPI functions and globals by heap address, and with
+    // them the SVFIR ids of every external function.
+    std::vector<const Function*> appFunDecls, extFuncs;
+    Set<const Function*> appFunDefs, clonedFuncs;
     OrderedSet<string> appFuncDeclNames, appFuncDefNames, extFunDefNames, intersectNames;
-    Map<const Function*, const Function*> extFuncs2ClonedFuncs;
+    std::vector<std::pair<const Function*, const Function*>> extFuncs2ClonedFuncs;
     Module* appModule = nullptr;
     Module* extModule = nullptr;
 
@@ -1057,7 +1062,7 @@ void LLVMModuleSet::buildFunToFunMap()
                 // main definition in app bc.
                 if (fun.getName().str() == "main")
                 {
-                    appFunDecls.insert(&fun);
+                    appFunDecls.push_back(&fun);
                     appFuncDeclNames.insert(fun.getName().str());
                 }
                 /// Keep svf_main() function and all the functions called in svf_main()
@@ -1067,7 +1072,7 @@ void LLVMModuleSet::buildFunToFunMap()
                 }
                 else
                 {
-                    extFuncs.insert(&fun);
+                    extFuncs.push_back(&fun);
                     extFunDefNames.insert(fun.getName().str());
                 }
             }
@@ -1080,7 +1085,7 @@ void LLVMModuleSet::buildFunToFunMap()
             {
                 if (fun.isDeclaration())
                 {
-                    appFunDecls.insert(&fun);
+                    appFunDecls.push_back(&fun);
                     appFuncDeclNames.insert(fun.getName().str());
                 }
                 else
@@ -1120,7 +1125,8 @@ void LLVMModuleSet::buildFunToFunMap()
         {
             // Collect global variables referenced by extFunToClone
             // This step identifies all global variables used within the function to be cloned
-            std::set<GlobalVariable*> referencedGlobals;
+            std::vector<GlobalVariable*> referencedGlobals;
+            Set<const GlobalVariable*> seenGlobals;
             for (const BasicBlock& BB : *extFunToClone)
             {
                 for (const Instruction& I : BB)
@@ -1130,7 +1136,8 @@ void LLVMModuleSet::buildFunToFunMap()
                         // Check if the operand is a global variable
                         if (const GlobalVariable* GV = SVFUtil::dyn_cast<GlobalVariable>(operand))
                         {
-                            referencedGlobals.insert(const_cast<GlobalVariable*>(GV));
+                            if (seenGlobals.insert(GV).second)
+                                referencedGlobals.push_back(const_cast<GlobalVariable*>(GV));
                         }
                     }
                 }
@@ -1213,7 +1220,7 @@ void LLVMModuleSet::buildFunToFunMap()
                 if (it == ExtFun2Annotations.end())
                 {
                     Function* clonedFunction = cloneAndReplaceFunction(const_cast<Function*>(extFun), const_cast<Function*>(appFunDecl), nullptr, true);
-                    extFuncs2ClonedFuncs[extFun] = clonedFunction;
+                    extFuncs2ClonedFuncs.emplace_back(extFun, clonedFunction);
                     clonedFuncs.insert(clonedFunction);
                 }
                 else
@@ -1246,7 +1253,7 @@ void LLVMModuleSet::buildFunToFunMap()
             if (annotations.size() == 1 && annotations[0].find("OVERWRITE") != std::string::npos)
             {
                 Function* clonedFunction = cloneAndReplaceFunction(const_cast<Function*>(extFuncDef), const_cast<Function*>(appFuncDef), nullptr, true);
-                extFuncs2ClonedFuncs[extFuncDef] = clonedFunction;
+                extFuncs2ClonedFuncs.emplace_back(extFuncDef, clonedFunction);
                 clonedFuncs.insert(clonedFunction);
             }
             else

@@ -21,6 +21,7 @@
 //===---------------------------------------------------------------------===//
 
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
+#include "AE/Svfexe/DetStaticDump.h"
 #include "AE/Svfexe/NodeScalarReads.h"
 #include "AE/Svfexe/ReadCheck.h"
 #include "AE/Svfexe/RelationalOptions.h"
@@ -773,6 +774,14 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
                      *svfir, SparseRoutesOption(), std::move(loopExits));
+    // AE_DET_STATIC_DUMP=<file> (diagnostic, DET.md §3): write the static id
+    // maps; AE_DET_STATIC_EXIT=1 then stops before the analysis.
+    if (const char* dumpFile = std::getenv("AE_DET_STATIC_DUMP"))
+    {
+        detStaticDump(dumpFile, *svfir, *icfg, *preAnalysis, *builder.getSVFG(), objRoutes_.get());
+        if (std::getenv("AE_DET_STATIC_EXIT"))
+            std::exit(0);
+    }
     // AE_ROUTE_SHAPE (diagnostic): route edges by where they cross functions.
     // body_from_other counts routes from another function's node straight
     // into a body node (neither entry nor return site), the C1 body class.
