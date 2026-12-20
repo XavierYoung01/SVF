@@ -17,6 +17,17 @@
 namespace SVF
 {
 
+/// Comparator for ordered containers of node pointers: by getId(), so that
+/// iteration follows ids, not addresses. Ids must be distinct.
+struct IdLess
+{
+    template<class T>
+    bool operator()(const T* a, const T* b) const
+    {
+        return a->getId() < b->getId();
+    }
+};
+
 template<class MapT>
 std::vector<typename MapT::const_iterator> byKeyId(const MapT& m)
 {
