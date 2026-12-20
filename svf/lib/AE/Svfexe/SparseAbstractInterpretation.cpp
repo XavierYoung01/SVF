@@ -771,6 +771,9 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
             for (const ICFGWTOComp* component : wto->getWTOComponents())
                 collectLoopExits(component, loopExits);
         }
+    if (RelationalOptions::DepOrder())
+        metaRoutes_ = std::make_unique<SparseObjGraph>(MetaRoutes{}, *icfg, *preAnalysis->getPointerAnalysis(),
+                      *svfir, SparseRoutesOption(), loopExits);
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
                      *svfir, SparseRoutesOption(), std::move(loopExits));
@@ -961,49 +964,59 @@ void FullSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
     Base::preNodeSets(node, reads, writes);
     // Memory reaches the node along its routes; J1 reads each passed branch.
     const bool callerOnly = preEntryCallerSets_ && SVFUtil::isa<FunEntryICFGNode>(node);
-    for (const auto* edge : objRoutes_->getInputs(node))
-    {
-        const ICFGNode* source = edge->getSrcNode()->getICFGNode();
-        if (callerOnly && source != node && SVFUtil::isa<CallICFGNode>(source))
-            continue; // the activating site's routes: preEntrySiteReads
-        reads.set(source->getId());
-        if (const auto* arrivals = objRoutes_->getArrivals(edge))
-            for (const auto& [passed, bases] : arrivals->passed)
+    // -ae-dep-order: lifetimes and sizes arrive on the meta routes; a capped return reads them at its call.
+    const bool capped = metaRoutes_ && capOn() && cappedReturn(node);
+    for (const SparseObjGraph* routes : {objRoutes_.get(), metaRoutes_.get()})
+        if (routes)
+            for (const auto* edge : routes->getInputs(node))
             {
-                (void)bases;
-                reads.set(passed->getSrcNode()->getId());
+                const ICFGNode* source = edge->getSrcNode()->getICFGNode();
+                if (callerOnly && source != node && SVFUtil::isa<CallICFGNode>(source))
+                    continue; // the activating site's routes: preEntrySiteReads
+                if (routes == metaRoutes_.get() && capped && source != node && SVFUtil::isa<FunExitICFGNode>(source))
+                    source = SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode();
+                reads.set(source->getId());
+                if (const auto* arrivals = routes->getArrivals(edge))
+                    for (const auto& [passed, bases] : arrivals->passed)
+                    {
+                        (void)bases;
+                        reads.set(passed->getSrcNode()->getId());
+                    }
             }
-    }
 }
 
 void FullSparseAbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site,
                                                          NodeBS& reads)
 {
     Base::preEntrySiteReads(entry, site, reads);
-    for (const auto* edge : objRoutes_->getInputs(entry))
-    {
-        if (edge->getSrcNode()->getICFGNode() != site)
-            continue;
-        if (const auto* arrivals = objRoutes_->getArrivals(edge))
-            for (const auto& [passed, bases] : arrivals->passed)
+    for (const SparseObjGraph* routes : {objRoutes_.get(), metaRoutes_.get()})
+        if (routes)
+            for (const auto* edge : routes->getInputs(entry))
             {
-                (void)bases;
-                reads.set(passed->getSrcNode()->getId());
+                if (edge->getSrcNode()->getICFGNode() != site)
+                    continue;
+                if (const auto* arrivals = routes->getArrivals(edge))
+                    for (const auto& [passed, bases] : arrivals->passed)
+                    {
+                        (void)bases;
+                        reads.set(passed->getSrcNode()->getId());
+                    }
             }
-    }
 }
 
 void FullSparseAbstractInterpretation::routeBranchEdges(const ICFGNode* node,
                                                         std::vector<const IntraCFGEdge*>& edges) const
 {
-    for (const auto* edge : objRoutes_->getInputs(node))
-    {
-        if (edge->getSrcNode()->branch)
-            edges.push_back(edge->getSrcNode()->branch);
-        if (const auto* arrivals = objRoutes_->getArrivals(edge))
-            for (const auto& passed : arrivals->passed)
-                edges.push_back(passed.first);
-    }
+    for (const SparseObjGraph* routes : {objRoutes_.get(), metaRoutes_.get()})
+        if (routes)
+            for (const auto* edge : routes->getInputs(node))
+            {
+                if (edge->getSrcNode()->branch)
+                    edges.push_back(edge->getSrcNode()->branch);
+                if (const auto* arrivals = routes->getArrivals(edge))
+                    for (const auto& passed : arrivals->passed)
+                        edges.push_back(passed.first);
+            }
     std::sort(edges.begin(), edges.end());
     edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
 }
@@ -1013,7 +1026,10 @@ void FullSparseAbstractInterpretation::collectComponentRouteInputs(const ICFGNod
 {
     readcheck::Mute mute;
     OvlAt ovlAt(node);
-    for (const auto* edge : objRoutes_->getInputs(node))
+    std::vector<const SparseObjEdge*> edges(objRoutes_->getInputs(node).begin(), objRoutes_->getInputs(node).end());
+    if (metaRoutes_)
+        edges.insert(edges.end(), metaRoutes_->getInputs(node).begin(), metaRoutes_->getInputs(node).end());
+    for (const auto* edge : edges)
     {
         const auto* source = edge->getSrcNode()->getICFGNode();
         // C: a callee output at a return site whose call is in the component
@@ -1099,6 +1115,15 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             break;
         }
     memoryDefinitionSupport_.erase(node);
+    // -ae-dep-order: a meta self edge reads the node's own last state, taken before the merge overwrites it.
+    std::optional<State> metaPrevious;
+    if (metaRoutes_ && !previous && hasAbsState(node))
+        for (const auto* edge : metaRoutes_->getInputs(node))
+            if (edge->getSrcNode()->getICFGNode() == node)
+            {
+                metaPrevious = state(node);
+                break;
+            }
     if (!Base::mergeStatesFromPredecessors(node))
         return false;
     const double memoryStart = pre::spanClock();
@@ -1116,10 +1141,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     Map<const IntraCFGEdge*, bool> armLive;
     const bool entry = SVFUtil::isa<FunEntryICFGNode>(node);
     // J1: the bases of a route edge that arrive only by passing a branch edge that is not live at its branch.
-    const auto droppedOn = [&](const SparseObjEdge* edge)
+    const auto droppedOn = [&](const SparseObjGraph& routes, const SparseObjEdge* edge)
     {
         NodeBS dropped;
-        if (const auto* arrivals = objRoutes_->getArrivals(edge))
+        if (const auto* arrivals = routes.getArrivals(edge))
         {
             NodeBS live;
             for (const auto& [passed, bases] : arrivals->passed)
@@ -1146,8 +1171,10 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     // a live source carries each of its bases' freed marks (base and fields) and allocation size, under the same
     // source, branch and J1 tests the contents pass below. Done first so the freed status is final before
     // contents are mapped (a freed object's contents live in the black-hole cell).
+    // The meta graph (Logan #6525) carries them when built.
+    const SparseObjGraph& facetRoutes = metaRoutes_ ? *metaRoutes_ : *objRoutes_;
     if (depCtl_)
-        for (const auto* edge : edges)
+        for (const auto* edge : facetRoutes.getInputs(node))
         {
             const auto* sourceNode = edge->getSrcNode();
             const ICFGNode* source = sourceNode->getICFGNode();
@@ -1157,7 +1184,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             // that reached the call (the call's chi reads them; capHavoc then adds the capped frees).
             const bool cappedExit = capped && source != node && SVFUtil::isa<FunExitICFGNode>(source);
             const ICFGNode* from = cappedExit ? SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode() : source;
-            const State* input = from == node ? (previous ? &*previous : nullptr)
+            const State* input = from == node ? (previous ? &*previous : metaPrevious ? &*metaPrevious : nullptr)
                                  : (hasAbsState(from) ? &state(from) : nullptr);
             if (!input || input->isBottom())
                 continue;
@@ -1169,7 +1196,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                         (decision == BranchMemory::Unrefined && !PreserveFeasibleBranchMemory()))
                     continue;
             }
-            const NodeBS dropped = cappedExit ? NodeBS() : droppedOn(edge);
+            const NodeBS dropped = cappedExit ? NodeBS() : droppedOn(facetRoutes, edge);
             const bool anyFreed = !input->lifetimes().isBottom();
             for (NodeID base : edge->getBases())
             {
@@ -1240,7 +1267,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         }
         // J1: a base that reached this node only by passing a branch counts
         // only if one of the branch edges it passed is feasible there.
-        const NodeBS dropped = droppedOn(edge);
+        const NodeBS dropped = droppedOn(*objRoutes_, edge);
         static const char* probeNode = std::getenv("AE_PROBE_MERGE");
         if (probeNode && node->getId() == (NodeID)std::atoi(probeNode))
         {

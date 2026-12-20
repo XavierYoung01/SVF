@@ -176,6 +176,8 @@ protected:
 
 private:
     std::unique_ptr<SparseObjGraph> objRoutes_;
+    /// -ae-dep-order item 3 (D-072, Logan #6525): lifetime and allocation-size routes, separate from contents.
+    std::unique_ptr<SparseObjGraph> metaRoutes_;
     MemorySupport memoryDefinitionSupport_{"memory-support", 30};
     /// The call rule's entry snapshots of the memory support (entryOutputSame).
     Map<const ICFGNode*, std::optional<NodeBS>> entrySupport_;

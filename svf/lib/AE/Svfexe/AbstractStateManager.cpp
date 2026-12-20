@@ -29,6 +29,7 @@
 // SVFG-backed overrides live in SparseAbstractInterpretation.cpp.
 //
 
+#include "AE/Svfexe/ReadCheck.h"
 #include <shared_mutex>
 #include "AE/Svfexe/AbstractInterpretation.h"
 
@@ -713,7 +714,9 @@ SVF::Variable AbstractInterpretation::memoryVariable(
 {
     // Original's getIDFromAddr redirects freed-object accesses to its
     // BlackHole memory cell. This is an interpreter policy, not Address Top.
-    if (depDual_)
+    // D-072 dual check at accesses only: inside a merge the lifetime only places a passing route's contents (a
+    // node the meta graph does not reach for this object reads none of its lifetime).
+    if (depDual_ && !readcheck::mergeNode)
         depCompareLifetime(denseState, adapter_.location(object), nullptr);
     if (denseState.lifetimes().mayBeFreed(adapter_.location(object)))
         return adapter_.contentVariable(*SVFUtil::cast<ObjVar>(
