@@ -1852,6 +1852,11 @@ void AbstractInterpretation::weakenMemoryCell(
     const auto* cell = type ? SVFUtil::dyn_cast<SVFIntegerType>(type) : nullptr;
     const unsigned width = cell ? cell->getBitWidth() : 0;
     const bool mayBeUninitialized = state.numericalMayBeUninitialized(content);
+    // Reviewer #6268, Boss #6271: keep the address facet's uninitialised alternative as well, so a cell with no
+    // address value is not left initialised and addressless (regress weaken_addr_uninit; not confirmed as a false Safe).
+    const bool addressMayBeUninitialized =
+        (static_cast<unsigned>(state.addressInitialization().value(content)) &
+         static_cast<unsigned>(InitializationState::Uninitialized)) != 0;
     AddressSet addresses = state.addressSet(content);
     addresses.joinWith(writtenAddresses);
     if (type && type->isPointerTy())
@@ -1859,6 +1864,8 @@ void AbstractInterpretation::weakenMemoryCell(
     assignMemoryValue(state, content, width ? integerRange(width, width != 1) : Interval::top(), addresses);
     if (mayBeUninitialized)
         state.addUninitializedNumericalAlternative(content);
+    if (addressMayBeUninitialized)
+        state.addUninitializedAddressAlternative(content);
     representWalkValue(object, state);
     recordMemoryDefinition(object, node);
 }
@@ -2286,6 +2293,18 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
     AddressSet value = AddressSet::bottom();
     if (source >= 0)
         value.joinWith(interiorAddresses(getAddressSet(call->getArgument(source), node)));
+    // Boss #6262 (Room #6259, regress self_slot_absent): read the slot as loadValue does under decision B. A slot
+    // whose address facet may be uninitialised holds any address; with walk markers off, a field created after a
+    // walk has no value until a write reaches it.
+    const auto slotAddresses = [&](const State& slotState, const ObjVar& object)
+    {
+        const SVF::Variable content = memoryVariable(object, slotState);
+        if (RelationalOptions::AbsentTop() &&
+                (static_cast<unsigned>(slotState.addressInitialization().value(content)) &
+                 static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
+            return AddressSet::top();
+        return slotState.addressSet(content);
+    };
     if (flags & ExternalArgWrite::Self)
     {
         // The new slot value lies inside the string the slot held before.
@@ -2307,7 +2326,7 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
                     current = AddressSet::top();
                     break;
                 }
-                current.joinWith(state.addressSet(memoryVariable(*object, state)));
+                current.joinWith(slotAddresses(state, *object));
             }
         }
         value.joinWith(interiorAddresses(current));
@@ -2325,7 +2344,7 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
             for (Location location : slots)
                 if (const ObjVar* object = location.isNull() ? nullptr : objectAt(location))
                     if (before.memoryLayout().contains(adapter_.location(*object)))
-                        value.joinWith(before.addressSet(memoryVariable(*object, before)));
+                        value.joinWith(slotAddresses(before, *object));
             // Census (Reviewer #3332): stores this join widens.
             if (value != interior)
                 ++externalAliasCallJoins_;
