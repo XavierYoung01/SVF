@@ -26,6 +26,7 @@
 //      Author: Xiao Cheng, Jiawei Wang
 //
 //
+#include "Graphs/SparseObjGraph.h"
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/QueryLedger.h"
 #include "AE/Svfexe/RelationalOptions.h"
@@ -408,18 +409,8 @@ void AbsExtAPI::initExtFunMap()
                 ae->markFreedMemory(location, callNode);
         }
     };
-    // Add all free-related functions to func_map
-    std::vector<std::string> freeFunctions =
-    {
-        "VOS_MemFree",       "cfree",        "free",
-        "free_all_mem",      "freeaddrinfo", "gcry_mpi_release",
-        "gcry_sexp_release", "globfree",     "nhfree",
-        "obstack_free",      "safe_cfree",   "safe_free",
-        "safefree",          "safexfree",    "sm_free",
-        "vim_free",          "xfree",        "SSL_CTX_free",
-        "SSL_free",          "XFree"
-    };
-
+    // Add all free-related functions to func_map (one list with the dep-order route build, SparseObjGraph.cpp)
+    const std::vector<std::string>& freeFunctions = freeModelFunctions();
     for (const auto& name : freeFunctions)
     {
         func_map[name] = sse_free;

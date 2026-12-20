@@ -16,6 +16,28 @@ class PointerAnalysis;
 class PAG;
 class SVFG;
 class SparseObjNode;
+class CallICFGNode;
+
+/// -ae-dep-order item 3 (owner model #6457, Reviewer #6467, PS #6492): lifetimes and allocation sizes ride the
+/// object routes. Set by FullSparseAbstractInterpretation before the SVFG is built; off, nothing changes.
+/// On: MRGenerator adds free, GEP and external-call mod/ref (L1), and the route build adds the events e1-e4 (L2).
+extern bool DepLifetimeSizeRoutes;
+
+/// The free-model functions (AbsExtAPI's sse_free); one list for the AE model and the route build.
+const std::vector<std::string>& freeModelFunctions();
+/// A call whose direct callee, or one of whose Andersen callees, is a free-model function.
+bool isFreeModelCall(const CallICFGNode* call, PointerAnalysis& pta);
+/// S = F u V. F: the bases of pts(arg 0) at every free-model call. V: the variable-size bases (the test of
+/// AbstractInterpretation::recordAllocationSize: not constant byte size, not black hole, not a function).
+NodeBS depLifetimeSizeBases(const PAG& pag, PointerAnalysis& pta);
+/// The base ids of pts(var), without null and black hole.
+NodeBS depPtsBases(const PAG& pag, PointerAnalysis& pta, NodeID var);
+/// Counts for the one-line AE_DEP_EVENTS report; mod_added/ref_added are filled by MRGenerator.
+struct DepRouteCounts
+{
+    std::size_t e1 = 0, e2 = 0, e3 = 0, e4 = 0, modAdded = 0, refAdded = 0;
+};
+extern DepRouteCounts depRouteCounts;
 
 typedef GenericEdge<SparseObjNode> GenericSparseObjEdgeTy;
 
