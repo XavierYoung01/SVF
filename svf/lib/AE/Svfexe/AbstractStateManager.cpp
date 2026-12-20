@@ -1775,9 +1775,26 @@ NodeBS AbstractInterpretation::overlappingStoreCells(
     return fields;
 }
 
+namespace
+{
+/// The S1 census (late fields after a walk) is diagnostic only. It takes one global lock per walk, so it is off under
+/// -ae-dep-order, where nothing grows during the phase and AE_PRE_SCATTER's grewAfterFreeze checks that instead
+/// (Reviewer DAG-AUDIT section 4). AE_S1_CENSUS=1 or =0 forces it on or off.
+bool s1CensusOn()
+{
+    static const bool on = []
+    {
+        if (const char* census = std::getenv("AE_S1_CENSUS"))
+            return std::string(census) != "0";
+        return !RelationalOptions::DepOrder();
+    }();
+    return on;
+}
+} // namespace
+
 void AbstractInterpretation::s1Walk(const BaseObjVar* base, const ICFGNode* node, const char* kind) const
 {
-    if (!base)
+    if (!base || !s1CensusOn())
         return;
     std::lock_guard<std::mutex> guard(s1Mutex_);
     ++s1Walks_;
@@ -1802,6 +1819,8 @@ void AbstractInterpretation::s1Walk(const BaseObjVar* base, const ICFGNode* node
 
 void AbstractInterpretation::s1WalkAll(const ICFGNode* node, const char* kind) const
 {
+    if (!s1CensusOn())
+        return;
     std::lock_guard<std::mutex> guard(s1Mutex_);
     ++s1Walks_;
     if (s1AllMark_)
@@ -1828,6 +1847,11 @@ void AbstractInterpretation::s1WalkAll(const ICFGNode* node, const char* kind) c
 
 void AbstractInterpretation::s1Report() const
 {
+    if (!s1CensusOn())
+    {
+        SVFUtil::outs() << "AE_S1_LATE_FIELDS census=off\n";
+        return;
+    }
     std::lock_guard<std::mutex> guard(s1Mutex_);
     struct Late
     {
