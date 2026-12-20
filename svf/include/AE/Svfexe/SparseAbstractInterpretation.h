@@ -72,6 +72,16 @@ protected:
     bool widenCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;
     bool narrowCycleState(const SVF::AbstractDomain&, const SVF::AbstractDomain&, const ICFGCycleWTO*) override;
     virtual State propagatedState(const State& state) const;
+    /// D-072 dual check: what the facet chain carries out of a source (its shadow, else its propagated facets).
+    virtual State chainOf(const State& source) const
+    {
+        return propagatedState(source);
+    }
+    /// -ae-dep-order: a reached node's starting state (memory Top base, no facets).
+    virtual State depBaseState() const
+    {
+        return topState();
+    }
     std::set<SVF::Variable> scalarVariables(const State& state) const;
     void forgetScalarValues(State& state) const;
     void updateFlowState(const ICFGNode*, State state);
@@ -126,6 +136,13 @@ protected:
     void collectComponentRouteInputs(const ICFGNode*, const Set<const ICFGNode*>&,
                                      ComponentRoutes&) override;
     State propagatedState(const State& source) const override;
+    /// v1.10's propagated facets (Top memory base with lifetimes, allocation sizes and walk markers).
+    State facetState(const State& source) const;
+    State chainOf(const State& source) const override;
+    bool depEdgeLive(const IntraCFGEdge* edge) override
+    {
+        return isArmLive(edge);
+    }
     void storeValue(const ValVar* pointer, const Interval& interval,
                     const AddressSet& addresses, const ICFGNode* node,
                     const SVFType* accessType = nullptr, u64_t alignment = 0) override;

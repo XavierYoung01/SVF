@@ -2772,22 +2772,28 @@ void AbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads, No
     reads.set(node->getId());
     writes.set(node->getId());
     const bool callerOnly = preEntryCallerSets_ && SVFUtil::isa<FunEntryICFGNode>(node);
-    // -ae-dep-order: the facets are read where the merge reads them, at the facet sources (DEP-ORDER.md).
-    if (dep_ && !dep_->writer(node))
-        for (const ICFGNode* source : dep_->sources(node))
-            reads.set(source->getId());
+    // -ae-dep-order (D-071, D-072): a block member reads its block's first node; a block's first node reads its
+    // CD parent branch nodes and, if its block post-dominates the entry block, the function entry. Nothing else
+    // from the control flow: the merge reads no predecessor state. Function entries keep their call-site reads.
+    if (depControlled(node))
+    {
+        if (const ICFGNode* first = depCtl_->entryOf(node))
+            reads.set(first->getId());
+        else if (const DepControl::Parents* parents = depCtl_->parents(node))
+        {
+            if (parents->fromEntry)
+                reads.set(icfg->getFunEntryICFGNode(node->getFun())->getId());
+            for (const IntraCFGEdge* edge : parents->edges)
+                reads.set(edge->getSrcNode()->getId());
+        }
+    }
     else
         for (const ICFGEdge* edge : node->getInEdges())
             if (!callerOnly || !SVFUtil::isa<CallCFGEdge>(edge))
-            {
-                if (dep_)
-                    dep_->forEachEdgeSource(edge, [&](const ICFGNode* source) { reads.set(source->getId()); });
-                else
-                    reads.set(edge->getSrcNode()->getId());
-            }
+                reads.set(edge->getSrcNode()->getId());
     // A phi tests each incoming node's state (reached, branch feasible: updateStateOnPhi). Under v1.10 those nodes
     // are in-edge sources or before them; the dependence order names them (step_other_function at t1, 21 Dec).
-    if (dep_)
+    if (depCtl_)
         for (const SVFStmt* statement : node->getSVFStmts())
             if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
                 for (u32_t i = 0; i < phi->getOpVarNum(); ++i)

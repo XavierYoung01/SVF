@@ -53,6 +53,7 @@
 #include <set>
 #include <utility>
 #include <sys/resource.h>
+#include <atomic>
 
 using namespace SVF;
 using namespace SVFUtil;
@@ -2522,28 +2523,7 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
         const ICFGNode* node = singleton->getICFGNode();
         if (inputInstalled || mergeStatesFromPredecessors(node))
         {
-            // AE_DEP_STRICT (-ae-dep-order): a non-writer must leave the facets as its merge found them; an
-            // unlisted writer aborts here instead of changing rows (DEP-ORDER.md).
-            static const bool depStrict = std::getenv("AE_DEP_STRICT") != nullptr;
-            if (depStrict && dep_ && !dep_->writer(node))
-            {
-                std::optional<State> before;
-                {
-                    OvlAt ovlAt(node);
-                    before = state(node);
-                }
-                handleICFGNode(node);
-                OvlAt ovlAt(node);
-                if (!hasAbsState(node) || !depSameFacets(*before, state(node)))
-                {
-                    SVFUtil::errs() << "AE_DEP_STRICT: non-writer node " << node->getId() << " in "
-                                    << (node->getFun() ? node->getFun()->getName() : std::string("-"))
-                                    << " changed the facets: " << node->toString() << '\n';
-                    std::abort();
-                }
-            }
-            else
-                handleICFGNode(node);
+            handleICFGNode(node);
         }
     }
     else if (const ICFGCycleWTO* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
@@ -2593,26 +2573,72 @@ void AbstractInterpretation::depPrepare()
     pre::tablesFrozen = true;
     SVFUtil::errs() << "AE_DEP_REGISTERED objects=" << registered
                     << " layout=" << adapter_.memoryLayout().cells().size() << '\n';
-    Set<const ICFGNode*> heads;
-    std::function<void(const ICFGWTOComp*)> walk = [&](const ICFGWTOComp* comp)
+    depCtl_ = std::make_unique<DepControl>();
+    depCtl_->build(*icfg);
+    depDual_ = std::getenv("AE_DEP_STRICT") != nullptr;
+    SVFUtil::errs() << "AE_DEP_CONTROL blocks=" << depCtl_->blocks() << " cd_edges=" << depCtl_->cdEdges()
+                    << " fake_exits=" << depCtl_->fakeExits() << " missing_edges=" << depCtl_->missingEdges()
+                    << " dual=" << depDual_ << '\n';
+}
+
+bool AbstractInterpretation::depReached(const ICFGNode* node)
+{
+    if (const ICFGNode* first = depCtl_->entryOf(node))
+        return hasAbsState(first);
+    const DepControl::Parents* parents = depCtl_->parents(node);
+    if (!parents)
+        return false;
+    if (parents->fromEntry && hasAbsState(icfg->getFunEntryICFGNode(node->getFun())))
+        return true;
+    for (const IntraCFGEdge* edge : parents->edges)
+        if (depEdgeLive(edge))
+            return true;
+    return false;
+}
+
+bool AbstractInterpretation::depEdgeLive(const IntraCFGEdge* edge)
+{
+    const ICFGNode* branch = edge->getSrcNode();
+    if (!hasAbsState(branch) || state(branch).isBottom())
+        return false;
+    return !edge->getCondition() || isBranchEdgeFeasibleAt(edge, branch);
+}
+
+void AbstractInterpretation::depCompareLifetime(const State& routed, SVF::Location location,
+        const ICFGNode* node) const
+{
+    const State* chain = routed.chainShadow();
+    if (!chain || location.isNull() || !chain->lifetimes().mayBeFreed(location) ||
+            routed.lifetimes().mayBeFreed(location))
+        return;
+    SVFUtil::errs() << "AE_DEP_DUAL node=" << (node ? (long long)node->getId() : -1LL) << " base="
+                    << svfir->getBaseObject(adapter_.object(location).getId())->getId() << " object="
+                    << adapter_.object(location).getId() << " kind=lifetime: the chain has it may-freed, the routes "
+                    << "do not" << (node ? " at " + node->toString().substr(0, 160) : std::string()) << '\n';
+    std::abort();
+}
+
+void AbstractInterpretation::depCompareSize(const State& routed, std::uint32_t base, const ICFGNode* node) const
+{
+    const State* chain = routed.chainShadow();
+    if (!chain)
+        return;
+    const Interval* expected = chain->allocationSize(base);
+    const Interval* got = routed.allocationSize(base);
+    static std::atomic<std::uint64_t> stronger{0};
+    if (!expected)
     {
-        if (const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
-        {
-            heads.insert(cycle->head()->getICFGNode());
-            for (const ICFGWTOComp* inner : cycle->getWTOComponents())
-                walk(inner);
-        }
-    };
-    for (const auto& item : preAnalysis->getFuncToWTO())
-        for (const ICFGWTOComp* comp : item.second->getWTOComponents())
-            walk(comp);
-    dep_ = std::make_unique<DepFacets>();
-    dep_->build(*icfg, heads, [&](const CallICFGNode* call) { return isExtCall(call); }, false);
-    SVFUtil::errs() << "AE_DEP_WRITERS heads=" << heads.size();
-    for (int r = 0; r < DepFacets::NumReasons; ++r)
-        SVFUtil::errs() << ' ' << DepFacets::name(static_cast<DepFacets::Reason>(r)) << '='
-                        << dep_->count(static_cast<DepFacets::Reason>(r));
-    SVFUtil::errs() << '\n';
+        if (got && stronger.fetch_add(1) < 20)
+            SVFUtil::errs() << "AE_DEP_DUAL_STRONGER node=" << node->getId() << " base=" << base
+                            << " kind=size: routes have " << got->toString() << ", the chain none\n";
+        return;
+    }
+    if (got && expected->isSubsetOf(*got))
+        return;
+    SVFUtil::errs() << "AE_DEP_DUAL node=" << node->getId() << " base=" << base << " kind=size: chain "
+                    << expected->toString() << ", routes " << (got ? got->toString() : std::string("none"))
+                    << " at " << node->toString().substr(0, 160) << '\n';
+    std::abort();
 }
 
 void AbstractInterpretation::handleCallSite(const ICFGNode* node)

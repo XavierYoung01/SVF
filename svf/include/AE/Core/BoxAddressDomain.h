@@ -351,6 +351,23 @@ public:
     bool hasSameValues(const BoxAddressDomain& other) const;
     /// Dynamic allocations are keyed by their base object. An absent entry
     /// has no observed allocation on this path; a read treats it as unknown.
+    /// D-072 transition gate (-ae-dep-order with AE_DEP_STRICT, one thread): the lifetimes and allocation sizes the
+    /// facet chain would carry, kept beside the route-carried ones and compared at every read. nullptr when off.
+    const BoxAddressDomain* chainShadow() const
+    {
+        return chainShadow_.get();
+    }
+    void setChainShadow(std::shared_ptr<BoxAddressDomain> shadow)
+    {
+        chainShadow_ = std::move(shadow);
+    }
+    /// Copy-on-write access to the shadow (nullptr when there is none).
+    BoxAddressDomain* writableChainShadow()
+    {
+        if (chainShadow_ && chainShadow_.use_count() > 1)
+            chainShadow_ = std::make_shared<BoxAddressDomain>(*chainShadow_);
+        return chainShadow_.get();
+    }
     const Interval* allocationSize(std::uint32_t base) const;
     void observeAllocationSize(std::uint32_t base, const Interval& size);
     void copyAllocationSizesFrom(const BoxAddressDomain& source)
@@ -605,6 +622,7 @@ private:
         }
         combineAllocationSizes(product, Combination::Join);
         joinWalkMarkers(product);
+        combineChainShadow(product, false);
         if (trackInitialization_)
         {
             combineInitialized(product, Combination::Join);
@@ -649,6 +667,7 @@ private:
         }
         combineAllocationSizes(product, Combination::Widen);
         joinWalkMarkers(product);
+        combineChainShadow(product, true);
         if (trackInitialization_)
         {
             combineInitialized(product, Combination::Widen);
@@ -746,6 +765,22 @@ private:
     MemoryLayout memoryLayout_;
     AddressDomain addresses_;
     LifetimeDomain lifetimes_;
+    std::shared_ptr<BoxAddressDomain> chainShadow_;
+    void combineChainShadow(const BoxAddressDomain& other, bool widen)
+    {
+        if (!other.chainShadow_ || other.chainShadow_ == chainShadow_)
+            return;
+        if (!chainShadow_)
+        {
+            chainShadow_ = other.chainShadow_;
+            return;
+        }
+        BoxAddressDomain* mine = writableChainShadow();
+        if (widen)
+            mine->widenDomain(*other.chainShadow_);
+        else
+            mine->joinDomain(*other.chainShadow_);
+    }
     enum class Combination { Join, Meet, Widen };
     using AllocationSizes = std::map<std::uint32_t, Interval>;
     std::shared_ptr<AllocationSizes> allocationSizes_;
