@@ -868,6 +868,8 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                 ContextScope scope(base);
                 KeyScope keys(list.keyReads[index], list.keyAdds[index]);
                 AccessScope access(list, index);
+            pre::KindScope kindScope(SVFUtil::isa<ICFGCycleWTO>(list.comps[index]) ? 2 :
+                                     SVFUtil::isa<CallICFGNode>(SVFUtil::cast<ICFGSingletonWTO>(list.comps[index])->getICFGNode()) ? 1 : 0);
                 handleWTOComponent(list.comps[index], caller);
             });
         }

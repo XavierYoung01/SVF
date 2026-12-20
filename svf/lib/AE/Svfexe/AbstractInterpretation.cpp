@@ -486,6 +486,10 @@ void AbstractInterpretation::analyse()
                         << " routes_s=" << (routes ? aetime::since(aetime::routesStart, aetime::routesEnd) : 0.0)
                         << " prepare_s=" << aetime::since(prepStart, aetime::phaseStart)
                         << " phase_s=" << aetime::since(aetime::phaseStart, aetime::phaseEnd) << '\n';
+        if (pre::kindsOn())
+            SVFUtil::errs() << "AE_PRE_KINDTIME stmt_excl_s=" << pre::kindTime.stmt << " call_excl_s=" << pre::kindTime.call
+                            << " loop_excl_s=" << pre::kindTime.loop << " in_outer_loops_s=" << pre::kindTime.inLoops
+                            << " phase_s=" << aetime::since(aetime::phaseStart, aetime::phaseEnd) << '\n';
     }
     fieldCensus(svfir, "end");
     if (pre::tablesFrozen)
@@ -1980,6 +1984,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             ContextScope scope(base);
             KeyScope keys(list.keyReads[index], list.keyAdds[index]);
             AccessScope access(list, index);
+            pre::KindScope kindScope(SVFUtil::isa<ICFGCycleWTO>(list.comps[index]) ? 2 :
+                                     SVFUtil::isa<CallICFGNode>(SVFUtil::cast<ICFGSingletonWTO>(list.comps[index])->getICFGNode()) ? 1 : 0);
             runComponent(list.comps[index]);
         });
     }
@@ -2686,6 +2692,23 @@ bool AbstractInterpretation::depReached(const ICFGNode* node)
     if (const ICFGNode* first = depCtl_->entryOf(node))
         return hasAbsState(first);
     const DepControl::Parents* parents = depCtl_->parents(node);
+    // AE_DEP_TRACE_FUN=<function> (diagnostic, print only): each block-first decision in that function.
+    static const char* traceFun = std::getenv("AE_DEP_TRACE_FUN");
+    if (traceFun && node->getFun() && node->getFun()->getName() == traceFun)
+    {
+        std::string line = "AE_DEP_TRACE node=" + std::to_string(node->getId());
+        if (!parents)
+            line += " parents=none";
+        else
+        {
+            line += " fromEntry=" + std::to_string(parents->fromEntry) + " entryReached=" +
+                    std::to_string(hasAbsState(icfg->getFunEntryICFGNode(node->getFun())));
+            for (const IntraCFGEdge* edge : parents->edges)
+                line += " edge=" + std::to_string(edge->getSrcNode()->getId()) + "->" +
+                        std::to_string(edge->getDstNode()->getId()) + ":" + std::to_string(depEdgeLive(edge));
+        }
+        SVFUtil::errs() << line << " | " << node->toString().substr(0, 100) << '\n';
+    }
     if (!parents)
         return false;
     if (parents->fromEntry && hasAbsState(icfg->getFunEntryICFGNode(node->getFun())))

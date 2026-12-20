@@ -20,6 +20,8 @@
 //
 //===---------------------------------------------------------------------===//
 
+#include <chrono>
+#include <map>
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
 #include "AE/Svfexe/DetStaticDump.h"
 #include "AE/Svfexe/NodeScalarReads.h"
@@ -1177,6 +1179,9 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     if (!Base::mergeStatesFromPredecessors(node))
         return false;
     const double memoryStart = pre::spanClock();
+    static const bool mergeProfileOn = std::getenv("AE_MERGE_PROFILE") != nullptr;
+    const double mergeProfileStart = mergeProfileOn
+        ? std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0.0;
     State& merged = ensureState(node);
     NodeBS pulled;
     // Decision B prototype (Reviewer #4574 part (a)): fields a reached source lacks (no value, no support, no walk
@@ -1275,6 +1280,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
     CensusAt censusAt(node);
+    std::uint64_t profileUsed = 0, profilePairs = 0;
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
@@ -1304,6 +1310,8 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             : (hasAbsState(source) ? &state(source) : nullptr);
         if (!input)
             continue;
+        ++profileUsed;
+        profilePairs += edge->getBases().count();
         std::optional<State> refined;
         const State* values = input;
         if (sourceNode->branch)
@@ -1486,6 +1494,106 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     // object (route b); their time is reported separately.
     if (memoryStart > 0 && pulled.count() >= 64)
         pre::addSplittable(pre::spanClock() - memoryStart);
+    // AE_MERGE_PROFILE (diagnostic, one thread): merges over 64 or more objects by node kind, with their input
+    // edges and object-edge pairs, and the time of the memory part.
+    static const bool mergeProfile = std::getenv("AE_MERGE_PROFILE") != nullptr;
+    if (mergeProfile && pulled.count() >= 64)
+    {
+        struct Row { std::uint64_t n = 0, objects = 0, edges = 0, pairs = 0; double seconds = 0; };
+        static std::map<std::string, Row> rows;
+        static std::vector<std::uint64_t> edgeHist(8, 0);
+        static bool registered = false;
+        if (!registered)
+        {
+            registered = true;
+            std::atexit([] {
+                for (const auto& [kind, row] : rows)
+                    std::fprintf(stderr, "AE_MERGE_PROFILE kind=%s merges=%llu objects=%llu edges=%llu pairs=%llu seconds=%.3f\n",
+                                 kind.c_str(), (unsigned long long)row.n, (unsigned long long)row.objects,
+                                 (unsigned long long)row.edges, (unsigned long long)row.pairs, row.seconds);
+                std::string hist;
+                for (std::uint64_t v : edgeHist)
+                    hist += " " + std::to_string(v);
+                std::fprintf(stderr, "AE_MERGE_PROFILE edges_hist(1,2,3,4,5-8,9-16,17-64,65+)=%s\n", hist.c_str());
+            });
+        }
+        std::string kind = SVFUtil::isa<FunEntryICFGNode>(node) ? "entry" : SVFUtil::isa<FunExitICFGNode>(node) ? "exit"
+                           : SVFUtil::isa<CallICFGNode>(node) ? "call" : SVFUtil::isa<RetICFGNode>(node) ? "ret" : "intra";
+        if (preCycleNodes_.count(node))
+            kind += "-head";
+        const std::uint64_t used = profileUsed, pairs = profilePairs;
+        // Pure pass-through at a call or return: bases the call routes straight to its return site (bypass) that
+        // no callee reads or returns, and that no capped call could weaken (capWrites, or all if capWritesAll).
+        static std::map<std::string, std::pair<std::uint64_t, double>> pass;
+        static bool passRegistered = false;
+        if (!passRegistered)
+        {
+            passRegistered = true;
+            std::atexit([] {
+                for (const auto& [k, v] : pass)
+                    std::fprintf(stderr, "AE_MERGE_PASS kind=%s pass_objects=%llu pass_seconds_est=%.3f\n", k.c_str(),
+                                 (unsigned long long)v.first, v.second);
+            });
+        }
+        const CallICFGNode* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+        if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+            call = ret->getCallICFGNode();
+        if (call)
+        {
+            const RetICFGNode* ret = call->getRetICFGNode();
+            NodeBS bypass, mu, returned;
+            for (const auto* edge : objRoutes_->getInputs(ret))
+            {
+                const ICFGNode* from = edge->getSrcNode()->getICFGNode();
+                if (from == call)
+                    bypass |= edge->getBases();
+                else if (from != ret)
+                    returned |= edge->getBases();
+            }
+            bool blocked = false;
+            for (const FunObjVar* callee : capCallees(call))
+            {
+                if (callee->isDeclaration() || SVFUtil::isExtCall(callee))
+                    blocked = true;
+                else
+                    for (const auto* edge : objRoutes_->getInputs(icfg->getFunEntryICFGNode(callee)))
+                        if (edge->getSrcNode()->getICFGNode() == call)
+                            mu |= edge->getBases();
+                if (capOn())
+                {
+                    if (capWritesAll_.count(callee))
+                        blocked = true;
+                    else if (const auto w = capWrites_.find(callee); w != capWrites_.end())
+                        returned |= w->second;
+                }
+            }
+            if (capCallees(call).empty())
+                blocked = true;
+            NodeBS pure = blocked ? NodeBS() : bypass;
+            pure.intersectWithComplement(mu);
+            pure.intersectWithComplement(returned);
+            NodeBS pulledBases;
+            for (NodeID id : pulled)
+                if (const auto* object = svfir->getObjVar(id))
+                    if (!svfir->isNullOrBlkObj(id))
+                        pulledBases.set(svfir->getBaseObject(id)->getId());
+            const std::uint64_t hit = (pulledBases & pure).count();
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() -
+                                mergeProfileStart;
+            auto& slot = pass[kind];
+            slot.first += hit;
+            slot.second += pulledBases.empty() ? 0.0 : secs * double(hit) / double(pulledBases.count());
+        }
+        Row& row = rows[kind];
+        ++row.n;
+        row.objects += pulled.count();
+        row.edges += used;
+        row.pairs += pairs;
+        row.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() -
+                       mergeProfileStart;
+        const std::size_t bucket = used <= 4 ? (used ? used - 1 : 0) : used <= 8 ? 4 : used <= 16 ? 5 : used <= 64 ? 6 : 7;
+        ++edgeHist[bucket];
+    }
     if (!pulled.empty())
         memoryDefinitionSupport_.insert_or_assign(node, std::move(pulled));
     // -ae-context-depth: the return site of a capped call (after the bypass routes, so a base in W that arrives

@@ -17,6 +17,10 @@
 #ifndef SVF_AE_PRE_RUNTIME_H
 #define SVF_AE_PRE_RUNTIME_H
 
+#include <chrono>
+#include <vector>
+#include <cstdint>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -90,6 +94,57 @@ std::uint64_t grewAfterFreezeCount();
 
 /// AE_PRE_SPAN: a clock reading (0 when off) and time inside the current task
 /// that could be split across threads (large memory merges, route b).
+/// AE_PRE_KINDS (diagnostic, Boss #6618): schedule edges by conflict kind, and phase time by component kind.
+inline std::uint64_t kindEdges = 0, kindRaw = 0, kindWar = 0, kindWaw = 0, kindKey = 0, kindStorageOnly = 0,
+                     kindKeyOnly = 0, kindClosureOnly = 0, kindClosureRaw = 0, kindCallEnd = 0, kindLoopEnd = 0;
+struct KindTime
+{
+    double stmt = 0, call = 0, loop = 0, inLoops = 0;
+};
+inline KindTime kindTime;
+struct KindFrame
+{
+    double start = 0, children = 0;
+    int kind = 0; // 0 statement, 1 call, 2 loop
+    bool inLoop = false;
+};
+inline thread_local std::vector<KindFrame> kindStack;
+inline bool kindsOn()
+{
+    static const bool on = std::getenv("AE_PRE_KINDS") != nullptr;
+    return on;
+}
+inline double kindNow()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+/// One task's timing frame (meaningful at one thread): exclusive time by kind, and the inclusive time of outermost
+/// loop tasks.
+struct KindScope
+{
+    bool on;
+    explicit KindScope(int kind) : on(kindsOn())
+    {
+        if (!on)
+            return;
+        const bool inLoop = !kindStack.empty() && (kindStack.back().inLoop || kindStack.back().kind == 2);
+        kindStack.push_back(KindFrame{kindNow(), 0, kind, inLoop});
+    }
+    ~KindScope()
+    {
+        if (!on)
+            return;
+        const KindFrame frame = kindStack.back();
+        kindStack.pop_back();
+        const double inclusive = kindNow() - frame.start;
+        const double exclusive = inclusive - frame.children;
+        (frame.kind == 0 ? kindTime.stmt : frame.kind == 1 ? kindTime.call : kindTime.loop) += exclusive;
+        if (frame.kind == 2 && !frame.inLoop)
+            kindTime.inLoops += inclusive;
+        if (!kindStack.empty())
+            kindStack.back().children += inclusive;
+    }
+};
 double spanClock();
 void addSplittable(double seconds);
 

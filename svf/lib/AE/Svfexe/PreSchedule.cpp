@@ -3556,6 +3556,68 @@ void AbstractInterpretation::preparePreSchedule()
                             std::fprintf(stderr, "  key read-then-add %s\n", name(k).c_str());
                     }
             }
+            // AE_PRE_KINDS (diagnostic, Boss #6618): every edge by the kind of its conflict, and whether every
+            // conflicting node lies outside the list's own function (a call component's callee closure).
+            static const bool kinds = std::getenv("AE_PRE_KINDS") != nullptr;
+            if (kinds && !preds[j].empty())
+            {
+                const auto nodeOfK = [](const ICFGWTOComp* c)
+                {
+                    const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(c);
+                    return single ? single->getICFGNode()
+                           : SVFUtil::cast<ICFGCycleWTO>(c)->head()->getICFGNode();
+                };
+                const FunObjVar* own = nodeOfK(comps[j])->getFun();
+                for (std::uint32_t i : preds[j])
+                {
+                    const Sets& before = all[i];
+                    NodeBS raw = before.writes & all[j].reads;
+                    NodeBS war = before.reads & all[j].writes;
+                    NodeBS waw = before.writes & all[j].writes;
+                    const NodeBS key = (before.adds & all[j].reads) | (before.reads & all[j].adds);
+                    const auto plain = [&](NodeBS& bs)
+                    {
+                        NodeBS out;
+                        for (NodeID id : bs)
+                            if (id < keyOffset)
+                                out.set(id);
+                        bs = out;
+                    };
+                    plain(raw); plain(war); plain(waw);
+                    ++pre::kindEdges;
+                    if (!raw.empty()) ++pre::kindRaw;
+                    if (!war.empty()) ++pre::kindWar;
+                    if (!waw.empty()) ++pre::kindWaw;
+                    if (!key.empty()) ++pre::kindKey;
+                    if (raw.empty() && (!war.empty() || !waw.empty())) ++pre::kindStorageOnly;
+                    if (raw.empty() && war.empty() && waw.empty()) ++pre::kindKeyOnly;
+                    NodeBS any = raw;
+                    any |= war;
+                    any |= waw;
+                    bool ownHit = false;
+                    for (NodeID id : any)
+                    {
+                        const ICFGNode* n = icfg->getICFGNode(id);
+                        if (n && n->getFun() == own)
+                        {
+                            ownHit = true;
+                            break;
+                        }
+                    }
+                    if (!any.empty() && !ownHit)
+                    {
+                        ++pre::kindClosureOnly;
+                        if (!raw.empty()) ++pre::kindClosureRaw;
+                    }
+                    const auto* call = SVFUtil::dyn_cast<ICFGSingletonWTO>(comps[i]);
+                    const auto* callJ = SVFUtil::dyn_cast<ICFGSingletonWTO>(comps[j]);
+                    if ((call && SVFUtil::isa<CallICFGNode>(call->getICFGNode())) ||
+                            (callJ && SVFUtil::isa<CallICFGNode>(callJ->getICFGNode())))
+                        ++pre::kindCallEnd;
+                    if (SVFUtil::isa<ICFGCycleWTO>(comps[i]) || SVFUtil::isa<ICFGCycleWTO>(comps[j]))
+                        ++pre::kindLoopEnd;
+                }
+            }
             for (std::uint32_t i : preds[j])
             {
                 list.dag.succ[i].push_back(j);
@@ -3731,6 +3793,15 @@ void AbstractInterpretation::preparePreSchedule()
         std::fprintf(stderr, "AE_PRE_SCHEDULE_HASH lists=%zu hash=%016llx\n", preLists_.size(),
                      (unsigned long long)total);
     }
+    if (std::getenv("AE_PRE_KINDS"))
+        std::fprintf(stderr, "AE_PRE_KINDS edges=%llu raw=%llu war=%llu waw=%llu key=%llu storage_only=%llu "
+                     "key_only=%llu closure_only=%llu closure_only_raw=%llu call_end=%llu loop_end=%llu\n",
+                     (unsigned long long)pre::kindEdges, (unsigned long long)pre::kindRaw,
+                     (unsigned long long)pre::kindWar, (unsigned long long)pre::kindWaw,
+                     (unsigned long long)pre::kindKey, (unsigned long long)pre::kindStorageOnly,
+                     (unsigned long long)pre::kindKeyOnly, (unsigned long long)pre::kindClosureOnly,
+                     (unsigned long long)pre::kindClosureRaw, (unsigned long long)pre::kindCallEnd,
+                     (unsigned long long)pre::kindLoopEnd);
     std::fprintf(stderr, "AE_PRE_SCHEDULE lists=%llu components=%llu edges=%llu longest_sum=%llu seconds=%.3f "
                  "ovl_trimmed_funs=%zu ovl_trimmed_writes=%llu\n",
                  (unsigned long long)lists, (unsigned long long)components,
