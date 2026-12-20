@@ -517,7 +517,8 @@ AbstractInterpretation::LoopPassStamp AbstractInterpretation::loopPassStamp() co
     return stamp;
 }
 
-void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, const CallICFGNode* caller)
+void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, const CallICFGNode* caller,
+        bool sideEntry)
 {
     const ICFGNode* cycle_head = cycle->head()->getICFGNode();
 
@@ -591,6 +592,37 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             row.maxIterations = std::max<std::uint64_t>(row.maxIterations, iterations);
         }
     } profileRun{cycle_head, iterations};
+    // One pass over the body (the head is handled by the caller of this lambda).
+    const auto runBody = [&]()
+    {
+        if (pre::inPhase())
+        {
+            const PreList& list = preList(cycle);
+            const ComponentContext base = callContext();
+            const ActTask actTask = actTaskCapture();
+            pre::run(list.dag, [&](std::uint32_t index)
+            {
+                ActTaskScope task(actTask);
+                ContextScope scope(base);
+                KeyScope keys(list.keyReads[index], list.keyAdds[index]);
+                handleWTOComponent(list.comps[index], caller);
+            });
+        }
+        else
+            for (const ICFGWTOComp* comp : cycle->getWTOComponents())
+                handleWTOComponent(comp, caller);
+    };
+    // Bug 1 (Room #6313): the head has no state but a side entry is live. The body's components merge their own
+    // predecessors, outside ones included, so one pass gives the entered members and everything after them states.
+    // If no back edge then reaches the head, that pass is the fixpoint: the only inputs are the side entries, which
+    // the pass has read. Otherwise the loop below starts from the head's merged state as usual.
+    if (sideEntry)
+    {
+        ++iterations;
+        runBody();
+        if (!mergeStatesFromPredecessors(cycle_head))
+            return;
+    }
     for (u32_t iteration = 0;; ++iteration)
     {
         ++iterations;
@@ -857,21 +889,6 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             nestedStart = nestedStates();
         }
         passEnd.reset();
-        if (pre::inPhase())
-        {
-            const PreList& list = preList(cycle);
-            const ComponentContext base = callContext();
-            const ActTask actTask = actTaskCapture();
-            pre::run(list.dag, [&](std::uint32_t index)
-            {
-                ActTaskScope task(actTask);
-                ContextScope scope(base);
-                KeyScope keys(list.keyReads[index], list.keyAdds[index]);
-                handleWTOComponent(list.comps[index], caller);
-            });
-        }
-        else
-            for (const ICFGWTOComp* comp : cycle->getWTOComponents())
-                handleWTOComponent(comp, caller);
+        runBody();
     }
 }

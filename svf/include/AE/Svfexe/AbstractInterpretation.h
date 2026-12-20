@@ -432,8 +432,10 @@ protected:
 
     /// Handle a WTO cycle (loop or recursive function) using widening/narrowing
     /// iteration
+    /// sideEntry: the head has no state and the cycle runs for a live side entry (cycleSideEntryLive); one pass from
+    /// the side entries comes first, and the widening loop follows only if a back edge then gives the head a state.
     virtual void handleLoopOrRecursion(const ICFGCycleWTO* cycle,
-                                       const CallICFGNode* caller);
+                                       const CallICFGNode* caller, bool sideEntry = false);
 
     void handleWTOComponent(const ICFGWTOComp* comp, const CallICFGNode* caller,
                             bool inputInstalled = false);
@@ -998,6 +1000,19 @@ protected:
     void capHavoc(const RetICFGNode* ret, const NodeBS& extraBases);
     /// W, F and the program's free set, built once before the analysis; read-only afterwards.
     void capPrepare();
+
+    /// Bug 1 (Room #6313, v110/cov/WTOSKIP-FIX.md): the ways into each WTO cycle other than its head, as (member,
+    /// source) pairs sorted by id. A member (nested cycles' members included, the cycle's own head excluded) is paired
+    /// with each WTO predecessor outside the cycle, and a return site in the cycle with its call node when the call
+    /// lies outside it (resumeCall or the cap copies the call's state there without a WTO edge). Built once after the
+    /// WTOs (prepareCycleSideEntries) and read-only afterwards, so it is the same at every thread count.
+    Map<const ICFGCycleWTO*, std::vector<std::pair<const ICFGNode*, const ICFGNode*>>> cycleSideEntries_;
+    void prepareCycleSideEntries();
+    /// Some side entry of the cycle has a live source, judged as mergeStatesFromPredecessors would judge the edge: an
+    /// intra or return edge from a source with a state (a return edge also needs the call's state), a call edge that
+    /// the entry joins (entryJoins), or the call node of a return site.
+    bool cycleSideEntryLive(const ICFGCycleWTO* cycle,
+                            std::pair<const ICFGNode*, const ICFGNode*>* live = nullptr);
     /// After the main fixpoint: every callee of a capped call runs once from a Top entry, in function-id order.
     void capPostPass();
     /// node is the entry of the post-pass root now running (its Top entry).

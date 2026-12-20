@@ -1425,7 +1425,7 @@ bool FullSparseRelationalAbstractInterpretation::holdsDemand(const ICFGNode* hea
 }
 
 void FullSparseRelationalAbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle,
-        const CallICFGNode* caller)
+        const CallICFGNode* caller, bool sideEntry)
 {
     // -ae-integrated-reuse: a forced function's cycle body has no pass-1 state
     // in pass 2 (set aside), so its first entry starts from bottom as in the
@@ -1433,7 +1433,7 @@ void FullSparseRelationalAbstractInterpretation::handleLoopOrRecursion(const ICF
     if (integratedPass2_ && RelationalOptions::IntegratedReuse() &&
             resetCycles_.insert(cycle->head()->getICFGNode()).second)
         ++reuseResets_;
-    Base::handleLoopOrRecursion(cycle, caller);
+    Base::handleLoopOrRecursion(cycle, caller, sideEntry);
 }
 
 void FullSparseRelationalAbstractInterpretation::componentCovered(const ICFGWTOComp* comp)

@@ -27,6 +27,7 @@
 //
 
 #include <mutex>
+#include <atomic>
 #include <functional>
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/ReadCheck.h"
@@ -72,6 +73,47 @@ bool detSortCallees()
 {
     static const bool on = std::getenv("AE_DET_SORT_CALLEES") != nullptr;
     return on;
+}
+} // namespace
+
+namespace
+{
+/// Bug-1 counters (printed at exit when the static pass found any side entry; AE_SIDE_ENTRY_OFF=1 turns the
+/// side-entry decision off, for A/B checks only).
+struct SideEntryStats
+{
+    std::atomic<std::uint64_t> runs{0}, memoRefused{0};
+    std::uint64_t cycles = 0, cyclesWithEntries = 0, pairs = 0, returnSitePairs = 0;
+    std::uint64_t maxDepth = 0, maxDepthWithEntries = 0;
+    std::map<std::uint64_t, std::uint64_t> depthCounts; // cycle nesting depth (1 = top level) -> cycles
+    double prepareSeconds = 0;
+    ~SideEntryStats()
+    {
+        if (cyclesWithEntries)
+            std::fprintf(stderr, "AE_SIDE_ENTRY cycles=%llu with_entries=%llu pairs=%llu return_site_pairs=%llu "
+                         "prepare_s=%.3f runs=%llu memo_refused=%llu\n",
+                         (unsigned long long)cycles, (unsigned long long)cyclesWithEntries,
+                         (unsigned long long)pairs, (unsigned long long)returnSitePairs, prepareSeconds,
+                         (unsigned long long)runs.load(), (unsigned long long)memoRefused.load());
+        if (cyclesWithEntries && std::getenv("AE_SIDE_ENTRY_DEPTHS"))
+        {
+            std::fprintf(stderr, "AE_SIDE_ENTRY_DEPTH max=%llu max_with_entries=%llu\n",
+                         (unsigned long long)maxDepth, (unsigned long long)maxDepthWithEntries);
+            for (const auto& [depth, count] : depthCounts)
+                std::fprintf(stderr, "AE_SIDE_ENTRY_DEPTH depth=%llu cycles=%llu\n", (unsigned long long)depth,
+                             (unsigned long long)count);
+        }
+    }
+};
+SideEntryStats& sideEntryStats()
+{
+    static SideEntryStats stats;
+    return stats;
+}
+bool sideEntryOff()
+{
+    static const bool off = std::getenv("AE_SIDE_ENTRY_OFF") != nullptr;
+    return off;
 }
 } // namespace
 namespace
@@ -786,6 +828,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     const ICFGNode* globalNode = icfg->getGlobalICFGNode();
     if (capOn())
         capPrepare();
+    prepareCycleSideEntries();
     if (pre::threads() > 0)
     {
         preparePreSchedule();
@@ -2050,6 +2093,14 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                 return false;
     if (ComponentMemoSkipInternalCalls() && componentHasInternalCall(comp))
         return false;
+    // Bug 1: the key is the head's input; a live side entry is another input the key does not hold, so such a
+    // cycle never hits (WTOSKIP-FIX.md item 4, Boss #6316). A hit with no live side entry now stays sound: the
+    // recorded run's inputs covered at least the head's, so its result is still a post-fixpoint.
+    if (!singleton && cycleSideEntryLive(SVFUtil::cast<ICFGCycleWTO>(comp)))
+    {
+        sideEntryStats().memoRefused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     // Rule (ii): a closure that holds a recursive function never hits; the
     // record and the epochs are compared after every other test below.
     const bool callRule = ComponentMemoCallRule() && !ComponentMemoSkipInternalCalls() &&
@@ -2470,6 +2521,174 @@ bool AbstractInterpretation::memoCallRuleMiss(const ICFGWTOComp* comp, const ICF
     return finish(false);
 }
 
+
+void AbstractInterpretation::prepareCycleSideEntries()
+{
+    cycleSideEntries_.clear();
+    if (sideEntryOff())
+        return;
+    const auto start = std::chrono::steady_clock::now();
+    SideEntryStats& stats = sideEntryStats();
+    for (const auto& [fun, constWto] : preAnalysis->getFuncToWTO())
+    {
+        (void)fun;
+        auto* wto = const_cast<ICFGWTO*>(constWto);
+        // Pass 1: each node's position in the WTO (head first, then the body in order) and each cycle's range;
+        // nested ranges lie inside their parents', so membership is a range test.
+        std::unordered_map<const ICFGNode*, std::uint32_t> position;
+        std::unordered_map<const ICFGCycleWTO*, std::pair<std::uint32_t, std::uint32_t>> range;
+        std::vector<const ICFGNode*> nodes;
+        std::function<void(const ICFGWTOComp*)> place = [&](const ICFGWTOComp* comp)
+        {
+            if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
+            {
+                position.emplace(single->getICFGNode(), nodes.size());
+                nodes.push_back(single->getICFGNode());
+                return;
+            }
+            const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(comp);
+            const std::uint32_t first = nodes.size();
+            position.emplace(cycle->head()->getICFGNode(), nodes.size());
+            nodes.push_back(cycle->head()->getICFGNode());
+            for (const ICFGWTOComp* sub : cycle->getWTOComponents())
+                place(sub);
+            range.emplace(cycle, std::make_pair(first, static_cast<std::uint32_t>(nodes.size())));
+        };
+        for (const ICFGWTOComp* comp : wto->getWTOComponents())
+            place(comp);
+        // WTO predecessors: the inverse of getSuccessors within this WTO.
+        std::unordered_map<const ICFGNode*, std::vector<const ICFGNode*>> preds;
+        for (const ICFGNode* node : nodes)
+            for (const ICFGNode* succ : wto->getSuccessors(node))
+                preds[succ].push_back(node);
+        // Pass 2: walk with the stack of enclosing cycles; a source outside a cycle that holds the member is a way
+        // into it, and into every enclosing cycle up to the first one that holds the source.
+        std::vector<const ICFGCycleWTO*> stack;
+        std::unordered_map<const ICFGCycleWTO*, std::size_t> depthOf;
+        const auto inside = [&](const ICFGCycleWTO* cycle, const ICFGNode* source)
+        {
+            const auto at = position.find(source);
+            if (at == position.end())
+                return false;
+            const auto& [first, last] = range.at(cycle);
+            return at->second >= first && at->second < last;
+        };
+        const auto add = [&](const ICFGNode* member, const ICFGNode* source, bool returnSite)
+        {
+            for (auto it = stack.rbegin(); it != stack.rend(); ++it)
+            {
+                const ICFGCycleWTO* cycle = *it;
+                if (inside(cycle, source))
+                    break;
+                if (cycle->head()->getICFGNode() == member)
+                    continue;
+                cycleSideEntries_[cycle].emplace_back(member, source);
+                stats.returnSitePairs += returnSite;
+            }
+        };
+        const auto visit = [&](const ICFGNode* member)
+        {
+            if (stack.empty())
+                return;
+            if (const auto found = preds.find(member); found != preds.end())
+                for (const ICFGNode* source : found->second)
+                    add(member, source, false);
+            if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(member))
+                add(member, ret->getCallICFGNode(), true);
+        };
+        std::function<void(const ICFGWTOComp*)> walk = [&](const ICFGWTOComp* comp)
+        {
+            if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
+            {
+                visit(single->getICFGNode());
+                return;
+            }
+            const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(comp);
+            ++stats.cycles;
+            stack.push_back(cycle);
+            stats.maxDepth = std::max<std::uint64_t>(stats.maxDepth, stack.size());
+            ++stats.depthCounts[stack.size()];
+            depthOf[cycle] = stack.size();
+            visit(cycle->head()->getICFGNode());
+            for (const ICFGWTOComp* sub : cycle->getWTOComponents())
+                walk(sub);
+            stack.pop_back();
+        };
+        for (const ICFGWTOComp* comp : wto->getWTOComponents())
+            walk(comp);
+        for (const auto& [cycle, depth] : depthOf)
+            if (cycleSideEntries_.count(cycle))
+                stats.maxDepthWithEntries = std::max<std::uint64_t>(stats.maxDepthWithEntries, depth);
+    }
+    // Canonical order (DET rule 2) and no duplicates (a call with an outside callee also has a WTO edge to its
+    // return site).
+    for (auto& [cycle, pairs] : cycleSideEntries_)
+    {
+        (void)cycle;
+        std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b)
+        {
+            return a.first->getId() != b.first->getId() ? a.first->getId() < b.first->getId()
+                                                         : a.second->getId() < b.second->getId();
+        });
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+        ++stats.cyclesWithEntries;
+        stats.pairs += pairs.size();
+    }
+    stats.prepareSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (std::getenv("AE_SIDE_ENTRY_STATS_ONLY")) // diagnostic: the static numbers only
+        std::exit(0);
+}
+
+bool AbstractInterpretation::cycleSideEntryLive(const ICFGCycleWTO* cycle,
+        std::pair<const ICFGNode*, const ICFGNode*>* live)
+{
+    const auto found = std::as_const(cycleSideEntries_).find(cycle);
+    if (found == cycleSideEntries_.end())
+        return false;
+    const auto yes = [&](const ICFGNode* member, const ICFGNode* source)
+    {
+        if (live)
+            *live = {member, source};
+        return true;
+    };
+    for (const auto& [member, source] : found->second)
+    {
+        OvlAt ovlAt(member);
+        if (!hasAbsState(source))
+            continue;
+        if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(member))
+        {
+            const ICFGNode* call = ret->getCallICFGNode();
+            // The call's own state reaches its return site by copy (resumeCall, or the cap and cappedReturn), except
+            // at a direct call skipped as recursive, which returns before copying (its callee's exit is the way in).
+            if (source == call)
+            {
+                if (skipRecursiveCall(ret->getCallICFGNode()))
+                    continue;
+                return yes(member, source);
+            }
+            // A callee exit: the merge takes it only with the call's state, and a capped return reads the call.
+            if (SVFUtil::isa<FunExitICFGNode>(source) && !(capOn() && cappedReturn(ret)) &&
+                    (Options::HandleRecur() == TOP || hasAbsState(call)))
+                return yes(member, source);
+            if (!SVFUtil::isa<FunExitICFGNode>(source))
+                return yes(member, source);
+            continue;
+        }
+        // A call edge into a callee's entry counts when the entry joins it, as in the merge. No cap test: a call to
+        // a function of its own call-graph SCC is skipped as recursive before the cap, so its callee runs only
+        // through this WTO (e1000's 12693 -> 1460, Room #6313).
+        if (SVFUtil::isa<CallICFGNode>(source) && SVFUtil::isa<FunEntryICFGNode>(member))
+        {
+            if (entryJoins(member, source))
+                return yes(member, source);
+            continue;
+        }
+        return yes(member, source);
+    }
+    return false;
+}
+
 void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
         const CallICFGNode* caller, bool inputInstalled)
 {
@@ -2481,16 +2700,36 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
     }
     else if (const ICFGCycleWTO* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
     {
-        if (inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
+        const bool headIn = inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode());
+        // Bug 1 (Room #6313): a head without a state does not make the cycle dead when another member has a live way
+        // in (an irreducible interprocedural cycle, or a return site that takes its call's state by copy).
+        std::pair<const ICFGNode*, const ICFGNode*> way{nullptr, nullptr};
+        const bool sideEntry = !headIn && cycleSideEntryLive(cycle, &way);
+        if (sideEntry)
+        {
+            sideEntryStats().runs.fetch_add(1, std::memory_order_relaxed);
+            if (std::FILE* trace = detTrace())
+            {
+                std::lock_guard<std::mutex> lock(detTraceMutex);
+                std::fprintf(trace, "E head=%u fun=%s member=%u:%s:k%d source=%u:%s:k%d ctx=%zu\n",
+                             cycle->head()->getICFGNode()->getId(),
+                             cycle->head()->getICFGNode()->getFun()->getName().c_str(), way.first->getId(),
+                             way.first->getFun()->getName().c_str(), (int)way.first->getNodeKind(),
+                             way.second->getId(), way.second->getFun()->getName().c_str(),
+                             (int)way.second->getNodeKind(), callContext().size());
+            }
+        }
+        if (headIn || sideEntry)
         {
             static const char* watch = std::getenv("AE_DET_WATCH");
             if (watch && detTrace())
             {
                 std::lock_guard<std::mutex> lock(detTraceMutex);
-                std::fprintf(detTrace(), "R head=%u fun=%s ctx=%zu\n", cycle->head()->getICFGNode()->getId(),
-                             cycle->head()->getICFGNode()->getFun()->getName().c_str(), callContext().size());
+                std::fprintf(detTrace(), "R head=%u fun=%s ctx=%zu side=%d\n", cycle->head()->getICFGNode()->getId(),
+                             cycle->head()->getICFGNode()->getFun()->getName().c_str(), callContext().size(),
+                             sideEntry ? 1 : 0);
             }
-            handleLoopOrRecursion(cycle, caller);
+            handleLoopOrRecursion(cycle, caller, sideEntry);
         }
         else if (const char* watch = std::getenv("AE_DET_WATCH"); watch && detTrace())
         {

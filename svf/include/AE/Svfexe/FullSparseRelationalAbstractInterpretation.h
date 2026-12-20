@@ -184,7 +184,7 @@ private:
     std::size_t reuseResets_ = 0;
     void forgetNode(const ICFGNode* node);
     bool holdsDemand(const ICFGNode* head) const;
-    void handleLoopOrRecursion(const ICFGCycleWTO* cycle, const CallICFGNode* caller) override;
+    void handleLoopOrRecursion(const ICFGCycleWTO* cycle, const CallICFGNode* caller, bool sideEntry) override;
     /// Pass-1 states of forced functions, set aside at the start of pass 2 and
     /// restored for the components that pass 2 skips as covered.
     struct Pass1State
