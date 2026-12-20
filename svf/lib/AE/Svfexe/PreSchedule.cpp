@@ -2656,9 +2656,26 @@ void AbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads, No
     reads.set(node->getId());
     writes.set(node->getId());
     const bool callerOnly = preEntryCallerSets_ && SVFUtil::isa<FunEntryICFGNode>(node);
-    for (const ICFGEdge* edge : node->getInEdges())
-        if (!callerOnly || !SVFUtil::isa<CallCFGEdge>(edge))
-            reads.set(edge->getSrcNode()->getId());
+    // -ae-dep-order: the facets are read where the merge reads them, at the facet sources (DEP-ORDER.md).
+    if (dep_ && !dep_->writer(node))
+        for (const ICFGNode* source : dep_->sources(node))
+            reads.set(source->getId());
+    else
+        for (const ICFGEdge* edge : node->getInEdges())
+            if (!callerOnly || !SVFUtil::isa<CallCFGEdge>(edge))
+            {
+                if (dep_)
+                    dep_->forEachEdgeSource(edge, [&](const ICFGNode* source) { reads.set(source->getId()); });
+                else
+                    reads.set(edge->getSrcNode()->getId());
+            }
+    // A phi tests each incoming node's state (reached, branch feasible: updateStateOnPhi). Under v1.10 those nodes
+    // are in-edge sources or before them; the dependence order names them (step_other_function at t1, 21 Dec).
+    if (dep_)
+        for (const SVFStmt* statement : node->getSVFStmts())
+            if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
+                for (u32_t i = 0; i < phi->getOpVarNum(); ++i)
+                    reads.set(phi->getOpICFGNode(i)->getId());
     if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
     {
         // handleFunCall copies the call's state to its return site.

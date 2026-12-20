@@ -766,6 +766,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     // handle Global ICFGNode of SVFModule
     handleGlobalNode();
     const ICFGNode* globalNode = icfg->getGlobalICFGNode();
+    depPrepare();
     if (capOn())
         capPrepare();
     if (pre::threads() > 0)
@@ -2429,13 +2430,73 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
     {
         const ICFGNode* node = singleton->getICFGNode();
         if (inputInstalled || mergeStatesFromPredecessors(node))
-            handleICFGNode(node);
+        {
+            // AE_DEP_STRICT (-ae-dep-order): a non-writer must leave the facets as its merge found them; an
+            // unlisted writer aborts here instead of changing rows (DEP-ORDER.md).
+            static const bool depStrict = std::getenv("AE_DEP_STRICT") != nullptr;
+            if (depStrict && dep_ && !dep_->writer(node))
+            {
+                std::optional<State> before;
+                {
+                    OvlAt ovlAt(node);
+                    before = state(node);
+                }
+                handleICFGNode(node);
+                OvlAt ovlAt(node);
+                if (!hasAbsState(node) || !depSameFacets(*before, state(node)))
+                {
+                    SVFUtil::errs() << "AE_DEP_STRICT: non-writer node " << node->getId() << " in "
+                                    << (node->getFun() ? node->getFun()->getName() : std::string("-"))
+                                    << " changed the facets: " << node->toString() << '\n';
+                    std::abort();
+                }
+            }
+            else
+                handleICFGNode(node);
+        }
     }
     else if (const ICFGCycleWTO* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
     {
         if (inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
             handleLoopOrRecursion(cycle, caller);
     }
+}
+
+void AbstractInterpretation::depPrepare()
+{
+    if (!RelationalOptions::DepOrder())
+        return;
+    const auto refuse = [](const char* why)
+    {
+        SVFUtil::errs() << "-ae-dep-order: " << why << '\n';
+        std::exit(2);
+    };
+    if (Options::AESparsity() != AESparsity::Sparse || RelationalOptions::Enabled())
+        refuse("full-sparse Box only (-ae-sparsity=sparse without a relational domain)");
+    if (RelationalOptions::WalkMarkers())
+        refuse("needs -ae-walk-markers=false (D-067)");
+    if (!RelationalOptions::AbsentTop())
+        refuse("refuses -ae-absent-top=false (D-068)");
+    Set<const ICFGNode*> heads;
+    std::function<void(const ICFGWTOComp*)> walk = [&](const ICFGWTOComp* comp)
+    {
+        if (const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
+        {
+            heads.insert(cycle->head()->getICFGNode());
+            for (const ICFGWTOComp* inner : cycle->getWTOComponents())
+                walk(inner);
+        }
+    };
+    for (const auto& item : preAnalysis->getFuncToWTO())
+        for (const ICFGWTOComp* comp : item.second->getWTOComponents())
+            walk(comp);
+    dep_ = std::make_unique<DepFacets>();
+    dep_->build(*icfg, heads, [&](const CallICFGNode* call) { return isExtCall(call); }, false);
+    SVFUtil::errs() << "AE_DEP_WRITERS heads=" << heads.size();
+    for (int r = 0; r < DepFacets::NumReasons; ++r)
+        SVFUtil::errs() << ' ' << DepFacets::name(static_cast<DepFacets::Reason>(r)) << '='
+                        << dep_->count(static_cast<DepFacets::Reason>(r));
+    SVFUtil::errs() << '\n';
 }
 
 void AbstractInterpretation::handleCallSite(const ICFGNode* node)

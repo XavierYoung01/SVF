@@ -48,6 +48,10 @@ const Option<bool> RelationalOptions::AbsentTop(
     "ae-absent-top", "Decision B (Room #4542, #4574, #4671; default on in the v2.5 candidate, #4724): a field a merge pulls from one route source and finds "
     "absent in another source without a walk marker may be uninitialized; reads of such cells join the type's full "
     "value; walk markers are resolved at reads only", true);
+const Option<bool> RelationalOptions::DepOrder(
+    "ae-dep-order", "Dependence order (DEP-ORDER.md, D-067, D-068): the in-edge facets travel on their own def-use, "
+    "so a node that cannot change them reads them at its nearest writers. Full-sparse Box only; needs "
+    "-ae-walk-markers=false and -ae-absent-top", false);
 const Option<bool> RelationalOptions::ExternalGlobals(
     "ae-external-globals", "Join the full value into every read of a declaration-only global", true);
 const Option<bool> RelationalOptions::WidenLoopValues(

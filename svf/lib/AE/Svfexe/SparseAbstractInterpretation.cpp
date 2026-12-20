@@ -500,46 +500,97 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
         return true;
     }
     const bool capped = capOn() && cappedReturn(node);
-    State merged = bottomState();
-    bool hasFeasiblePredecessor = false;
-    if (capped)
+    const ICFGNode* cappedCall = capped ? SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode() : nullptr;
+    if (capped && !hasAbsState(cappedCall))
+        return false;
+    // One merge. With `dep` (-ae-dep-order, DEP-ORDER.md) a non-writer joins its facet sources, and a writer reads
+    // an unconditional intra in-edge from a non-writer at that node's facet sources; without it, v1.10's merge.
+    const auto mergeInto = [&](State& merged, const DepFacets* dep, bool census) -> bool
     {
-        const ICFGNode* call = SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode();
-        if (!hasAbsState(call))
-            return false;
-        merged.joinWith(propagatedState(state(call)));
-        hasFeasiblePredecessor = true;
-    }
-    for (const ICFGEdge* edge : node->getInEdges())
-    {
-        const ICFGNode* predecessor = edge->getSrcNode();
-        if (capped && SVFUtil::isa<RetCFGEdge>(edge)) continue;
-        // C: other call sites are not read at all (overlays keep them elsewhere).
-        if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor)) continue;
-        if (!hasAbsState(predecessor)) continue;
-        const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
-        if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
-        if (SVFUtil::isa<RetCFGEdge>(edge))
-            preCensusRead(node, SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode(), CensusRead::Flow);
-        if (SVFUtil::isa<RetCFGEdge>(edge) && Options::HandleRecur() != TOP &&
-                !hasAbsState(SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode())) continue;
-        preCensusRead(node, predecessor, CensusRead::Flow);
-        if (branch && branch->getCondition())
+        bool hasFeasiblePredecessor = false;
+        if (capped)
         {
-            const State& input = state(predecessor);
-            std::optional<State> refined;
-            const BranchMemory decision = refineBranchMemory(branch, input, refined);
-            if (decision == BranchMemory::Infeasible) continue;
-            merged.joinWith(propagatedState(decision == BranchMemory::Unrefined &&
-                                            PreserveFeasibleBranchMemory() ? input : *refined));
+            merged.joinWith(propagatedState(state(cappedCall)));
+            hasFeasiblePredecessor = true;
         }
-        else
-            merged.joinWith(propagatedState(state(predecessor)));
-        hasFeasiblePredecessor = true;
+        const auto plain = [&](const ICFGNode* source)
+        {
+            if (!hasAbsState(source))
+                return;
+            if (census)
+                preCensusRead(node, source, CensusRead::Flow);
+            merged.joinWith(propagatedState(state(source)));
+            hasFeasiblePredecessor = true;
+        };
+        if (dep && !dep->writer(node))
+        {
+            for (const ICFGNode* source : dep->sources(node))
+                plain(source);
+            return hasFeasiblePredecessor;
+        }
+        for (const ICFGEdge* edge : node->getInEdges())
+        {
+            const ICFGNode* predecessor = edge->getSrcNode();
+            if (capped && SVFUtil::isa<RetCFGEdge>(edge)) continue;
+            // C: other call sites are not read at all (overlays keep them elsewhere).
+            if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor)) continue;
+            if (dep && !dep->writer(predecessor) && SVFUtil::isa<IntraCFGEdge>(edge) && !DepFacets::conditional(edge))
+            {
+                for (const ICFGNode* source : dep->sources(predecessor))
+                    plain(source);
+                continue;
+            }
+            if (!hasAbsState(predecessor)) continue;
+            const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
+            if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
+            if (census && SVFUtil::isa<RetCFGEdge>(edge))
+                preCensusRead(node, SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode(), CensusRead::Flow);
+            if (SVFUtil::isa<RetCFGEdge>(edge) && Options::HandleRecur() != TOP &&
+                    !hasAbsState(SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode())) continue;
+            if (census)
+                preCensusRead(node, predecessor, CensusRead::Flow);
+            if (branch && branch->getCondition())
+            {
+                const State& input = state(predecessor);
+                std::optional<State> refined;
+                const BranchMemory decision = refineBranchMemory(branch, input, refined);
+                if (decision == BranchMemory::Infeasible) continue;
+                merged.joinWith(propagatedState(decision == BranchMemory::Unrefined &&
+                                                PreserveFeasibleBranchMemory() ? input : *refined));
+            }
+            else
+                merged.joinWith(propagatedState(state(predecessor)));
+            hasFeasiblePredecessor = true;
+        }
+        return hasFeasiblePredecessor;
+    };
+    State merged = bottomState();
+    const DepFacets* dep = depFacets();
+    const bool hasFeasiblePredecessor = mergeInto(merged, dep, true);
+    // AE_DEP_CHECK (one thread): the v1.10 merge from the in-edges must give the same facets at every node.
+    static const bool depCheck = std::getenv("AE_DEP_CHECK") != nullptr;
+    if (dep && depCheck && !pre::inPhase())
+    {
+        readcheck::Mute mute;
+        State legacy = bottomState();
+        const bool legacyFeasible = mergeInto(legacy, nullptr, false);
+        if (legacyFeasible != hasFeasiblePredecessor || (legacyFeasible && !legacy.isIdenticalTo(merged)))
+        {
+            SVFUtil::errs() << "AE_DEP_CHECK: node " << node->getId() << " in "
+                            << (node->getFun() ? node->getFun()->getName() : std::string("-")) << " ("
+                            << DepFacets::name(dep->reason(node)) << ") merges differently: feasible "
+                            << legacyFeasible << " -> " << hasFeasiblePredecessor << ": " << node->toString() << '\n';
+            std::abort();
+        }
     }
     if (hasFeasiblePredecessor)
         updateFlowState(node, std::move(merged));
     return hasFeasiblePredecessor;
+}
+
+bool SemiSparseAbstractInterpretation::depSameFacets(const State& before, const State& after) const
+{
+    return propagatedState(before).isIdenticalTo(propagatedState(after));
 }
 
 static const Option<bool> ComponentMemoTransferOperands(

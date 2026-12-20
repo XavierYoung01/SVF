@@ -65,6 +65,7 @@ protected:
     void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes) override;
     void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads) override;
     bool mergeStatesFromPredecessors(const ICFGNode*) override;
+    bool depSameFacets(const State& before, const State& after) const override;
     enum class BranchMemory { Infeasible, Refined, Unrefined };
     BranchMemory refineBranchMemory(const IntraCFGEdge*, const State&, std::optional<State>&);
     std::unique_ptr<SVF::AbstractDomain> cloneCycleHeadState(const ICFGCycleWTO*) override;

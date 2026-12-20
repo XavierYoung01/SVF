@@ -39,6 +39,7 @@
 #include "AE/Svfexe/AEStat.h"
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/AbsExtAPI.h"
+#include "AE/Svfexe/DepOrder.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "AE/Svfexe/SummaryCache.h"
 #include "AE/Svfexe/PreRuntime.h"
@@ -379,6 +380,23 @@ protected:
     /// Virtual so full-sparse can layer per-MRSVFGNode obj pulls on top of the
     /// base ICFG-edge merge.
     virtual bool mergeStatesFromPredecessors(const ICFGNode* node);
+
+    /// -ae-dep-order (DEP-ORDER.md): the facet writers and every non-writer's
+    /// facet sources, built once before the analysis; null when off.
+    std::unique_ptr<DepFacets> dep_;
+    const DepFacets* depFacets() const
+    {
+        return dep_.get();
+    }
+    void depPrepare();
+    /// AE_DEP_STRICT: whether two states carry the same in-edge facets
+    /// (reachability and bottom, lifetimes, allocation sizes, walk markers).
+    virtual bool depSameFacets(const State& before, const State& after) const
+    {
+        (void)before;
+        (void)after;
+        return true;
+    }
 
     /// Representation-independent feasibility query used by shared transfer
     /// code.  Native dense domains apply the constraint directly.
