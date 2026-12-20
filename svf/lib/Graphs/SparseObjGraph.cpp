@@ -461,10 +461,6 @@ void SparseObjGraph::connectEvents(const Map<NodeID, Set<const ICFGNode*>>& even
         connectFunction(fun, bases, eventsAt);
 
     finalize();
-    if (DepLifetimeSizeRoutes)
-        SVFUtil::errs() << "AE_DEP_EVENTS e1=" << depRouteCounts.e1 << " e2=" << depRouteCounts.e2
-                        << " e3=" << depRouteCounts.e3 << " e4=" << depRouteCounts.e4
-                        << " mod_added=" << depRouteCounts.modAdded << " ref_added=" << depRouteCounts.refAdded << "\n";
 }
 
 SparseObjGraph::~SparseObjGraph() = default;
