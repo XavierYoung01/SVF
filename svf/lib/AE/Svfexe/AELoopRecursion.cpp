@@ -124,7 +124,10 @@ bool AbstractInterpretation::isRecursiveCallSite(const CallICFGNode* callNode,
 /// skipped
 bool AbstractInterpretation::skipRecursiveCall(const CallICFGNode* callNode)
 {
-    const FunObjVar* callee = getCallee(callNode);
+    // Direct calls only. An indirect call is never skipped whole: handleFunCall skips its same-SCC targets one by one
+    // (Andersen's targets) and resumes the return site. Deciding on getCallee's first abstract target skipped the
+    // call's other targets too (Boss #6185/#6202, regress wtoskip/first_target_skip).
+    const FunObjVar* callee = callNode->getCalledFunction();
     if (!callee)
         return false;
 
