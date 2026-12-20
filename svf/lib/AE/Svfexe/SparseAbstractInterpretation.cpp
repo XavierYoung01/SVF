@@ -758,6 +758,8 @@ void collectLoopExits(const ICFGWTOComp* component, Set<const ICFGNode*>& exits)
 
 FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
 {
+    // -ae-dep-order item 3 (D-072): frees, variable-size allocations and their reads become route events.
+    DepLifetimeSizeRoutes = RelationalOptions::DepOrder();
     SVFGBuilder builder(true);
     builder.buildFullSVFG(preAnalysis->getPointerAnalysis());
     Set<const ICFGNode*> loopExits;
@@ -1142,21 +1144,23 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             const ICFGNode* source = sourceNode->getICFGNode();
             if (entry && source != node && SVFUtil::isa<CallICFGNode>(source) && !entryJoins(node, source))
                 continue;
-            if (capped && source != node && SVFUtil::isa<FunExitICFGNode>(source))
-                continue;
-            const State* input = source == node ? (previous ? &*previous : nullptr)
-                                 : (hasAbsState(source) ? &state(source) : nullptr);
+            // A capped call never ran its callees: the bases routed from their exits keep the lifetimes and sizes
+            // that reached the call (the call's chi reads them; capHavoc then adds the capped frees).
+            const bool cappedExit = capped && source != node && SVFUtil::isa<FunExitICFGNode>(source);
+            const ICFGNode* from = cappedExit ? SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode() : source;
+            const State* input = from == node ? (previous ? &*previous : nullptr)
+                                 : (hasAbsState(from) ? &state(from) : nullptr);
             if (!input || input->isBottom())
                 continue;
             std::optional<State> refined;
-            if (sourceNode->branch)
+            if (!cappedExit && sourceNode->branch)
             {
                 const BranchMemory decision = refineBranchMemory(sourceNode->branch, *input, refined);
                 if (decision == BranchMemory::Infeasible ||
                         (decision == BranchMemory::Unrefined && !PreserveFeasibleBranchMemory()))
                     continue;
             }
-            const NodeBS dropped = droppedOn(edge);
+            const NodeBS dropped = cappedExit ? NodeBS() : droppedOn(edge);
             const bool anyFreed = !input->lifetimes().isBottom();
             for (NodeID base : edge->getBases())
             {
