@@ -161,6 +161,7 @@ std::atomic<std::uint64_t> accessChecks{0}, accessUntasked{0}, accessBoundary{0}
 std::atomic<std::uint64_t> accessEnclosingMisses{0};
 const ICFG* accessIcfg = nullptr;
 bool accessCount = false;
+bool accessEnclosingStrict = false; // AE_PRE_ACCESS_CHECK=enclosing: count inner misses, abort on enclosing ones
 } // namespace
 
 bool pre::accessOn = false;
@@ -239,7 +240,15 @@ void pre::accessSlow(std::size_t node, bool write, bool frame)
                      frame ? " (frame)" : "", outer.rep, level, accessStack.size(),
                      n ? (std::string(n->getFun() ? n->getFun()->getName() : "-") + ": " + n->toString().substr(0, 140)).c_str() : "?",
                      t ? (std::string(t->getFun() ? t->getFun()->getName() : "-") + ": " + t->toString().substr(0, 140)).c_str() : "?");
-        if (!accessCount)
+        if (std::getenv("AE_PRE_ACCESS_BT"))
+        {
+            void* frames[16];
+            const int depth = backtrace(frames, 16);
+            std::fflush(stderr);
+            if (depth > 1)
+                backtrace_symbols_fd(frames + 1, depth - 1, 2);
+        }
+        if (!accessCount || accessEnclosingStrict)
             std::abort();
     }
     if (frame)
@@ -3123,7 +3132,8 @@ void AbstractInterpretation::preparePreSchedule()
     if (const char* check = std::getenv("AE_PRE_ACCESS_CHECK"))
     {
         pre::accessOn = true;
-        accessCount = std::string(check) == "count";
+        accessEnclosingStrict = std::string(check) == "enclosing";
+        accessCount = std::string(check) == "count" || accessEnclosingStrict;
         accessIcfg = icfg;
     }
     std::size_t slots = 0;
@@ -3248,6 +3258,18 @@ void AbstractInterpretation::preparePreSchedule()
     // AE_PRE_OVL_CLOSURE=1 keeps whole closures (A/B).
     Map<const FunObjVar*, Sets> ovlTrimmed;
     std::uint64_t trimmedNodes = 0;
+    // AE_PRE_COMMON (diagnostic; D-073 table b): the functions without per-activation frames (roots, recursive
+    // functions) that call sets reach, and how many components of one list write their nodes.
+    static const bool commonOn = std::getenv("AE_PRE_COMMON") != nullptr;
+    struct CommonRow
+    {
+        const FunObjVar* fun = nullptr;
+        bool root = false, recursive = false;
+        std::uint64_t nodes = 0, sitesOutside = 0, sitesInside = 0, fanIn = 0;
+        std::uint64_t writerComps = 0, lists2 = 0, serial = 0, readerComps = 0;
+    };
+    std::vector<CommonRow> commonRows;
+    std::vector<std::int32_t> commonOf;
     if (std::getenv("AE_OVL") && entryCallerOnly() && !std::getenv("AE_PRE_OVL_CLOSURE"))
     {
         Set<const FunObjVar*> roots;
@@ -3466,7 +3488,8 @@ void AbstractInterpretation::preparePreSchedule()
         // parameters' defs, the return site and the CD parents; preEntrySiteReads adds the activating site's entry
         // reads. Of the callee's trimmed closure only the shared-slot part stays (nodes of the roots and recursive
         // functions it reaches, until step B gives them per-context frames) and the field-set keys; the closure's
-        // reads and writes of every other node (caller chain) are dropped; the global node stays. AE_PRE_CALL_SSA=0 keeps them.
+        // reads of other overlay functions' nodes (the caller chain, held in private frames) are dropped; nodes of roots
+        // and recursive functions and the global node stay. AE_PRE_CALL_SSA=0 keeps everything.
         static const bool callSsa = []
         {
             const char* e = std::getenv("AE_PRE_CALL_SSA");
@@ -3474,21 +3497,28 @@ void AbstractInterpretation::preparePreSchedule()
         }();
         if (RelationalOptions::DepOrder() && callSsa)
         {
-            std::uint64_t droppedReads = 0, droppedWrites = 0, droppedOverlay = 0, droppedOther = 0;
+            // Only caller-chain nodes of overlay functions are dropped (private frames). other_*: kept nodes of roots
+            // and recursive functions outside the reach walk (Reviewer #6687). A dropped write aborts.
+            std::uint64_t droppedReads = 0, droppedWrites = 0, overlayReads = 0, overlayWrites = 0, otherReads = 0,
+                          otherWrites = 0;
             const auto keep = [&](NodeBS& keys, const NodeBS& shared, bool write)
             {
                 NodeBS kept;
                 for (NodeID key : keys)
                 {
-                    if (key >= keyOffset || shared.test(key) || key == icfg->getGlobalICFGNode()->getId())
+                    const ICFGNode* n = key < keyOffset ? icfg->getICFGNode(key) : nullptr;
+                    const FunObjVar* f = n ? n->getFun() : nullptr;
+                    // Nodes of roots and recursive functions (shared slots) stay even outside the reach walk: the
+                    // memo's scalar-input collection reads, e.g., a root entry's values from inside the callee.
+                    if (key >= keyOffset || shared.test(key) || !f || !overlay(f))
                     {
+                        if (!shared.test(key) && key < keyOffset)
+                            ++(write ? otherWrites : otherReads);
                         kept.set(key);
                         continue;
                     }
                     ++(write ? droppedWrites : droppedReads);
-                    const ICFGNode* n = icfg->getICFGNode(key);
-                    const FunObjVar* f = n ? n->getFun() : nullptr;
-                    ++(f && overlay(f) ? droppedOverlay : droppedOther);
+                    ++(write ? overlayWrites : overlayReads);
                 }
                 keys = std::move(kept);
             };
@@ -3498,15 +3528,66 @@ void AbstractInterpretation::preparePreSchedule()
                 keep(trimmed.reads, shared, false);
                 keep(trimmed.writes, shared, true);
             }
-            std::fprintf(stderr, "AE_PRE_CALL_SSA funs=%zu dropped_reads=%llu dropped_writes=%llu overlay_nodes=%llu "
-                         "other_nodes=%llu\n", ovlTrimmed.size(), (unsigned long long)droppedReads,
-                         (unsigned long long)droppedWrites, (unsigned long long)droppedOverlay,
-                         (unsigned long long)droppedOther);
+            std::fprintf(stderr, "AE_PRE_CALL_SSA funs=%zu dropped_reads=%llu dropped_writes=%llu overlay_reads=%llu "
+                         "overlay_writes=%llu other_reads=%llu other_writes=%llu\n", ovlTrimmed.size(),
+                         (unsigned long long)droppedReads, (unsigned long long)droppedWrites,
+                         (unsigned long long)overlayReads, (unsigned long long)overlayWrites,
+                         (unsigned long long)otherReads, (unsigned long long)otherWrites);
+            if (droppedWrites)
+            {
+                std::fprintf(stderr, "AE_PRE_CALL_SSA: a call set would drop %llu writes\n",
+                             (unsigned long long)droppedWrites);
+                std::abort();
+            }
         }
         for (const auto& [fun, trimmed] : ovlTrimmed)
         {
             trimmedNodes += closure[fun].writes.count();
             trimmedNodes -= trimmed.writes.count();
+        }
+        if (commonOn)
+        {
+            commonOf.assign(keyOffset, -1);
+            std::vector<std::pair<NodeID, const FunObjVar*>> order;
+            for (const auto& [fun, nodes] : funNodes)
+                if (!overlay(fun) && !nodes.empty())
+                    order.push_back({icfg->getFunEntryICFGNode(fun)->getId(), fun});
+            std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& [entry, fun] : order)
+            {
+                const auto index = static_cast<std::int32_t>(commonRows.size());
+                CommonRow row;
+                row.fun = fun;
+                row.root = roots.count(fun) != 0;
+                row.recursive = isRecursiveFun(fun);
+                for (const ICFGNode* node : funNodes.at(fun))
+                    if (node->getId() < keyOffset)
+                    {
+                        commonOf[node->getId()] = index;
+                        ++row.nodes;
+                    }
+                commonRows.push_back(row);
+            }
+            for (const auto& [call, targets] : callees)
+                for (const FunObjVar* callee : targets)
+                {
+                    const NodeID entry = icfg->getFunEntryICFGNode(callee)->getId();
+                    const std::int32_t g = entry < commonOf.size() ? commonOf[entry] : -1;
+                    if (g < 0)
+                        continue;
+                    const bool inside = preAnalysis->getPointerAnalysis()->inSameCallGraphSCC(call->getFun(), callee);
+                    ++(inside ? commonRows[g].sitesInside : commonRows[g].sitesOutside);
+                }
+            for (const auto& [fun, shared] : ovlShared)
+            {
+                std::vector<bool> seen(commonRows.size(), false);
+                for (NodeID key : shared)
+                    if (key < commonOf.size() && commonOf[key] >= 0 && !seen[commonOf[key]])
+                    {
+                        seen[commonOf[key]] = true;
+                        ++commonRows[commonOf[key]].fanIn;
+                    }
+            }
         }
     }
 
@@ -3752,6 +3833,47 @@ void AbstractInterpretation::preparePreSchedule()
                                 const std::vector<Sets>& all, Sets* whole)
     {
         const std::uint32_t n = static_cast<std::uint32_t>(comps.size());
+        if (!commonRows.empty())
+        {
+            // Per shared function: components of this list that write (read) its nodes. Writers of one function in
+            // one list are ordered among themselves (write-after-write), so writers - 1 is a lower bound of the
+            // chain they force.
+            std::vector<std::uint32_t> writers(commonRows.size(), 0), readers(commonRows.size(), 0);
+            std::vector<std::int32_t> touched;
+            std::vector<std::uint32_t> stamp(commonRows.size(), UINT32_MAX), rstamp(commonRows.size(), UINT32_MAX);
+            for (std::uint32_t j = 0; j < n; ++j)
+            {
+                for (NodeID key : all[j].writes)
+                {
+                    const std::int32_t g = key < commonOf.size() ? commonOf[key] : -1;
+                    if (g < 0 || stamp[g] == j)
+                        continue;
+                    stamp[g] = j;
+                    if (writers[g]++ == 0 && readers[g] == 0)
+                        touched.push_back(g);
+                }
+                for (NodeID key : all[j].reads)
+                {
+                    const std::int32_t g = key < commonOf.size() ? commonOf[key] : -1;
+                    if (g < 0 || rstamp[g] == j)
+                        continue;
+                    rstamp[g] = j;
+                    if (readers[g]++ == 0 && writers[g] == 0)
+                        touched.push_back(g);
+                }
+            }
+            for (std::int32_t g : touched)
+            {
+                CommonRow& row = commonRows[g];
+                row.writerComps += writers[g];
+                row.readerComps += readers[g];
+                if (writers[g] >= 2)
+                {
+                    ++row.lists2;
+                    row.serial += writers[g] - 1;
+                }
+            }
+        }
         PreList& list = preLists_[owner];
         list.comps = comps;
         list.dag.n = n;
@@ -4072,6 +4194,26 @@ void AbstractInterpretation::preparePreSchedule()
                  (unsigned long long)lists, (unsigned long long)components,
                  (unsigned long long)edges, (unsigned long long)depth, seconds,
                  ovlTrimmed.size(), (unsigned long long)trimmedNodes);
+    if (!commonRows.empty())
+    {
+        std::vector<const CommonRow*> rows;
+        for (const CommonRow& row : commonRows)
+            if (row.writerComps || row.readerComps || row.fanIn)
+                rows.push_back(&row);
+        std::sort(rows.begin(), rows.end(), [](const CommonRow* a, const CommonRow* b)
+        {
+            return a->serial != b->serial ? a->serial > b->serial : a->fun->getId() < b->fun->getId();
+        });
+        std::fprintf(stderr, "AE_PRE_COMMON shared_funs=%zu touched=%zu\n", commonRows.size(), rows.size());
+        for (const CommonRow* row : rows)
+            std::fprintf(stderr, "AE_PRE_COMMON fun=%s root=%d recursive=%d nodes=%llu sites_out=%llu sites_in=%llu "
+                         "fan_in=%llu writer_comps=%llu reader_comps=%llu lists_2plus=%llu serial=%llu\n",
+                         row->fun->getName().c_str(), row->root ? 1 : 0, row->recursive ? 1 : 0,
+                         (unsigned long long)row->nodes, (unsigned long long)row->sitesOutside,
+                         (unsigned long long)row->sitesInside, (unsigned long long)row->fanIn,
+                         (unsigned long long)row->writerComps, (unsigned long long)row->readerComps,
+                         (unsigned long long)row->lists2, (unsigned long long)row->serial);
+    }
 }
 
 std::string AbstractInterpretation::preVarName(NodeID id) const

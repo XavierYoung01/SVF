@@ -1752,11 +1752,82 @@ static void componentNodes(const ICFGWTOComp* comp, std::vector<const ICFGNode*>
  * so the traversal order is exactly the WTO order — each node is
  * visited once, and cycles are handled as whole components.
  */
+namespace
+{
+// AE_PRE_COMMON (diagnostic, one thread; D-073 table b): inclusive wall time of the activations of each function
+// that has no per-activation frame (roots, recursive functions), outermost activation per function only.
+struct CommonTimes
+{
+    std::mutex mutex;
+    std::map<std::string, std::pair<double, std::uint64_t>> byFun;
+    ~CommonTimes()
+    {
+        std::vector<std::pair<std::string, std::pair<double, std::uint64_t>>> rows(byFun.begin(), byFun.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+        for (const auto& [name, value] : rows)
+            std::fprintf(stderr, "AE_PRE_COMMON_TIME fun=%s seconds=%.3f activations=%llu\n", name.c_str(),
+                         value.first, (unsigned long long)value.second);
+    }
+};
+CommonTimes& commonTimes()
+{
+    static CommonTimes times;
+    return times;
+}
+// Outermost only: a frame-less activation nested in another (same recursive cycle or not) is not counted again.
+thread_local unsigned commonOutermost = 0;
+struct CommonTimer
+{
+    const FunObjVar* fun = nullptr;
+    std::chrono::steady_clock::time_point start;
+    explicit CommonTimer(const FunObjVar* f, bool shared)
+    {
+        static const bool on = std::getenv("AE_PRE_COMMON") != nullptr;
+        if (!on || !shared || commonOutermost++ > 0)
+        {
+            if (on && shared)
+                fun = nullptr;
+            return;
+        }
+        fun = f;
+        start = std::chrono::steady_clock::now();
+    }
+    ~CommonTimer()
+    {
+        static const bool on = std::getenv("AE_PRE_COMMON") != nullptr;
+        if (!on)
+            return;
+        if (!fun)
+            return;
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::lock_guard<std::mutex> guard(commonTimes().mutex);
+        auto& row = commonTimes().byFun[fun->getName()];
+        row.first += seconds;
+        ++row.second;
+    }
+};
+struct CommonDepth
+{
+    const FunObjVar* fun;
+    bool counted;
+    CommonDepth(const FunObjVar* f, bool c) : fun(f), counted(c) {}
+    ~CommonDepth()
+    {
+        if (counted)
+            --commonOutermost;
+    }
+};
+} // namespace
+
 void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const CallICFGNode* caller)
 {
     callContext().push_back(caller);
     OvlAt ovlAt(nullptr);
     const FunObjVar* fun = funEntry->getFun();
+    static const bool commonOn = std::getenv("AE_PRE_COMMON") != nullptr;
+    const bool commonShared = commonOn && caller && !ovlCallee(fun);
+    CommonTimer commonTimer(fun, commonShared);
+    CommonDepth commonDepthScope(fun, commonShared);
     if (std::FILE* trace = detTrace())
     {
         std::lock_guard<std::mutex> lock(detTraceMutex);
