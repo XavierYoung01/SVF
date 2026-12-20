@@ -149,7 +149,7 @@ public:
     /// Avoid adding duplicated mus
     inline bool operator < (const MSSAMU & rhs) const
     {
-        return mr > rhs.getMR();
+        return mr->getMRID() > rhs.getMR()->getMRID();
     }
     /// Print MU
     virtual void dump()
@@ -380,7 +380,7 @@ public:
     /// Avoid adding duplicated chis and phis
     inline bool operator < (const MSSADEF & rhs) const
     {
-        return mr > rhs.getMR();
+        return mr->getMRID() > rhs.getMR()->getMRID();
     }
 
     /// Print MSSADef

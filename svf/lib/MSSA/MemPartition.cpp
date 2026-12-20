@@ -33,6 +33,7 @@
  */
 
 #include "MSSA/MemPartition.h"
+#include "Util/IdOrder.h"
 
 using namespace SVF;
 
@@ -41,13 +42,12 @@ using namespace SVF;
  */
 void DistinctMRG::partitionMRs()
 {
-    for(FunToPointsTosMap::iterator it = getFunToPointsToList().begin(), eit = getFunToPointsToList().end();
-            it!=eit; ++it)
+    for (const auto& it : byKeyId(getFunToPointsToList()))  // id order: MR ids follow creation (DET.md §3)
     {
         const FunObjVar* fun = it->first;
         /// Collect all points-to target in a function scope.
         NodeBS mergePts;
-        for(PointsToList::iterator cit = it->second.begin(), ecit = it->second.end(); cit!=ecit; ++cit)
+        for(PointsToList::const_iterator cit = it->second.begin(), ecit = it->second.end(); cit!=ecit; ++cit)
         {
             const NodeBS& pts = *cit;
             mergePts |= pts;
@@ -121,12 +121,11 @@ void DistinctMRG::getMRsForCallSiteRef(MRSet& aliasMRs, const NodeBS& cpts, cons
 
 void IntraDisjointMRG::partitionMRs()
 {
-    for(FunToPointsTosMap::iterator it = getFunToPointsToList().begin(),
-            eit = getFunToPointsToList().end(); it!=eit; ++it)
+    for (const auto& it : byKeyId(getFunToPointsToList()))  // id order: MR ids follow creation (DET.md §3)
     {
         const FunObjVar* fun = it->first;
 
-        for(PointsToList::iterator cit = it->second.begin(), ecit = it->second.end();
+        for(PointsToList::const_iterator cit = it->second.begin(), ecit = it->second.end();
                 cit!=ecit; ++cit)
         {
             const NodeBS& cpts = *cit;
@@ -269,10 +268,9 @@ void IntraDisjointMRG::getMRsForCallSiteRef(MRSet& aliasMRs, const NodeBS& cpts,
 void InterDisjointMRG::partitionMRs()
 {
     /// Generate disjoint cpts.
-    for(FunToPointsTosMap::iterator it = getFunToPointsToList().begin(),
-            eit = getFunToPointsToList().end(); it!=eit; ++it)
+    for (const auto& it : byKeyId(getFunToPointsToList()))  // id order: MR ids follow creation (DET.md §3)
     {
-        for(PointsToList::iterator cit = it->second.begin(), ecit = it->second.end();
+        for(PointsToList::const_iterator cit = it->second.begin(), ecit = it->second.end();
                 cit!=ecit; ++cit)
         {
             const NodeBS& cpts = *cit;
@@ -282,12 +280,11 @@ void InterDisjointMRG::partitionMRs()
     }
 
     /// Create memory regions.
-    for(FunToPointsTosMap::iterator it = getFunToPointsToList().begin(),
-            eit = getFunToPointsToList().end(); it!=eit; ++it)
+    for (const auto& it : byKeyId(getFunToPointsToList()))  // id order: MR ids follow creation (DET.md §3)
     {
         const FunObjVar* fun = it->first;
 
-        for(PointsToList::iterator cit = it->second.begin(), ecit = it->second.end();
+        for(PointsToList::const_iterator cit = it->second.begin(), ecit = it->second.end();
                 cit!=ecit; ++cit)
         {
             const NodeBS& cpts = *cit;
