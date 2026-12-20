@@ -7,6 +7,7 @@
 #include "MemoryModel/PointerAnalysis.h"
 
 #include <algorithm>
+#include <chrono>
 #include <deque>
 
 using namespace SVF;
@@ -238,6 +239,7 @@ SparseObjGraph::SparseObjGraph(MetaRoutes, ICFG& graph, PointerAnalysis& pointer
     // The meta graph (-ae-dep-order item 3, Boss #6497/#6503): lifetime and size are their own SSA variables, so
     // their defs and uses split only these routes, never the content routes. Built from points-to alone.
     depRouteCounts = DepRouteCounts();
+    const auto buildStart = std::chrono::steady_clock::now();
     const NodeBS lifetimeSizeBases = depLifetimeSizeBases(pag, pta);
     Map<NodeID, Set<const ICFGNode*>> eventsByBase;
     Map<const FunObjVar*, NodeBS> localMod, localRef;
@@ -412,7 +414,9 @@ SparseObjGraph::SparseObjGraph(MetaRoutes, ICFG& graph, PointerAnalysis& pointer
         SVFUtil::errs() << "AE_DEP_EVENTS e1=" << depRouteCounts.e1 << " e2=" << depRouteCounts.e2
                         << " e3=" << depRouteCounts.e3 << " e4=" << depRouteCounts.e4
                         << " mod_added=" << depRouteCounts.modAdded << " ref_added=" << depRouteCounts.refAdded
-                        << " meta_nodes=" << getTotalNodeNum() << " meta_edges=" << getTotalEdgeNum() << "\n";
+                        << " meta_nodes=" << getTotalNodeNum() << " meta_edges=" << getTotalEdgeNum()
+                        << " meta_build_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - buildStart).count() << "\n";
 }
 
 void SparseObjGraph::connectEvents(const Map<NodeID, Set<const ICFGNode*>>& eventsByBase)
