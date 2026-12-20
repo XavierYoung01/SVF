@@ -157,6 +157,8 @@ struct AccessFrame
 };
 thread_local std::vector<AccessFrame> accessStack;
 std::atomic<std::uint64_t> accessChecks{0}, accessUntasked{0}, accessBoundary{0}, accessMisses{0};
+// D-073 step A (Boss #6669): accesses an enclosing task's sets do not cover (a call task's, from inside its callee).
+std::atomic<std::uint64_t> accessEnclosingMisses{0};
 const ICFG* accessIcfg = nullptr;
 bool accessCount = false;
 } // namespace
@@ -209,19 +211,48 @@ void pre::accessSlow(std::size_t node, bool write, bool frame)
         return;
     }
     const AccessFrame& top = accessStack.back();
+    const auto funAt = [](std::size_t id) { return id < ovl::funOf.size() ? ovl::funOf[id] : -1; };
+    const NodeID id = static_cast<NodeID>(node);
+    const auto covers = [&](const AccessFrame& f)
+    {
+        return f.writes->testShared(id) || (!write && f.reads->testShared(id));
+    };
+    // Enclosing tasks (a call task and the tasks around it in the caller's lists) must cover what the tasks nested
+    // in them touch outside the activations they start: every shared slot, and the slots of their own function's
+    // activation. A node of an overlay function belongs to its activation even in a table without frames.
+    // Their DAGs order the access only through their own sets.
+    const bool privateSlot = frame || funAt(node) >= 0;
+    for (std::size_t level = 0; level + 1 < accessStack.size(); ++level)
+    {
+        const AccessFrame& outer = accessStack[level];
+        if (privateSlot && funAt(node) != funAt(outer.rep))
+            continue;
+        if (covers(outer))
+            continue;
+        const std::uint64_t miss = accessEnclosingMisses.fetch_add(1, std::memory_order_relaxed);
+        if (accessCount && miss >= 50)
+            continue;
+        const ICFGNode* n = accessIcfg ? accessIcfg->getICFGNode(id) : nullptr;
+        const ICFGNode* t = accessIcfg ? accessIcfg->getICFGNode(static_cast<NodeID>(outer.rep)) : nullptr;
+        std::fprintf(stderr, "AE_PRE_ACCESS_MISS_ENCLOSING %s of node %zu%s outside the sets of enclosing task %zu "
+                     "(level %zu of %zu)\n  node: %s\n  task: %s\n", write ? "write" : "read", node,
+                     frame ? " (frame)" : "", outer.rep, level, accessStack.size(),
+                     n ? (std::string(n->getFun() ? n->getFun()->getName() : "-") + ": " + n->toString().substr(0, 140)).c_str() : "?",
+                     t ? (std::string(t->getFun() ? t->getFun()->getName() : "-") + ": " + t->toString().substr(0, 140)).c_str() : "?");
+        if (!accessCount)
+            std::abort();
+    }
     if (frame)
     {
         // A slot of an activation frame touched by a task of another function: the call's own handling before and
         // after the callee's list runs, which the activation owns alone (AE_OVL_STRICT checks the lookup).
-        const auto funAt = [](std::size_t id) { return id < ovl::funOf.size() ? ovl::funOf[id] : -1; };
         if (funAt(node) != funAt(top.rep))
         {
             accessBoundary.fetch_add(1, std::memory_order_relaxed);
             return;
         }
     }
-    const NodeID id = static_cast<NodeID>(node);
-    if (top.writes->testShared(id) || (!write && top.reads->testShared(id)))
+    if (covers(top))
         return;
     const std::uint64_t miss = accessMisses.fetch_add(1, std::memory_order_relaxed);
     if (accessCount && miss >= 50)
@@ -2692,9 +2723,10 @@ void AbstractInterpretation::preReportKeys()
                      (unsigned long long)keyChecks.load(), (unsigned long long)missAdd.load(),
                      (unsigned long long)missRead.load(), (unsigned long long)missAll.load());
     if (pre::accessOn)
-        std::fprintf(stderr, "AE_PRE_ACCESS checks=%llu untasked=%llu boundary=%llu misses=%llu\n",
+        std::fprintf(stderr, "AE_PRE_ACCESS checks=%llu untasked=%llu boundary=%llu misses=%llu enclosing_misses=%llu\n",
                      (unsigned long long)accessChecks.load(), (unsigned long long)accessUntasked.load(),
-                     (unsigned long long)accessBoundary.load(), (unsigned long long)accessMisses.load());
+                     (unsigned long long)accessBoundary.load(), (unsigned long long)accessMisses.load(),
+                     (unsigned long long)accessEnclosingMisses.load());
     std::fprintf(stderr, "AE_PRE_SCATTER outside_unchanged=%llu outside_changed=%llu\n",
                  (unsigned long long)scatterSkipped.load(),
                  (unsigned long long)scatterOutsideChanges.load());
@@ -3063,12 +3095,14 @@ void AbstractInterpretation::preparePreSchedule()
         // An overlay function's trimmed sets: the union of the local sets (overlay entries without call-site reads)
         // of every function it reaches through `callees`, itself included, minus the nodes of the overlay functions
         // among them. localSets adds one function's part of both unions.
-        const auto localSets = [&](const FunObjVar* f, Sets& sets, NodeBS& inside)
+        const auto localSets = [&](const FunObjVar* f, Sets& sets, NodeBS& inside, NodeBS& shared)
         {
             for (const ICFGNode* node : funNodes.at(f))
             {
                 if (overlay(f))
                     inside.set(node->getId());
+                else
+                    shared.set(node->getId());
                 const auto c = entrySets.find(node);
                 const Sets& own = c != entrySets.end() ? c->second : nodeSets[node];
                 sets.reads |= own.reads;
@@ -3077,7 +3111,7 @@ void AbstractInterpretation::preparePreSchedule()
             }
         };
         // Reference: one walk per overlay function over the functions it reaches (quadratic in program size).
-        const auto trimByWalk = [&](Map<const FunObjVar*, Sets>& out)
+        const auto trimByWalk = [&](Map<const FunObjVar*, Sets>& out, Map<const FunObjVar*, NodeBS>& sharedOut)
         {
             for (const auto& [fun, nodes] : funNodes)
             {
@@ -3086,6 +3120,7 @@ void AbstractInterpretation::preparePreSchedule()
                 Set<const FunObjVar*> seen{fun};
                 std::vector<const FunObjVar*> work{fun};
                 NodeBS inside;
+                NodeBS& shared = sharedOut[fun];
                 Sets& trimmed = out[fun];
                 while (!work.empty())
                 {
@@ -3094,7 +3129,7 @@ void AbstractInterpretation::preparePreSchedule()
                     const auto fn = funNodes.find(f);
                     if (fn == funNodes.end())
                         continue;
-                    localSets(f, trimmed, inside);
+                    localSets(f, trimmed, inside, shared);
                     for (const ICFGNode* node : fn->second)
                         if (const auto t = callees.find(node); t != callees.end())
                             for (const FunObjVar* callee : t->second)
@@ -3111,7 +3146,7 @@ void AbstractInterpretation::preparePreSchedule()
         // which Tarjan finishes first. Callees without nodes contribute nothing, as in the walk. Same sets by
         // construction; AE_PRE_TRIM_CHECK=1 compares them with the walk's and aborts on any difference, and
         // AE_PRE_TRIM_OLD=1 uses the walk.
-        const auto trimBySccs = [&](Map<const FunObjVar*, Sets>& out)
+        const auto trimBySccs = [&](Map<const FunObjVar*, Sets>& out, Map<const FunObjVar*, NodeBS>& sharedOut)
         {
             std::unordered_map<const FunObjVar*, std::vector<const FunObjVar*>> succ;
             for (const auto& [fun, nodes] : funNodes)
@@ -3127,6 +3162,7 @@ void AbstractInterpretation::preparePreSchedule()
             {
                 Sets sets;
                 NodeBS inside;
+                NodeBS shared; // nodes of the roots and recursive functions the component reaches
             };
             std::vector<Component> comps;
             std::unordered_map<const FunObjVar*, std::size_t> compOf;
@@ -3189,7 +3225,7 @@ void AbstractInterpretation::preparePreSchedule()
                     Component comp;
                     for (const FunObjVar* m : members)
                     {
-                        localSets(m, comp.sets, comp.inside);
+                        localSets(m, comp.sets, comp.inside, comp.shared);
                         for (const FunObjVar* callee : succ.at(m))
                         {
                             const std::size_t other = compOf.at(callee);
@@ -3199,6 +3235,7 @@ void AbstractInterpretation::preparePreSchedule()
                             comp.sets.writes |= comps[other].sets.writes;
                             comp.sets.adds |= comps[other].sets.adds;
                             comp.inside |= comps[other].inside;
+                            comp.shared |= comps[other].shared;
                         }
                     }
                     comps.push_back(std::move(comp));
@@ -3209,6 +3246,7 @@ void AbstractInterpretation::preparePreSchedule()
                 if (!overlay(fun))
                     continue;
                 const Component& comp = comps[compOf.at(fun)];
+                sharedOut[fun] = comp.shared;
                 Sets& trimmed = out[fun];
                 trimmed = comp.sets;
                 trimmed.reads.intersectWithComplement(comp.inside);
@@ -3217,17 +3255,19 @@ void AbstractInterpretation::preparePreSchedule()
         };
         static const bool trimOld = std::getenv("AE_PRE_TRIM_OLD") != nullptr;
         static const bool trimCheck = std::getenv("AE_PRE_TRIM_CHECK") != nullptr;
+        Map<const FunObjVar*, NodeBS> ovlShared;
         if (trimOld)
-            trimByWalk(ovlTrimmed);
+            trimByWalk(ovlTrimmed, ovlShared);
         else
-            trimBySccs(ovlTrimmed);
+            trimBySccs(ovlTrimmed, ovlShared);
         if (trimCheck)
         {
             Map<const FunObjVar*, Sets> other;
+            Map<const FunObjVar*, NodeBS> otherShared;
             if (trimOld)
-                trimBySccs(other);
+                trimBySccs(other, otherShared);
             else
-                trimByWalk(other);
+                trimByWalk(other, otherShared);
             std::size_t differ = 0;
             for (const auto& [fun, sets] : ovlTrimmed)
             {
@@ -3242,6 +3282,48 @@ void AbstractInterpretation::preparePreSchedule()
                          other.size(), differ);
             if (differ || other.size() != ovlTrimmed.size())
                 std::abort();
+        }
+        // D-073 step A (Boss #6669): under -ae-dep-order a call to an overlay callee is ordered by SSA. The call
+        // node's own sets already hold its memory-SSA mu on both graphs (content and meta route inputs), the actual
+        // parameters' defs, the return site and the CD parents; preEntrySiteReads adds the activating site's entry
+        // reads. Of the callee's trimmed closure only the shared-slot part stays (nodes of the roots and recursive
+        // functions it reaches, until step B gives them per-context frames) and the field-set keys; the closure's
+        // reads and writes of every other node (caller chain) are dropped; the global node stays. AE_PRE_CALL_SSA=0 keeps them.
+        static const bool callSsa = []
+        {
+            const char* e = std::getenv("AE_PRE_CALL_SSA");
+            return !e || std::string(e) != "0";
+        }();
+        if (RelationalOptions::DepOrder() && callSsa)
+        {
+            std::uint64_t droppedReads = 0, droppedWrites = 0, droppedOverlay = 0, droppedOther = 0;
+            const auto keep = [&](NodeBS& keys, const NodeBS& shared, bool write)
+            {
+                NodeBS kept;
+                for (NodeID key : keys)
+                {
+                    if (key >= keyOffset || shared.test(key) || key == icfg->getGlobalICFGNode()->getId())
+                    {
+                        kept.set(key);
+                        continue;
+                    }
+                    ++(write ? droppedWrites : droppedReads);
+                    const ICFGNode* n = icfg->getICFGNode(key);
+                    const FunObjVar* f = n ? n->getFun() : nullptr;
+                    ++(f && overlay(f) ? droppedOverlay : droppedOther);
+                }
+                keys = std::move(kept);
+            };
+            for (auto& [fun, trimmed] : ovlTrimmed)
+            {
+                const NodeBS& shared = ovlShared[fun];
+                keep(trimmed.reads, shared, false);
+                keep(trimmed.writes, shared, true);
+            }
+            std::fprintf(stderr, "AE_PRE_CALL_SSA funs=%zu dropped_reads=%llu dropped_writes=%llu overlay_nodes=%llu "
+                         "other_nodes=%llu\n", ovlTrimmed.size(), (unsigned long long)droppedReads,
+                         (unsigned long long)droppedWrites, (unsigned long long)droppedOverlay,
+                         (unsigned long long)droppedOther);
         }
         for (const auto& [fun, trimmed] : ovlTrimmed)
         {
