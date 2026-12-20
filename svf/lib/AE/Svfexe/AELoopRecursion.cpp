@@ -154,9 +154,14 @@ bool AbstractInterpretation::skipRecursiveCall(const CallICFGNode* callNode)
 /// mode-dependent for recursion
 bool AbstractInterpretation::shouldApplyNarrowing(const FunObjVar* fun)
 {
-    // Non-recursive functions (regular loops): always apply narrowing
+    // Non-recursive functions (regular loops): always apply narrowing. D-074 (owner, #6733): narrowing stays at the
+    // dependence-SCC heads; AE_D074_NARROW=0 switches it off there.
     if (!isRecursiveFun(fun))
-        return true;
+    {
+        static const bool off = RelationalOptions::DepOrder() && std::getenv("AE_D074_NARROW") &&
+                                std::string(std::getenv("AE_D074_NARROW")) == "0";
+        return !off;
+    }
 
     // Recursive functions: WIDEN_NARROW applies narrowing, WIDEN_ONLY does not
     // TOP mode exits early in handleLoopOrRecursion, so should not reach here
@@ -582,6 +587,29 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         return states;
     };
     std::unique_ptr<SVF::AbstractDomain> previous;
+    const bool dependenceCycle = d074Cycles_.count(cycle) != 0;
+    const auto runBody = [&]()
+    {
+        if (pre::inPhase())
+        {
+            const PreList& list = preList(cycle);
+            const ComponentContext base = callContext();
+            const ActTask actTask = actTaskCapture();
+            pre::run(list.dag, [&](std::uint32_t index)
+            {
+                ActTaskScope task(actTask);
+                ContextScope scope(base);
+                KeyScope keys(list.keyReads[index], list.keyAdds[index]);
+                AccessScope access(list, index);
+                pre::KindScope kindScope(SVFUtil::isa<ICFGCycleWTO>(list.comps[index]) ? 2 :
+                                         SVFUtil::isa<CallICFGNode>(SVFUtil::cast<ICFGSingletonWTO>(list.comps[index])->getICFGNode()) ? 1 : 0);
+                handleWTOComponent(list.comps[index], caller);
+            });
+        }
+        else
+            for (const ICFGWTOComp* comp : cycle->getWTOComponents())
+                handleWTOComponent(comp, caller);
+    };
     u32_t iterations = 0;
     struct ProfileRun
     {
@@ -615,6 +643,15 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             dug::visit(cycle_head->getId());
         if (mergeStatesFromPredecessors(cycle_head))
             handleICFGNode(cycle_head);
+        // D-074: a dependence-graph cycle runs before its head is reached (its inputs gate it, D3). The body is
+        // acyclic once the head's in-edges are cut, so a pass after which the head is still unreached is stable.
+        if (dependenceCycle && !hasAbsState(cycle_head))
+        {
+            if (iteration > 0)
+                break;
+            runBody();
+            continue;
+        }
 
         // AE_READ_CHECK: the iteration's snapshots and comparisons read for
         // the head (ReadCheck.h); the body's transfers below read for their nodes.
@@ -867,24 +904,6 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             nestedStart = nestedStates();
         }
         passEnd.reset();
-        if (pre::inPhase())
-        {
-            const PreList& list = preList(cycle);
-            const ComponentContext base = callContext();
-            const ActTask actTask = actTaskCapture();
-            pre::run(list.dag, [&](std::uint32_t index)
-            {
-                ActTaskScope task(actTask);
-                ContextScope scope(base);
-                KeyScope keys(list.keyReads[index], list.keyAdds[index]);
-                AccessScope access(list, index);
-            pre::KindScope kindScope(SVFUtil::isa<ICFGCycleWTO>(list.comps[index]) ? 2 :
-                                     SVFUtil::isa<CallICFGNode>(SVFUtil::cast<ICFGSingletonWTO>(list.comps[index])->getICFGNode()) ? 1 : 0);
-                handleWTOComponent(list.comps[index], caller);
-            });
-        }
-        else
-            for (const ICFGWTOComp* comp : cycle->getWTOComponents())
-                handleWTOComponent(comp, caller);
+        runBody();
     }
 }

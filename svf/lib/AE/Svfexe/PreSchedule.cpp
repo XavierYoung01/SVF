@@ -4953,3 +4953,237 @@ void AbstractInterpretation::preDugReport()
     for (std::size_t i = 0; i < largestSccs.size() && i < 8; ++i)
         std::fprintf(stderr, "AE_PRE_DUG scc size=%.0f %s\n", largestSccs[i].first, largestSccs[i].second.c_str());
 }
+
+// D-074 (-ae-dep-order): iterate by dependence-graph SCCs inside a function (Room #6718, DUG-SCC.md).
+namespace
+{
+/// A WTO whose components are given, not computed from the ICFG.
+class DependenceWTO final : public ICFGWTO
+{
+public:
+    DependenceWTO(const ICFGNode* entry, Set<const FunObjVar*> scc) : ICFGWTO(entry, std::move(scc)) {}
+    const ICFGWTOComp* own(const ICFGWTOComp* comp)
+    {
+        _allComponents.insert(comp);
+        if (const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
+            headRefToCycle[cycle->head()->getICFGNode()] = cycle;
+        return comp;
+    }
+    void top(const ICFGWTOComp* comp)
+    {
+        _components.push_back(comp);
+    }
+};
+} // namespace
+
+namespace
+{
+bool d074VisitsOn()
+{
+    static const bool on = std::getenv("AE_D074_VISITS") != nullptr;
+    return on;
+}
+std::vector<std::atomic<std::uint32_t>>& d074Visits()
+{
+    static std::vector<std::atomic<std::uint32_t>> visits;
+    return visits;
+}
+} // namespace
+
+void AbstractInterpretation::d074Visit(const ICFGNode* node)
+{
+    if (!d074VisitsOn() || node->getId() >= d074Visits().size())
+        return;
+    d074Visits()[node->getId()].fetch_add(1, std::memory_order_relaxed);
+}
+
+void AbstractInterpretation::d074Report()
+{
+    if (!d074VisitsOn())
+        return;
+    for (const auto& [id, node] : *icfg)
+        if (id < d074Visits().size() && node->getFun() && d074Funs_.count(node->getFun()) && !node->getSVFStmts().empty())
+            SVFUtil::errs() << "AE_D074_VISITS fun=" << node->getFun()->getName() << " node=" << id
+                            << " visits=" << d074Visits()[id].load() << " " << node->getSourceLoc() << " "
+                            << (*node->getSVFStmts().begin())->toString().substr(0, 60) << '\n';
+}
+
+void AbstractInterpretation::d074Rebuild()
+{
+    if (!RelationalOptions::DepOrder())
+        return;
+    if (const char* on = std::getenv("AE_D074"); on && std::string(on) == "0")
+        return;
+    const auto start = std::chrono::steady_clock::now();
+    const std::size_t n = icfg->getTotalNodeNum() + 1;
+    if (d074VisitsOn())
+        d074Visits() = std::vector<std::atomic<std::uint32_t>>(n);
+    std::vector<std::vector<std::uint32_t>> in(n);
+    std::vector<char> self(n, 0), inOldCycle(n, 0), member(n, 0);
+    std::vector<std::int32_t> compOf(n, -1);
+    std::size_t funs = 0, nodesTotal = 0, oldCycleNodes = 0, sccNodes = 0, cycles = 0, selfLoops = 0, depthMax = 0,
+                largest = 0, edges = 0;
+    // Deterministic order over functions (by entry id).
+    std::vector<std::pair<NodeID, const FunObjVar*>> order;
+    for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+        order.emplace_back(icfg->getFunEntryICFGNode(fun)->getId(), fun);
+    std::sort(order.begin(), order.end());
+    for (const auto& [entryId, fun] : order)
+    {
+        const ICFGWTO* old = preAnalysis->getFuncToWTO().at(fun);
+        bool recursive = false;
+        for (const FunObjVar* member : old->scc)
+            recursive |= isRecursiveFun(member);
+        if (recursive || old->scc.size() != 1)
+            continue; // recursive call cycles iterate as today (D-074; D-075 extends this)
+        bool hasCycle = false;
+        std::vector<const ICFGNode*> nodes;
+        for (const ICFGWTOComp* comp : old->getWTOComponents())
+        {
+            if (const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
+            {
+                hasCycle = true;
+                std::vector<const ICFGNode*> inside;
+                collectNodes(cycle, inside);
+                for (const ICFGNode* node : inside)
+                    inOldCycle[node->getId()] = 1;
+                oldCycleNodes += inside.size();
+            }
+            collectNodes(comp, nodes);
+        }
+        if (!hasCycle)
+            continue;
+        ++funs;
+        nodesTotal += nodes.size();
+        std::vector<std::uint32_t> ids;
+        ids.reserve(nodes.size());
+        for (const ICFGNode* node : nodes)
+        {
+            ids.push_back(node->getId());
+            member[node->getId()] = 1;
+        }
+        std::sort(ids.begin(), ids.end());
+        // The graph: every read preNodeSets declares (the sets the access check verifies), between this function's
+        // nodes. A call's read of its return site is the storage its copy joins into, not a dependence (the return
+        // site reads the call).
+        for (std::uint32_t id : ids)
+        {
+            const ICFGNode* node = icfg->getICFGNode(id);
+            NodeBS reads, writes;
+            preNodeSets(node, reads, writes);
+            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+            const NodeID ret = call ? call->getRetICFGNode()->getId() : NodeID(-1);
+            std::vector<std::uint32_t>& preds = in[id];
+            preds.clear();
+            for (NodeID u : reads)
+                if (u != id && u < n && member[u] && u != ret)
+                    preds.push_back(u);
+            edges += preds.size();
+            self[id] = inOldCycle[id] && preSelfDependent(node);
+        }
+        // Recursive decomposition (Sparrow's get_order): an SCC of two or more nodes, or a self-dependent node,
+        // becomes a cycle; its head is the member with the most in-edges from inside, ties by smallest id; the
+        // rest is decomposed again with the head's in-edges cut. Tarjan returns sources first (pred -> node).
+        auto* wto = new DependenceWTO(icfg->getFunEntryICFGNode(fun), old->scc);
+        std::function<const ICFGWTOComp*(const std::vector<std::uint32_t>&, std::size_t)> make =
+            [&](const std::vector<std::uint32_t>& comp, std::size_t level) -> const ICFGWTOComp*
+        {
+            if (comp.size() == 1 && !self[comp[0]])
+                return wto->own(new ICFGSingletonWTO(icfg->getICFGNode(comp[0])));
+            depthMax = std::max(depthMax, level + 1);
+            ++cycles;
+            if (comp.size() == 1)
+                ++selfLoops;
+            std::vector<std::uint32_t> sorted = comp;
+            std::sort(sorted.begin(), sorted.end());
+            std::unordered_set<std::uint32_t> set(sorted.begin(), sorted.end());
+            std::uint32_t head = sorted[0];
+            std::size_t best = 0;
+            for (std::uint32_t v : sorted)
+            {
+                std::size_t k = 0;
+                for (std::uint32_t u : in[v])
+                    k += set.count(u);
+                if (k > best)
+                {
+                    best = k;
+                    head = v;
+                }
+            }
+            std::vector<std::uint32_t> rest;
+            for (std::uint32_t v : sorted)
+                if (v != head)
+                    rest.push_back(v);
+            std::list<const ICFGWTOComp*> body;
+            for (const auto& sub : dug::sccs(rest, in, compOf))
+                body.push_back(make(sub, level + 1));
+            Set<const ValVar*> defined;
+            const ICFGNode* headNode = icfg->getICFGNode(head);
+            for (const SVFStmt* stmt : headNode->getSVFStmts())
+            {
+                const ValVar* lhs = nullptr;
+                if (const auto* a = SVFUtil::dyn_cast<AssignStmt>(stmt))
+                    lhs = SVFUtil::dyn_cast<ValVar>(a->getLHSVar());
+                else if (const auto* m = SVFUtil::dyn_cast<MultiOpndStmt>(stmt))
+                    lhs = m->getRes();
+                if (lhs)
+                    defined.insert(lhs);
+            }
+            const auto* cycle = new ICFGCycleWTO(SVFUtil::cast<ICFGSingletonWTO>(wto->own(new ICFGSingletonWTO(headNode))),
+                                                 std::move(body));
+            preAnalysis->setCycleValVars(cycle, std::move(defined));
+            d074Cycles_.insert(cycle);
+            return wto->own(cycle);
+        };
+        for (const auto& comp : dug::sccs(ids, in, compOf))
+        {
+            if (comp.size() > 1 || self[comp[0]])
+            {
+                sccNodes += comp.size();
+                largest = std::max(largest, comp.size());
+            }
+            wto->top(make(comp, 0));
+        }
+        if (wto->getWTOComponents().empty() ||
+                !SVFUtil::isa<ICFGSingletonWTO>(wto->getWTOComponents().front()) ||
+                SVFUtil::cast<ICFGSingletonWTO>(wto->getWTOComponents().front())->getICFGNode() !=
+                icfg->getFunEntryICFGNode(fun))
+        {
+            SVFUtil::errs() << "AE_D074: the dependence order of " << fun->getName()
+                            << " does not start at its entry\n";
+            std::abort();
+        }
+        if (std::getenv("AE_D074_DUMP"))
+        {
+            std::function<void(const ICFGWTOComp*, int)> dump = [&](const ICFGWTOComp* comp, int level)
+            {
+                const auto line = [&](const ICFGNode* node, const char* tag)
+                {
+                    std::string preds;
+                    for (std::uint32_t u : in[node->getId()])
+                        preds += " " + std::to_string(u);
+                    SVFUtil::errs() << "AE_D074_DUMP " << std::string(2 * level, ' ') << tag << node->getId()
+                                    << " [" << preds << " ] " << node->toString().substr(0, 90) << '\n';
+                };
+                if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
+                    return line(single->getICFGNode(), "");
+                const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(comp);
+                line(cycle->head()->getICFGNode(), "HEAD ");
+                for (const ICFGWTOComp* child : cycle->getWTOComponents())
+                    dump(child, level + 1);
+            };
+            SVFUtil::errs() << "AE_D074_DUMP fun " << fun->getName() << '\n';
+            for (const ICFGWTOComp* comp : wto->getWTOComponents())
+                dump(comp, 0);
+        }
+        preAnalysis->replaceWTO(fun, wto);
+        d074Funs_.insert(fun);
+        for (std::uint32_t id : ids)
+            member[id] = 0;
+    }
+    d074Refresh();
+    SVFUtil::errs() << "AE_D074 funs=" << funs << " nodes=" << nodesTotal << " old_cycle_nodes=" << oldCycleNodes
+                    << " scc_nodes=" << sccNodes << " cycles=" << cycles << " self_loops=" << selfLoops
+                    << " largest=" << largest << " depth_max=" << depthMax << " edges=" << edges << " seconds="
+                    << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << '\n';
+}

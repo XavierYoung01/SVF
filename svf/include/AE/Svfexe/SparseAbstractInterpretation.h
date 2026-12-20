@@ -87,6 +87,8 @@ protected:
     void updateFlowState(const ICFGNode*, State state);
     void collectComponentScalarInputs(const ICFGNode*, State&, const ICFGNode* readAt = nullptr) override;
     void scatterCycleValues(const State&, const ICFGNode*);
+    bool preSelfDependent(const ICFGNode* node) const override;
+    void d074Refresh() override;
     /// AE_READ_CHECK: report a read of var that the node's NodeScalarReads
     /// list (the memo key's source) lacks.
     void readCheck(const ValVar* var, const ICFGNode* reader) const;
@@ -116,6 +118,7 @@ private:
     Map<const ICFGNode*, std::vector<const ValVar*>> cycleHeadValVars_;
     std::once_flag cycleHeadOnce_;
     const std::vector<const ValVar*>* cycleHeadValVars(const ICFGNode* node);
+    void fillCycleHeadValVars();
 };
 
 class FullSparseAbstractInterpretation : public SemiSparseAbstractInterpretation
@@ -150,6 +153,7 @@ protected:
     void preNodeSets(const ICFGNode* node, NodeBS& reads, NodeBS& writes) override;
     void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads) override;
     void routeBranchEdges(const ICFGNode* node, std::vector<const IntraCFGEdge*>& edges) const override;
+    bool preSelfDependent(const ICFGNode* node) const override;
     void preReserve(std::size_t slots) override
     {
         Base::preReserve(slots);

@@ -86,7 +86,21 @@ public:
         return it == cycleToValVars.end() ? Set<const ValVar*>() : it->second;
     }
 
+    /// D-074 (-ae-dep-order): replace a function's WTO by its dependence-graph decomposition. The old WTO is kept
+    /// alive until destruction (components may still be referenced by tables built before).
+    void replaceWTO(const FunObjVar* fun, const ICFGWTO* wto)
+    {
+        retired.push_back(funcToWTO[fun]);
+        funcToWTO[fun] = wto;
+    }
+    /// D-074: the values a dependence-graph cycle widens (its head's definitions).
+    void setCycleValVars(const ICFGCycleWTO* cycle, Set<const ValVar*> vars)
+    {
+        cycleToValVars[cycle] = std::move(vars);
+    }
+
 private:
+    std::vector<const ICFGWTO*> retired;
     ICFG* icfg;
     AndersenWaveDiff* pta;
     CallGraph* callGraph;

@@ -46,6 +46,8 @@ AEWTO::~AEWTO()
 {
     for (auto& [func, wto] : funcToWTO)
         delete wto;
+    for (const ICFGWTO* wto : retired)
+        delete wto;
 }
 
 void AEWTO::initWTO()

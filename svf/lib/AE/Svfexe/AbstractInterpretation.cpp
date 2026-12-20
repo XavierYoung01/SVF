@@ -898,6 +898,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     depPrepare();
     if (capOn() && capWrites_.empty())
         capPrepare();
+    d074Rebuild();
     if (pre::threads() > 0)
     {
         preparePreSchedule();
@@ -968,6 +969,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
                     << " alias_call_joins=" << externalAliasCallJoins_ << '\n';
     s1Report();
     preDugReport();
+    d074Report();
     reportUnroutedReads();
 }
 
@@ -1530,6 +1532,7 @@ bool AbstractInterpretation::recordBranchRefinement(
  */
 void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
 {
+    d074Visit(node);
     OvlAt ovlAt(node);
     struct TransferScope
     {
@@ -2704,7 +2707,7 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
         dug::Scope dugScope(cycle->head()->getICFGNode()->getId(), false);
         if (dug::on())
             dug::cycleRun(cycle->head()->getICFGNode()->getId());
-        if (inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
+        if (inputInstalled || d074Cycles_.count(cycle) || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
         {
             static const char* watch = std::getenv("AE_DET_WATCH");
             if (watch && detTrace())

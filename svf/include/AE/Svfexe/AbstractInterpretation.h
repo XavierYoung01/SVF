@@ -1217,6 +1217,26 @@ protected:
     bool preDugMode_ = false;
     void preDugBuild();
     void preDugReport();
+    /// D-074 (-ae-dep-order, AE_D074=0 turns it off): each non-recursive function with a loop gets a WTO built from
+    /// its dependence graph (the intra-function edges of preNodeSets): non-trivial SCCs become cycles, decomposed
+    /// recursively with a canonical head (most in-edges from inside, ties by smallest id); the head widens and
+    /// narrows its own definitions.
+    void d074Rebuild();
+    /// D-074: the node depends on its own previous value (a phi operand defined at the node, a route from itself).
+    virtual bool preSelfDependent(const ICFGNode*) const
+    {
+        return false;
+    }
+    /// D-074: tables derived from the WTOs, rebuilt after d074Rebuild.
+    virtual void d074Refresh() {}
+    /// D-074: the cycles d074Rebuild made. Such a cycle runs whatever its head's state (D3: an SCC is gated by its
+    /// inputs, not by its head); a pass that leaves its head unreached ends it.
+    Set<const ICFGCycleWTO*> d074Cycles_;
+    /// D-074: functions iterated by dependence-graph SCCs.
+    Set<const FunObjVar*> d074Funs_;
+    /// AE_D074_VISITS (diagnostic): how often each node of those functions is handled, printed at exit.
+    void d074Visit(const ICFGNode* node);
+    void d074Report();
     virtual void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads);
     /// Checks at node read the allocation size of every object with a
     /// non-constant size that a pointer operand may reach (Room #1763).

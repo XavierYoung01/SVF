@@ -339,26 +339,46 @@ SemiSparseAbstractInterpretation::propagatedState(const State& source) const
     return result;
 }
 
+void SemiSparseAbstractInterpretation::fillCycleHeadValVars()
+{
+    cycleHeadValVars_.clear();
+    std::vector<const ICFGWTOComp*> todo;
+    for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+        for (const ICFGWTOComp* comp : wto->getWTOComponents())
+            todo.push_back(comp);
+    while (!todo.empty())
+    {
+        const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(todo.back());
+        todo.pop_back();
+        if (!cycle)
+            continue;
+        const auto vars = preAnalysis->getCycleValVars(cycle);
+        cycleHeadValVars_[cycle->head()->getICFGNode()].assign(vars.begin(), vars.end());
+        for (const ICFGWTOComp* sub : cycle->getWTOComponents())
+            todo.push_back(sub);
+    }
+}
+
+void SemiSparseAbstractInterpretation::d074Refresh()
+{
+    std::call_once(cycleHeadOnce_, [] {});
+    fillCycleHeadValVars();
+}
+
+bool SemiSparseAbstractInterpretation::preSelfDependent(const ICFGNode* node) const
+{
+    for (const SVFStmt* statement : node->getSVFStmts())
+        if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
+            for (u32_t i = 0; i < phi->getOpVarNum(); ++i)
+                if (const auto* var = SVFUtil::dyn_cast<ValVar>(phi->getOpVar(i)))
+                    if (getICFGNode(var) == node)
+                        return true;
+    return false;
+}
+
 const std::vector<const ValVar*>* SemiSparseAbstractInterpretation::cycleHeadValVars(const ICFGNode* node)
 {
-    std::call_once(cycleHeadOnce_, [&]
-    {
-        std::vector<const ICFGWTOComp*> todo;
-        for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
-            for (const ICFGWTOComp* comp : wto->getWTOComponents())
-                todo.push_back(comp);
-        while (!todo.empty())
-        {
-            const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(todo.back());
-            todo.pop_back();
-            if (!cycle)
-                continue;
-            const auto vars = preAnalysis->getCycleValVars(cycle);
-            cycleHeadValVars_[cycle->head()->getICFGNode()].assign(vars.begin(), vars.end());
-            for (const ICFGWTOComp* sub : cycle->getWTOComponents())
-                todo.push_back(sub);
-        }
-    });
+    std::call_once(cycleHeadOnce_, [&] { fillCycleHeadValVars(); });
     const auto found = cycleHeadValVars_.find(node);
     return found == cycleHeadValVars_.end() ? nullptr : &found->second;
 }
@@ -582,6 +602,33 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     }
     else
         hasFeasiblePredecessor = mergeInto(merged, false, true);
+    // D-074: in a function iterated by dependence SCCs a node can be reached before a definition it reads (the
+    // definition sits at an SCC head whose in-edges are cut, and the head runs first in a pass). The value is then
+    // bottom, not undefined: the node waits for a later pass. Under ICFG order a definition dominates its uses, so a
+    // reached use has a reached definition and this never fires. Phi operands are per in-edge and not tested.
+    if (hasFeasiblePredecessor && !d074Funs_.empty() && d074Funs_.count(node->getFun()))
+    {
+        bool phi = false;
+        for (const SVFStmt* statement : node->getSVFStmts())
+            phi |= SVFUtil::isa<PhiStmt>(statement);
+        // A return site reads its call: the callee outputs exist only once the call has run.
+        if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node); ret && !hasAbsState(ret->getCallICFGNode()))
+            hasFeasiblePredecessor = false;
+        if (!phi && hasFeasiblePredecessor)
+            forEachScalarRead(*icfg, node, readHooks(),
+                              [&](const SVFVar* operand, ScalarRead kind, const ICFGNode*)
+            {
+                if (kind != ScalarRead::Operand && kind != ScalarRead::StoreTarget &&
+                        kind != ScalarRead::CallArgument && kind != ScalarRead::CallTarget)
+                    return;
+                const auto* var = SVFUtil::dyn_cast<ValVar>(operand);
+                if (!var || !adapter_.contains(*var))
+                    return;
+                const ICFGNode* def = getICFGNode(var);
+                if (def && def != node && def->getFun() == node->getFun() && !hasAbsState(def))
+                    hasFeasiblePredecessor = false;
+            });
+    }
     if (hasFeasiblePredecessor && dual)
         merged.setChainShadow(std::make_shared<State>(chainReached ? std::move(*chain) : depBaseState()));
     if (hasFeasiblePredecessor)
@@ -1054,6 +1101,18 @@ void FullSparseAbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, 
                         reads.set(passed->getSrcNode()->getId());
                     }
             }
+}
+
+bool FullSparseAbstractInterpretation::preSelfDependent(const ICFGNode* node) const
+{
+    if (Base::preSelfDependent(node))
+        return true;
+    for (const SparseObjGraph* routes : {objRoutes_.get(), metaRoutes_.get()})
+        if (routes)
+            for (const auto* edge : routes->getInputs(node))
+                if (edge->getSrcNode()->getICFGNode() == node)
+                    return true;
+    return false;
 }
 
 void FullSparseAbstractInterpretation::routeBranchEdges(const ICFGNode* node,
