@@ -766,6 +766,7 @@ void collectLoopExits(const ICFGWTOComp* component, Set<const ICFGNode*>& exits)
 
 FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
 {
+    aetime::routesStart = aetime::Clock::now();
     // -ae-dep-order item 3 (D-072): frees, variable-size allocations and their reads become route events.
     DepLifetimeSizeRoutes = RelationalOptions::DepOrder();
     SVFGBuilder builder(true);
@@ -784,6 +785,7 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
                      *svfir, SparseRoutesOption(), std::move(loopExits));
+    aetime::routesEnd = aetime::Clock::now();
     // AE_DET_STATIC_DUMP=<file> (diagnostic, DET.md §3): write the static id
     // maps; AE_DET_STATIC_EXIT=1 then stops before the analysis.
     if (const char* dumpFile = std::getenv("AE_DET_STATIC_DUMP"))

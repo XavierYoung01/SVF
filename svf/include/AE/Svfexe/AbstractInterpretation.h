@@ -30,6 +30,7 @@
 //
 #pragma once
 #include <atomic>
+#include <chrono>
 #include "AE/Core/AbstractDomain.h"
 #include "AE/Core/AddressDomain.h"
 #include "AE/Core/BoxAddressDomain.h"
@@ -57,6 +58,21 @@
 #include <optional>
 #include <set>
 #include <vector>
+
+namespace SVF
+{
+/// AE_PHASE (Boss #6568, print only): wall-clock marks for the set-up pieces and the analysis phase.
+namespace aetime
+{
+using Clock = std::chrono::steady_clock;
+inline const Clock::time_point processStart = Clock::now(); // static initialisation, before main
+inline Clock::time_point routesStart, routesEnd, phaseStart, phaseEnd;
+inline double since(Clock::time_point from, Clock::time_point to)
+{
+    return std::chrono::duration<double>(to - from).count();
+}
+} // namespace aetime
+} // namespace SVF
 
 namespace SVF
 {

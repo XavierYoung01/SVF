@@ -471,6 +471,22 @@ void AbstractInterpretation::analyse()
     if (ComponentMemoCheckOption() && memoRetPhase())
         summary::changedKeyRowsFlag() = true;
     analyzeFromAllProgEntries();
+    aetime::phaseEnd = aetime::Clock::now();
+    // AE_PHASE (Boss #6568, print only): frontend = process start to the sparse engine's SVFG build (front end,
+    // PAG, Andersen, ICFG/WTO); routes = SVFG, content routes and meta graph; prepare = global node, dep-order
+    // preparation (registration, CD), cap and schedule build (AE_PRE_SCHEDULE seconds) up to the first root;
+    // phase = the fixpoint over all roots. Reporting after the phase is total wall minus setup_s minus phase_s.
+    {
+        const bool routes = aetime::routesEnd != aetime::Clock::time_point{};
+        const auto frontEnd = routes ? aetime::routesStart : aetime::processStart;
+        const auto prepStart = routes ? aetime::routesEnd : aetime::processStart;
+        SVFUtil::errs() << "AE_PHASE pass=" << label
+                        << " setup_s=" << aetime::since(aetime::processStart, aetime::phaseStart)
+                        << " frontend_s=" << aetime::since(aetime::processStart, frontEnd)
+                        << " routes_s=" << (routes ? aetime::since(aetime::routesStart, aetime::routesEnd) : 0.0)
+                        << " prepare_s=" << aetime::since(prepStart, aetime::phaseStart)
+                        << " phase_s=" << aetime::since(aetime::phaseStart, aetime::phaseEnd) << '\n';
+    }
     fieldCensus(svfir, "end");
     if (pre::tablesFrozen)
         SVFUtil::errs() << "AE_DEP_FROZEN growth=" << pre::grewAfterFreezeCount()
@@ -898,6 +914,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
             std::exit(2);
         }
     }
+    aetime::phaseStart = aetime::Clock::now();
     while (!entryFunctions.empty())
     {
         const FunObjVar* entryFun = entryFunctions.pop();
