@@ -1012,85 +1012,117 @@ bool AbstractInterpretation::recursiveLocalMustWritten(const ObjVar& object, con
     const FunObjVar* fun = node->getFun();
     if (!fun || object.getFunction() != fun)
         return false;
-    // The C modes read from several threads; the per-function result is computed once under the lock.
-    std::lock_guard<std::mutex> lock(recursiveMustWrittenMutex_);
-    auto found = recursiveMustWritten_.find(fun);
-    if (found == recursiveMustWritten_.end())
+    // Before a parallel phase every recursive function's table is filled (precomputeRecursiveMustWritten) and read
+    // without a lock; otherwise it is computed lazily, once, under the lock.
+    const Map<NodeID, NodeBS>* table = nullptr;
+    if (recursiveMustWrittenFrozen_)
     {
-        // Directly written scalar locals of this function, per node.
-        const auto written = [&](const ICFGNode* n)
+        const auto found = recursiveMustWritten_.find(fun);
+        if (found == recursiveMustWritten_.end())
         {
-            NodeBS gen;
-            for (const SVFStmt* stmt : n->getSVFStmts())
+            SVFUtil::errs() << "AE_RECURSIVE_MUST_WRITTEN_MISSING fun=" << fun->getName() << "\n";
+            std::abort();
+        }
+        table = &found->second;
+    }
+    else
+    {
+        std::lock_guard<std::mutex> lock(recursiveMustWrittenMutex_);
+        table = &recursiveMustWrittenFor(fun);
+    }
+    const auto at = table->find(node->getId());
+    return at != table->end() && at->second.test(object.getId());
+}
+
+const Map<NodeID, NodeBS>& AbstractInterpretation::recursiveMustWrittenFor(const FunObjVar* fun) const
+{
+    auto found = recursiveMustWritten_.find(fun);
+    if (found != recursiveMustWritten_.end())
+        return found->second;
+    // Directly written scalar locals of this function, per node.
+    const auto written = [&](const ICFGNode* n)
+    {
+        NodeBS gen;
+        for (const SVFStmt* stmt : n->getSVFStmts())
+        {
+            const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt);
+            if (!store)
+                continue;
+            const SVFVar* pointer = store->getLHSVar();
+            if (!pointer || !pointer->hasIncomingEdges(SVFStmt::Addr))
+                continue;
+            for (auto it = pointer->getIncomingEdgesBegin(SVFStmt::Addr);
+                    it != pointer->getIncomingEdgesEnd(SVFStmt::Addr); ++it)
             {
-                const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt);
-                if (!store)
-                    continue;
-                const SVFVar* pointer = store->getLHSVar();
-                if (!pointer || !pointer->hasIncomingEdges(SVFStmt::Addr))
-                    continue;
-                for (auto it = pointer->getIncomingEdgesBegin(SVFStmt::Addr);
-                        it != pointer->getIncomingEdgesEnd(SVFStmt::Addr); ++it)
-                {
-                    const NodeID target = (*it)->getSrcID();
-                    const auto* base = SVFUtil::dyn_cast<BaseObjVar>(svfir->getGNode(target));
-                    if (base && base->getFunction() == fun && !base->isFieldInsensitive() &&
-                            base->getType() && base->getType()->getTypeInfo() &&
-                            base->getType()->getTypeInfo()->getNumOfFlattenElements() == 1)
-                        gen.set(target);
-                }
+                const NodeID target = (*it)->getSrcID();
+                const auto* base = SVFUtil::dyn_cast<BaseObjVar>(svfir->getGNode(target));
+                if (base && base->getFunction() == fun && !base->isFieldInsensitive() &&
+                        base->getType() && base->getType()->getTypeInfo() &&
+                        base->getType()->getTypeInfo()->getNumOfFlattenElements() == 1)
+                    gen.set(target);
             }
-            return gen;
-        };
-        const auto successors = [&](const ICFGNode* n)
+        }
+        return gen;
+    };
+    const auto successors = [&](const ICFGNode* n)
+    {
+        std::vector<const ICFGNode*> next;
+        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(n))
         {
-            std::vector<const ICFGNode*> next;
-            if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(n))
+            if (call->getRetICFGNode())
+                next.push_back(call->getRetICFGNode());
+        }
+        else
+            for (const ICFGEdge* edge : n->getOutEdges())
+                if (SVFUtil::isa<IntraCFGEdge>(edge) && edge->getDstNode()->getFun() == fun)
+                    next.push_back(edge->getDstNode());
+        return next;
+    };
+    // IN sets; an absent entry is the universe (not reached yet). Meet is intersection.
+    Map<NodeID, NodeBS> in;
+    const ICFGNode* entry = icfg->getFunEntryICFGNode(fun);
+    in[entry->getId()] = NodeBS();
+    FIFOWorkList<const ICFGNode*> work;
+    work.push(entry);
+    while (!work.empty())
+    {
+        const ICFGNode* n = work.pop();
+        NodeBS out = in[n->getId()];
+        out |= written(n);
+        for (const ICFGNode* succ : successors(n))
+        {
+            auto it = in.find(succ->getId());
+            if (it == in.end())
             {
-                if (call->getRetICFGNode())
-                    next.push_back(call->getRetICFGNode());
+                in[succ->getId()] = out;
+                work.push(succ);
             }
             else
-                for (const ICFGEdge* edge : n->getOutEdges())
-                    if (SVFUtil::isa<IntraCFGEdge>(edge) && edge->getDstNode()->getFun() == fun)
-                        next.push_back(edge->getDstNode());
-            return next;
-        };
-        // IN sets; an absent entry is the universe (not reached yet). Meet is intersection.
-        Map<NodeID, NodeBS> in;
-        const ICFGNode* entry = icfg->getFunEntryICFGNode(fun);
-        in[entry->getId()] = NodeBS();
-        FIFOWorkList<const ICFGNode*> work;
-        work.push(entry);
-        while (!work.empty())
-        {
-            const ICFGNode* n = work.pop();
-            NodeBS out = in[n->getId()];
-            out |= written(n);
-            for (const ICFGNode* succ : successors(n))
             {
-                auto it = in.find(succ->getId());
-                if (it == in.end())
+                NodeBS met = it->second;
+                met &= out;
+                if (met != it->second)
                 {
-                    in[succ->getId()] = out;
+                    it->second = met;
                     work.push(succ);
-                }
-                else
-                {
-                    NodeBS met = it->second;
-                    met &= out;
-                    if (met != it->second)
-                    {
-                        it->second = met;
-                        work.push(succ);
-                    }
                 }
             }
         }
-        found = recursiveMustWritten_.emplace(fun, std::move(in)).first;
     }
-    const auto at = found->second.find(node->getId());
-    return at != found->second.end() && at->second.test(object.getId());
+    return recursiveMustWritten_.emplace(fun, std::move(in)).first->second;
+}
+
+void AbstractInterpretation::precomputeRecursiveMustWritten()
+{
+    if (!RelationalOptions::AbsentTop())
+        return;
+    // recursiveLocalMustWritten reads the table of fun only for a local of fun in a recursive function.
+    const auto* pta = preAnalysis->getPointerAnalysis();
+    for (const auto& [id, var] : *svfir)
+        if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(var))
+            if (base->getFunction() && pta->isLocalVarInRecursiveFun(id))
+                (void)recursiveMustWrittenFor(base->getFunction());
+    recursiveMustWrittenFrozen_ = true;
 }
 
 SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,

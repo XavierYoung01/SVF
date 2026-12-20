@@ -2936,6 +2936,8 @@ void AbstractInterpretation::preparePreSchedule()
         if (SVFUtil::isa<ValVar>(var) && var->isPointer())
             (void)pointsTo->getPts(id);
     }
+    // Decision B's must-written tables of recursive functions, so reads take no lock (Reviewer DAG-AUDIT §4).
+    precomputeRecursiveMustWritten();
     const auto& funcToWTO = preAnalysis->getFuncToWTO();
     preparePreCycles();
 

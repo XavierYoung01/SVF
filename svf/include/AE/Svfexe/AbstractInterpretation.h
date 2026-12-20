@@ -760,6 +760,12 @@ protected:
     bool recursiveLocalMustWritten(const ObjVar& object, const SVFVar* pointer, const ICFGNode* node) const;
     mutable Map<const FunObjVar*, Map<NodeID, NodeBS>> recursiveMustWritten_;
     mutable std::mutex recursiveMustWrittenMutex_;
+    /// Set once every table is filled before a parallel phase; reads then take no lock.
+    bool recursiveMustWrittenFrozen_ = false;
+    /// The must-written table of fun, computed on first use (caller holds the lock or runs before the phase).
+    const Map<NodeID, NodeBS>& recursiveMustWrittenFor(const FunObjVar* fun) const;
+    /// Fill the table of every function with a local in a recursive function, then freeze.
+    void precomputeRecursiveMustWritten();
     /// The four read censuses are order-free sets filled from every thread.
     std::mutex readCensusMutex_;
     bool needsWalkValue(const ObjVar& object, const State& state) const;
