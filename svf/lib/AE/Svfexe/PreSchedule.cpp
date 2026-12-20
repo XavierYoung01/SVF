@@ -3023,11 +3023,13 @@ void AbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads, No
                 reads.set(edge->getSrcNode()->getId());
     // A phi tests each incoming node's state (reached, branch feasible: updateStateOnPhi). Under v1.10 those nodes
     // are in-edge sources or before them; the dependence order names them (step_other_function at t1, 21 Dec).
-    if (depCtl_)
+    if (depCtl_ && !preDugMode_)
         for (const SVFStmt* statement : node->getSVFStmts())
             if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
                 for (u32_t i = 0; i < phi->getOpVarNum(); ++i)
                     reads.set(phi->getOpICFGNode(i)->getId());
+    if (preDugMode_)
+        return;
     if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
     {
         // handleFunCall copies the call's state to its return site.
@@ -4189,6 +4191,7 @@ void AbstractInterpretation::preparePreSchedule()
                      (unsigned long long)pre::kindKeyOnly, (unsigned long long)pre::kindClosureOnly,
                      (unsigned long long)pre::kindClosureRaw, (unsigned long long)pre::kindCallEnd,
                      (unsigned long long)pre::kindLoopEnd);
+    preDugBuild();
     std::fprintf(stderr, "AE_PRE_SCHEDULE lists=%llu components=%llu edges=%llu longest_sum=%llu seconds=%.3f "
                  "ovl_trimmed_funs=%zu ovl_trimmed_writes=%llu\n",
                  (unsigned long long)lists, (unsigned long long)components,
@@ -4473,4 +4476,480 @@ void AbstractInterpretation::preDigest()
         std::fprintf(stderr, " ovl_call_strings=%zu ovl_nodes=%zu ovl_activations=%llu", ovlDigest_.size(),
                      ovlNodes, (unsigned long long)ovlDigestActivations_);
     std::fprintf(stderr, "\n");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// AE_PRE_DUG (diagnostic, D-074 milestone 1, one thread): the intra-procedural dependence graph (scalar SSA defs,
+// content and meta routes, CD parents; a call's return site depends on the call) and, per outermost ICFG WTO cycle,
+// how much of its body lies on a non-trivial dependence SCC, with exclusive per-node times from the run.
+namespace SVF
+{
+namespace dug
+{
+bool on()
+{
+    static const bool enabled = std::getenv("AE_PRE_DUG") != nullptr;
+    return enabled;
+}
+static std::vector<double> nodeTime;
+static std::vector<std::uint64_t> nodeVisits;
+static std::unordered_map<const FunObjVar*, std::uint64_t> activations;
+static std::vector<std::uint64_t> cycleRuns; // cycle head -> runs of its WTO cycle component
+static std::vector<std::vector<std::uint32_t>> preds; // node -> same-function dependence predecessors
+struct Frame
+{
+    NodeID node;
+    std::chrono::steady_clock::time_point start;
+    double child = 0;
+};
+static thread_local std::vector<Frame> stack;
+void enter(NodeID node, bool visit)
+{
+    if (node >= nodeTime.size())
+    {
+        nodeTime.resize(node + 1, 0);
+        nodeVisits.resize(node + 1, 0);
+    }
+    if (visit)
+        ++nodeVisits[node];
+    stack.push_back(Frame{node, std::chrono::steady_clock::now(), 0});
+}
+void leave()
+{
+    const Frame frame = stack.back();
+    stack.pop_back();
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - frame.start).count();
+    nodeTime[frame.node] += elapsed - frame.child;
+    if (!stack.empty())
+        stack.back().child += elapsed;
+}
+void cycleRun(NodeID head)
+{
+    if (head >= cycleRuns.size())
+        cycleRuns.resize(head + 1, 0);
+    ++cycleRuns[head];
+}
+void visit(NodeID node)
+{
+    if (node >= nodeVisits.size())
+    {
+        nodeTime.resize(node + 1, 0);
+        nodeVisits.resize(node + 1, 0);
+    }
+    ++nodeVisits[node];
+}
+void activation(const FunObjVar* fun)
+{
+    ++activations[fun];
+}
+
+/// Strongly connected components (iterative Tarjan) of the graph given by preds restricted to `nodes`.
+static std::vector<std::vector<std::uint32_t>> sccs(const std::vector<std::uint32_t>& nodes,
+        const std::vector<std::vector<std::uint32_t>>& in, std::vector<std::int32_t>& compOf)
+{
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> order;
+    std::vector<std::uint32_t> stackNodes;
+    std::unordered_set<std::uint32_t> onStack;
+    std::vector<std::vector<std::uint32_t>> comps;
+    std::uint32_t counter = 0;
+    std::unordered_set<std::uint32_t> member(nodes.begin(), nodes.end());
+    struct It { std::uint32_t v; std::size_t next; };
+    for (std::uint32_t root : nodes)
+    {
+        if (order.count(root))
+            continue;
+        std::vector<It> frames{{root, 0}};
+        order[root] = {counter, counter};
+        ++counter;
+        stackNodes.push_back(root);
+        onStack.insert(root);
+        while (!frames.empty())
+        {
+            It& top = frames.back();
+            const std::vector<std::uint32_t>& next = top.v < in.size() ? in[top.v] : std::vector<std::uint32_t>{};
+            if (top.next < next.size())
+            {
+                const std::uint32_t w = next[top.next++];
+                if (!member.count(w))
+                    continue;
+                const auto seen = order.find(w);
+                if (seen == order.end())
+                {
+                    order[w] = {counter, counter};
+                    ++counter;
+                    stackNodes.push_back(w);
+                    onStack.insert(w);
+                    frames.push_back({w, 0});
+                }
+                else if (onStack.count(w))
+                    order[top.v].second = std::min(order[top.v].second, seen->second.first);
+                continue;
+            }
+            const std::uint32_t v = top.v;
+            frames.pop_back();
+            const auto [index, low] = order.at(v);
+            if (!frames.empty())
+            {
+                auto& parentLow = order[frames.back().v].second;
+                parentLow = std::min(parentLow, low);
+            }
+            if (low != index)
+                continue;
+            std::vector<std::uint32_t> comp;
+            for (std::uint32_t w = UINT32_MAX; w != v;)
+            {
+                w = stackNodes.back();
+                stackNodes.pop_back();
+                onStack.erase(w);
+                compOf[w] = static_cast<std::int32_t>(comps.size());
+                comp.push_back(w);
+            }
+            comps.push_back(std::move(comp));
+        }
+    }
+    return comps; // reverse topological order of the graph whose edges go pred -> node
+}
+
+/// Depth of the recursive decomposition of one SCC (Sparrow's get_order: head = the member with the most in-edges
+/// from inside, ties by smallest id; cut its in-edges from inside; recurse into the sub-SCCs).
+static std::size_t depth(const std::vector<std::uint32_t>& comp, const std::vector<std::vector<std::uint32_t>>& in,
+                         std::size_t level)
+{
+    if (comp.size() < 2 || level > 200)
+        return level;
+    std::unordered_set<std::uint32_t> member(comp.begin(), comp.end());
+    std::uint32_t head = UINT32_MAX;
+    std::size_t best = 0;
+    for (std::uint32_t v : comp)
+    {
+        std::size_t k = 0;
+        for (std::uint32_t u : in[v])
+            k += member.count(u);
+        if (k > best || (k == best && v < head))
+        {
+            best = k;
+            head = v;
+        }
+    }
+    std::vector<std::vector<std::uint32_t>> cut(in.size());
+    for (std::uint32_t v : comp)
+        if (v != head)
+            for (std::uint32_t u : in[v])
+                if (member.count(u))
+                    cut[v].push_back(u);
+    std::vector<std::int32_t> compOf(in.size(), -1);
+    std::vector<std::uint32_t> rest;
+    for (std::uint32_t v : comp)
+        if (v != head)
+            rest.push_back(v);
+    std::size_t deepest = level + 1;
+    for (const auto& sub : sccs(rest, cut, compOf))
+        if (sub.size() >= 2)
+            deepest = std::max(deepest, depth(sub, cut, level + 1));
+    return deepest;
+}
+} // namespace dug
+} // namespace SVF
+
+void AbstractInterpretation::preDugBuild()
+{
+    if (!dug::on())
+        return;
+    const std::size_t n = icfg->getTotalNodeNum() + 1;
+    dug::preds.assign(n, {});
+    dug::nodeTime.assign(n, 0);
+    dug::nodeVisits.assign(n, 0);
+    dug::cycleRuns.assign(n, 0);
+    preDugMode_ = true;
+    for (const auto& [id, node] : *icfg)
+    {
+        if (!node->getFun() || id >= n)
+            continue;
+        NodeBS reads, writes;
+        preNodeSets(node, reads, writes);
+        std::vector<std::uint32_t>& in = dug::preds[id];
+        for (NodeID u : reads)
+        {
+            if (u == id || u >= n)
+                continue;
+            const ICFGNode* source = icfg->getICFGNode(u);
+            if (source && source->getFun() == node->getFun())
+                in.push_back(u);
+        }
+        if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+            in.push_back(ret->getCallICFGNode()->getId());
+        std::sort(in.begin(), in.end());
+        in.erase(std::unique(in.begin(), in.end()), in.end());
+    }
+    preDugMode_ = false;
+}
+
+void AbstractInterpretation::preDugReport()
+{
+    if (!dug::on() || dug::preds.empty())
+        return;
+    const auto T = [](NodeID id) { return id < dug::nodeTime.size() ? dug::nodeTime[id] : 0.0; };
+    const auto V = [](NodeID id) { return id < dug::nodeVisits.size() ? dug::nodeVisits[id] : 0; };
+    std::vector<std::int32_t> compOf(dug::preds.size(), -1);
+    // Successor lists for longest paths.
+    struct LoopRow
+    {
+        std::string fun;
+        NodeID head;
+        std::size_t body = 0, onScc = 0, sccCount = 0, largest = 0;
+        double time = 0, sccTime = 0;
+    };
+    std::vector<LoopRow> loops;
+    std::map<std::string, std::uint64_t> hist;
+    const auto bucket = [](std::size_t k) -> std::string
+    {
+        if (k <= 2) return "2";
+        if (k <= 5) return "3-5";
+        if (k <= 10) return "6-10";
+        if (k <= 50) return "11-50";
+        if (k <= 200) return "51-200";
+        if (k <= 1000) return "201-1000";
+        return ">1000";
+    };
+    double workW = 0, spanW = 0, workD = 0, spanD = 0, allTime = 0, loopTime = 0, loopSccTime = 0;
+    std::size_t loopBody = 0, loopOnScc = 0, sccTotal = 0, sccMax = 0, depthMax = 0;
+    std::vector<std::pair<double, std::string>> largestSccs;
+    for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+    {
+        // The function's own nodes, and its outermost cycles' bodies (own nodes only: intra-procedural).
+        std::vector<const ICFGNode*> all;
+        for (const ICFGWTOComp* comp : wto->getWTOComponents())
+            collectNodes(comp, all);
+        std::vector<std::uint32_t> nodes;
+        std::unordered_map<std::uint32_t, std::int32_t> loopOf;
+        std::vector<std::vector<std::uint32_t>> bodies;
+        std::vector<NodeID> heads;
+        for (const ICFGWTOComp* comp : wto->getWTOComponents())
+        {
+            std::vector<const ICFGNode*> part;
+            collectNodes(comp, part);
+            const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp);
+            if (cycle)
+            {
+                bodies.emplace_back();
+                heads.push_back(cycle->head()->getICFGNode()->getId());
+            }
+            for (const ICFGNode* node : part)
+            {
+                if (node->getFun() != fun)
+                    continue;
+                const std::uint32_t id = node->getId();
+                if (loopOf.count(id))
+                    continue;
+                nodes.push_back(id);
+                loopOf[id] = cycle ? static_cast<std::int32_t>(bodies.size() - 1) : -1;
+                if (cycle)
+                    bodies.back().push_back(id);
+            }
+        }
+        if (nodes.empty())
+            continue;
+        const auto comps = dug::sccs(nodes, dug::preds, compOf);
+        const std::uint64_t acts = dug::activations.count(fun) ? dug::activations[fun] : 0;
+        // Per-node cost if it ran once per activation (D-074: nodes on no cycle run once).
+        const auto once = [&](std::uint32_t id)
+        {
+            const std::uint64_t v = V(id);
+            return v > acts && acts > 0 ? T(id) * double(acts) / double(v) : T(id);
+        };
+        // Model D: each non-trivial SCC is one task (all its passes as now), every other node once.
+        std::vector<double> weightD(comps.size(), 0);
+        for (std::size_t c = 0; c < comps.size(); ++c)
+        {
+            if (comps[c].size() >= 2)
+            {
+                double t = 0;
+                for (std::uint32_t id : comps[c])
+                    t += T(id);
+                weightD[c] = t;
+                ++sccTotal;
+                sccMax = std::max(sccMax, comps[c].size());
+                depthMax = std::max(depthMax, dug::depth(comps[c], dug::preds, 0));
+                ++hist[bucket(comps[c].size())];
+                largestSccs.push_back({double(comps[c].size()), fun->getName() + " head-scc-of " +
+                                       std::to_string(*std::min_element(comps[c].begin(), comps[c].end())) +
+                                       " time=" + std::to_string(t)});
+            }
+            else
+                weightD[c] = once(comps[c][0]);
+        }
+        // Longest path over the condensation (comps come in reverse topological order: preds' comps finish
+        // first... Tarjan on pred edges: a comp is emitted after all comps it reaches via preds, i.e. its inputs).
+        std::vector<double> finishD(comps.size(), 0);
+        for (std::size_t c = 0; c < comps.size(); ++c)
+        {
+            double best = 0;
+            for (std::uint32_t id : comps[c])
+                for (std::uint32_t u : dug::preds[id])
+                {
+                    const std::int32_t cu = u < compOf.size() ? compOf[u] : -1;
+                    if (cu >= 0 && static_cast<std::size_t>(cu) != c && loopOf.count(u))
+                        best = std::max(best, finishD[cu]);
+                }
+            finishD[c] = best + weightD[c];
+            workD += weightD[c];
+            spanD = std::max(spanD, 0.0);
+        }
+        double fSpanD = 0;
+        for (double f : finishD)
+            fSpanD = std::max(fSpanD, f);
+        // Model W: each outermost ICFG cycle is one task (its body's whole time), other nodes as measured. Group
+        // = loop index or the node itself; the group graph is acyclic up to SCCs crossing loops, merged by Tarjan.
+        std::vector<std::uint32_t> groupNodes;
+        std::unordered_map<std::uint32_t, std::uint32_t> rep; // node -> representative node of its group
+        for (std::uint32_t id : nodes)
+        {
+            const std::int32_t l = loopOf[id];
+            rep[id] = l >= 0 ? bodies[l].front() : id;
+        }
+        std::vector<std::vector<std::uint32_t>> gin(dug::preds.size());
+        std::vector<std::uint32_t> reps;
+        for (std::uint32_t id : nodes)
+        {
+            if (rep[id] == id)
+                reps.push_back(id);
+            for (std::uint32_t u : dug::preds[id])
+                if (rep.count(u) && rep[u] != rep[id])
+                    gin[rep[id]].push_back(rep[u]);
+        }
+        std::vector<std::int32_t> gcompOf(dug::preds.size(), -1);
+        const auto gcomps = dug::sccs(reps, gin, gcompOf);
+        std::unordered_map<std::uint32_t, double> groupTime;
+        for (std::uint32_t id : nodes)
+            groupTime[rep[id]] += T(id);
+        std::vector<double> finishW(gcomps.size(), 0);
+        double fSpanW = 0;
+        for (std::size_t c = 0; c < gcomps.size(); ++c)
+        {
+            double w = 0, best = 0;
+            for (std::uint32_t r : gcomps[c])
+            {
+                w += groupTime[r];
+                for (std::uint32_t u : gin[r])
+                {
+                    const std::int32_t cu = gcompOf[u];
+                    if (cu >= 0 && static_cast<std::size_t>(cu) != c)
+                        best = std::max(best, finishW[cu]);
+                }
+            }
+            finishW[c] = best + w;
+            fSpanW = std::max(fSpanW, finishW[c]);
+            workW += w;
+        }
+        spanW += fSpanW;
+        spanD += fSpanD;
+        for (std::uint32_t id : nodes)
+            allTime += T(id);
+        // Per outermost loop.
+        for (std::size_t l = 0; l < bodies.size(); ++l)
+        {
+            LoopRow row;
+            row.fun = fun->getName();
+            row.head = heads[l];
+            row.body = bodies[l].size();
+            std::set<std::int32_t> seen;
+            for (std::uint32_t id : bodies[l])
+            {
+                row.time += T(id);
+                const std::int32_t c = compOf[id];
+                if (c >= 0 && comps[c].size() >= 2)
+                {
+                    ++row.onScc;
+                    row.sccTime += T(id);
+                    if (seen.insert(c).second)
+                        row.largest = std::max(row.largest, comps[c].size());
+                }
+            }
+            row.sccCount = seen.size();
+            loopBody += row.body;
+            loopOnScc += row.onScc;
+            loopTime += row.time;
+            loopSccTime += row.sccTime;
+            loops.push_back(row);
+        }
+    }
+    // Reviewer #6728 / Boss #6731: phase time inside recursive call cycles (member functions; in plain loops of a
+    // member, i.e. on an intra-procedural CFG cycle, or not) and in plain loops outside recursion.
+    {
+        std::vector<std::vector<std::uint32_t>> cfgIn(dug::preds.size());
+        std::vector<std::uint32_t> cfgNodes;
+        for (const auto& [id, node] : *icfg)
+        {
+            if (!node->getFun() || id >= dug::preds.size())
+                continue;
+            cfgNodes.push_back(id);
+            for (const ICFGEdge* edge : node->getInEdges())
+                if (SVFUtil::isa<IntraCFGEdge>(edge) && edge->getSrcNode()->getFun() == node->getFun())
+                    cfgIn[id].push_back(edge->getSrcNode()->getId());
+            if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+                cfgIn[id].push_back(ret->getCallICFGNode()->getId());
+        }
+        std::vector<std::int32_t> cfgCompOf(dug::preds.size(), -1);
+        const auto cfgComps = dug::sccs(cfgNodes, cfgIn, cfgCompOf);
+        double recLoop = 0, recNoLoop = 0, plainLoop = 0, plainNoLoop = 0;
+        for (std::uint32_t id : cfgNodes)
+        {
+            const bool inLoop = cfgCompOf[id] >= 0 && cfgComps[cfgCompOf[id]].size() >= 2;
+            const bool rec = isRecursiveFun(icfg->getICFGNode(id)->getFun());
+            (rec ? (inLoop ? recLoop : recNoLoop) : (inLoop ? plainLoop : plainNoLoop)) += T(id);
+        }
+        std::fprintf(stderr, "AE_PRE_DUG split recursive_in_plain_loops=%.3f recursive_outside_loops=%.3f "
+                     "plain_loops=%.3f outside_loops=%.3f\n", recLoop, recNoLoop, plainLoop, plainNoLoop);
+        // Recursion passes: WTO cycles whose body holds nodes of another function or its own entry (call cycles).
+        for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+        {
+            if (!isRecursiveFun(fun))
+                continue;
+            for (const ICFGWTOComp* comp : wto->getWTOComponents())
+                if (const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
+                {
+                    std::vector<const ICFGNode*> part;
+                    collectNodes(comp, part);
+                    bool interproc = false;
+                    for (const ICFGNode* node : part)
+                        interproc |= node->getFun() != fun || SVFUtil::isa<FunEntryICFGNode>(node);
+                    const NodeID head = cycle->head()->getICFGNode()->getId();
+                    const std::uint64_t runs = head < dug::cycleRuns.size() ? dug::cycleRuns[head] : 0;
+                    if (!interproc || !runs)
+                        continue;
+                    double t = 0;
+                    for (const ICFGNode* node : part)
+                        t += T(node->getId());
+                    std::fprintf(stderr, "AE_PRE_DUG recursion fun=%s head=%u nodes=%zu runs=%llu head_passes=%llu "
+                                 "passes_per_run=%.2f body_time=%.3f\n", fun->getName().c_str(), head, part.size(),
+                                 (unsigned long long)runs, (unsigned long long)V(head),
+                                 double(V(head)) / double(runs), t);
+                }
+        }
+    }
+    std::fprintf(stderr, "AE_PRE_DUG time_all=%.3f loop_time=%.3f loop_scc_time=%.3f (%.1f%%) loop_body_nodes=%zu "
+                 "on_scc=%zu (%.1f%%) loops=%zu sccs=%zu largest_scc=%zu\n", allTime, loopTime, loopSccTime,
+                 loopTime > 0 ? 100 * loopSccTime / loopTime : 0.0, loopBody, loopOnScc,
+                 loopBody ? 100.0 * loopOnScc / loopBody : 0.0, loops.size(), sccTotal, sccMax);
+    std::fprintf(stderr, "AE_PRE_DUG span_model_W work=%.3f span_sum=%.3f parallelism=%.2f | model_D work=%.3f "
+                 "span_sum=%.3f parallelism=%.2f | D/W work=%.2f span=%.2f\n", workW, spanW,
+                 spanW > 0 ? workW / spanW : 0.0, workD, spanD, spanD > 0 ? workD / spanD : 0.0,
+                 workW > 0 ? workD / workW : 0.0, spanW > 0 ? spanD / spanW : 0.0);
+    std::fprintf(stderr, "AE_PRE_DUG decomposition_depth_max=%zu sccs_sharing_an_icfg_node=0 (node-level graph)\n",
+                 depthMax);
+    std::string h;
+    for (const auto& [k, c] : hist)
+        h += " " + k + ":" + std::to_string(c);
+    std::fprintf(stderr, "AE_PRE_DUG scc_sizes%s\n", h.c_str());
+    std::sort(loops.begin(), loops.end(), [](const LoopRow& a, const LoopRow& b)
+    {
+        return a.time != b.time ? a.time > b.time : a.head < b.head;
+    });
+    for (std::size_t i = 0; i < loops.size() && i < 15; ++i)
+        std::fprintf(stderr, "AE_PRE_DUG loop fun=%s head=%u body=%zu on_scc=%zu sccs=%zu largest=%zu time=%.3f "
+                     "scc_time=%.3f\n", loops[i].fun.c_str(), loops[i].head, loops[i].body, loops[i].onScc,
+                     loops[i].sccCount, loops[i].largest, loops[i].time, loops[i].sccTime);
+    std::sort(largestSccs.begin(), largestSccs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (std::size_t i = 0; i < largestSccs.size() && i < 8; ++i)
+        std::fprintf(stderr, "AE_PRE_DUG scc size=%.0f %s\n", largestSccs[i].first, largestSccs[i].second.c_str());
 }

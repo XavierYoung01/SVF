@@ -967,6 +967,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
                     << " alias_stores=" << externalAliasStores_
                     << " alias_call_joins=" << externalAliasCallJoins_ << '\n';
     s1Report();
+    preDugReport();
     reportUnroutedReads();
 }
 
@@ -1752,6 +1753,32 @@ static void componentNodes(const ICFGWTOComp* comp, std::vector<const ICFGNode*>
  * so the traversal order is exactly the WTO order — each node is
  * visited once, and cycles are handled as whole components.
  */
+namespace SVF
+{
+namespace dug
+{
+bool on();
+void enter(NodeID node, bool visit);
+void leave();
+void activation(const FunObjVar* fun);
+void cycleRun(NodeID head);
+struct Scope
+{
+    bool active;
+    Scope(NodeID node, bool visit) : active(on())
+    {
+        if (active)
+            enter(node, visit);
+    }
+    ~Scope()
+    {
+        if (active)
+            leave();
+    }
+};
+} // namespace dug
+} // namespace SVF
+
 namespace
 {
 // AE_PRE_COMMON (diagnostic, one thread; D-073 table b): inclusive wall time of the activations of each function
@@ -1828,6 +1855,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     const bool commonShared = commonOn && caller && !ovlCallee(fun);
     CommonTimer commonTimer(fun, commonShared);
     CommonDepth commonDepthScope(fun, commonShared);
+    if (dug::on())
+        dug::activation(fun);
     if (std::FILE* trace = detTrace())
     {
         std::lock_guard<std::mutex> lock(detTraceMutex);
@@ -2663,6 +2692,7 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
     if (const ICFGSingletonWTO* singleton = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
     {
         const ICFGNode* node = singleton->getICFGNode();
+        dug::Scope dugScope(node->getId(), true);
         if (inputInstalled || mergeStatesFromPredecessors(node))
         {
             handleICFGNode(node);
@@ -2670,6 +2700,10 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
     }
     else if (const ICFGCycleWTO* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
     {
+        // AE_PRE_DUG: the loop machinery (widening, snapshots) and the head's passes count at the head.
+        dug::Scope dugScope(cycle->head()->getICFGNode()->getId(), false);
+        if (dug::on())
+            dug::cycleRun(cycle->head()->getICFGNode()->getId());
         if (inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
         {
             static const char* watch = std::getenv("AE_DET_WATCH");

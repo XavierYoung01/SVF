@@ -1212,6 +1212,11 @@ protected:
     /// sites (call edges, CallPE actuals, routes from call nodes);
     /// preEntrySiteReads adds those of one site, for the component holding it.
     bool preEntryCallerSets_ = false;
+    /// AE_PRE_DUG (diagnostic, D-074 milestone 1): while set, preNodeSets leaves out the whole-state reads (phi
+    /// predecessors, the call/return copy) so its reads are the dependence graph: scalar SSA, routes, CD parents.
+    bool preDugMode_ = false;
+    void preDugBuild();
+    void preDugReport();
     virtual void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads);
     /// Checks at node read the allocation size of every object with a
     /// non-constant size that a pointer operand may reach (Room #1763).

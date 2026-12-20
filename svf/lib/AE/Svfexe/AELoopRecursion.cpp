@@ -49,6 +49,14 @@
 #include <mutex>
 #include <vector>
 
+namespace SVF
+{
+namespace dug
+{
+bool on();
+void visit(NodeID node);
+} // namespace dug
+} // namespace SVF
 using namespace SVF;
 using namespace SVFUtil;
 
@@ -603,6 +611,8 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                 nestedSame = now[i].has_value() == nestedStart[i].has_value() &&
                              (!now[i] || now[i]->isIdenticalTo(*nestedStart[i]));
         }
+        if (dug::on())
+            dug::visit(cycle_head->getId());
         if (mergeStatesFromPredecessors(cycle_head))
             handleICFGNode(cycle_head);
 
