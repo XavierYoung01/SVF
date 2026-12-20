@@ -145,6 +145,118 @@ AbstractInterpretation::KeyScope::~KeyScope()
     tlsKeyAdds = savedAdds;
 }
 
+// AE_PRE_ACCESS_CHECK (Boss #6413, RUNTIME-REVIEW.md condition 1).
+namespace
+{
+struct AccessFrame
+{
+    const NodeBS* reads;
+    const NodeBS* writes;
+    std::size_t rep;
+};
+thread_local std::vector<AccessFrame> accessStack;
+std::atomic<std::uint64_t> accessChecks{0}, accessUntasked{0}, accessBoundary{0}, accessMisses{0};
+const ICFG* accessIcfg = nullptr;
+bool accessCount = false;
+} // namespace
+
+bool pre::accessOn = false;
+bool pre::tablesFrozen = false;
+
+namespace
+{
+std::atomic<std::uint64_t> frozenGrowth{0};
+}
+
+std::uint64_t pre::grewAfterFreezeCount()
+{
+    return frozenGrowth.load();
+}
+
+void pre::grewAfterFreeze(const char* table, std::size_t id)
+{
+    const std::uint64_t n = frozenGrowth.fetch_add(1, std::memory_order_relaxed);
+    static const bool strict = std::getenv("AE_DEP_STRICT") != nullptr;
+    if (n < 20 || strict)
+        std::fprintf(stderr, "AE_DEP_FROZEN_GROWTH table=%s object=%zu\n", table, id);
+    if (strict)
+    {
+        std::fprintf(stderr, "AE_DEP_STRICT: %s grew after the pre-phase registration (object %zu)\n", table, id);
+        std::abort();
+    }
+}
+
+void pre::accessPush(const void* reads, const void* writes, std::size_t rep)
+{
+    accessStack.push_back(AccessFrame{static_cast<const NodeBS*>(reads), static_cast<const NodeBS*>(writes), rep});
+}
+
+void pre::accessPop()
+{
+    accessStack.pop_back();
+}
+
+void pre::accessSlow(std::size_t node, bool write, bool frame)
+{
+    if (!inPhase())
+        return;
+    accessChecks.fetch_add(1, std::memory_order_relaxed);
+    if (accessStack.empty())
+    {
+        // Outside every task: the root's own handling before and after its list runs, alone.
+        accessUntasked.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const AccessFrame& top = accessStack.back();
+    if (frame)
+    {
+        // A slot of an activation frame touched by a task of another function: the call's own handling before and
+        // after the callee's list runs, which the activation owns alone (AE_OVL_STRICT checks the lookup).
+        const auto funAt = [](std::size_t id) { return id < ovl::funOf.size() ? ovl::funOf[id] : -1; };
+        if (funAt(node) != funAt(top.rep))
+        {
+            accessBoundary.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    const NodeID id = static_cast<NodeID>(node);
+    if (top.writes->testShared(id) || (!write && top.reads->testShared(id)))
+        return;
+    const std::uint64_t miss = accessMisses.fetch_add(1, std::memory_order_relaxed);
+    if (accessCount && miss >= 50)
+        return;
+    const auto describe = [](std::size_t id)
+    {
+        const ICFGNode* n = accessIcfg ? accessIcfg->getICFGNode(static_cast<NodeID>(id)) : nullptr;
+        if (!n)
+            return std::string("?");
+        return std::string(n->getFun() ? n->getFun()->getName() : std::string("-")) + ": " +
+               n->toString().substr(0, 140);
+    };
+    std::fprintf(stderr, "AE_PRE_ACCESS_MISS %s of node %zu%s outside the sets of task %zu (depth %zu)\n  node: %s\n  task: %s\n",
+                 write ? "write" : "read", node, frame ? " (frame)" : "", top.rep, accessStack.size(),
+                 describe(node).c_str(), describe(top.rep).c_str());
+    if (!accessCount)
+        std::abort();
+}
+
+AbstractInterpretation::AccessScope::AccessScope(const PreList& list, std::uint32_t index)
+{
+    if (!pre::accessOn || index >= list.reads.size())
+        return;
+    const ICFGWTOComp* comp = list.comps[index];
+    const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp);
+    const ICFGNode* rep = single ? single->getICFGNode() : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+    pre::accessPush(&list.reads[index], &list.writes[index], rep->getId());
+    pushed = true;
+}
+
+AbstractInterpretation::AccessScope::~AccessScope()
+{
+    if (pushed)
+        pre::accessPop();
+}
+
 void AbstractInterpretation::preNoteNode(const ICFGNode* node)
 {
     tlsKeyNode = node;
@@ -2568,6 +2680,10 @@ void AbstractInterpretation::preReportKeys()
         std::fprintf(stderr, "AE_PRE_KEYS checks=%llu violations add=%llu read=%llu all=%llu\n",
                      (unsigned long long)keyChecks.load(), (unsigned long long)missAdd.load(),
                      (unsigned long long)missRead.load(), (unsigned long long)missAll.load());
+    if (pre::accessOn)
+        std::fprintf(stderr, "AE_PRE_ACCESS checks=%llu untasked=%llu boundary=%llu misses=%llu\n",
+                     (unsigned long long)accessChecks.load(), (unsigned long long)accessUntasked.load(),
+                     (unsigned long long)accessBoundary.load(), (unsigned long long)accessMisses.load());
     std::fprintf(stderr, "AE_PRE_SCATTER outside_unchanged=%llu outside_changed=%llu\n",
                  (unsigned long long)scatterSkipped.load(),
                  (unsigned long long)scatterOutsideChanges.load());
@@ -2656,22 +2772,28 @@ void AbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads, No
     reads.set(node->getId());
     writes.set(node->getId());
     const bool callerOnly = preEntryCallerSets_ && SVFUtil::isa<FunEntryICFGNode>(node);
-    // -ae-dep-order: the facets are read where the merge reads them, at the facet sources (DEP-ORDER.md).
-    if (dep_ && !dep_->writer(node))
-        for (const ICFGNode* source : dep_->sources(node))
-            reads.set(source->getId());
+    // -ae-dep-order (D-071, D-072): a block member reads its block's first node; a block's first node reads its
+    // CD parent branch nodes and, if its block post-dominates the entry block, the function entry. Nothing else
+    // from the control flow: the merge reads no predecessor state. Function entries keep their call-site reads.
+    if (depControlled(node))
+    {
+        if (const ICFGNode* first = depCtl_->entryOf(node))
+            reads.set(first->getId());
+        else if (const DepControl::Parents* parents = depCtl_->parents(node))
+        {
+            if (parents->fromEntry)
+                reads.set(icfg->getFunEntryICFGNode(node->getFun())->getId());
+            for (const IntraCFGEdge* edge : parents->edges)
+                reads.set(edge->getSrcNode()->getId());
+        }
+    }
     else
         for (const ICFGEdge* edge : node->getInEdges())
             if (!callerOnly || !SVFUtil::isa<CallCFGEdge>(edge))
-            {
-                if (dep_)
-                    dep_->forEachEdgeSource(edge, [&](const ICFGNode* source) { reads.set(source->getId()); });
-                else
-                    reads.set(edge->getSrcNode()->getId());
-            }
+                reads.set(edge->getSrcNode()->getId());
     // A phi tests each incoming node's state (reached, branch feasible: updateStateOnPhi). Under v1.10 those nodes
     // are in-edge sources or before them; the dependence order names them (step_other_function at t1, 21 Dec).
-    if (dep_)
+    if (depCtl_)
         for (const SVFStmt* statement : node->getSVFStmts())
             if (const auto* phi = SVFUtil::dyn_cast<PhiStmt>(statement))
                 for (u32_t i = 0; i < phi->getOpVarNum(); ++i)
@@ -2774,6 +2896,12 @@ void AbstractInterpretation::preReserve(std::size_t slots)
 void AbstractInterpretation::preparePreSchedule()
 {
     const auto start = std::chrono::steady_clock::now();
+    if (const char* check = std::getenv("AE_PRE_ACCESS_CHECK"))
+    {
+        pre::accessOn = true;
+        accessCount = std::string(check) == "count";
+        accessIcfg = icfg;
+    }
     std::size_t slots = 0;
     for (const auto& item : *icfg)
         slots = std::max<std::size_t>(slots, item.first + 1);
@@ -3302,6 +3430,16 @@ void AbstractInterpretation::preparePreSchedule()
         const auto preds = conflictPreds(all);
         list.keyReads.assign(n, {});
         list.keyAdds.assign(n, {});
+        if (pre::accessOn)
+        {
+            list.reads.assign(n, {});
+            list.writes.assign(n, {});
+            for (std::uint32_t j = 0; j < n; ++j)
+            {
+                list.reads[j] = all[j].reads;
+                list.writes[j] = all[j].writes;
+            }
+        }
         for (std::uint32_t j = 0; j < n; ++j)
         {
             for (NodeID key : all[j].reads)

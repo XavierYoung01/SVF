@@ -67,9 +67,21 @@ public:
     typedef MSSAPHI<Condition> PHI;
     typedef MSSADEF MDEF;
 
-    typedef Set<MU*> MUSet;
-    typedef Set<CHI*> CHISet;
-    typedef Set<PHI*> PHISet;
+    /// Ordered by memory region id, not by address (determinism, DET.md §3):
+    /// renaming and SVFG construction iterate these sets, and SSA versions and
+    /// SVFG node ids follow that order. A set holds at most one MU, CHI or PHI
+    /// per region, so the order is total.
+    struct MRIdLess
+    {
+        template<class T>
+        bool operator()(const T* a, const T* b) const
+        {
+            return a->getMR()->getMRID() < b->getMR()->getMRID();
+        }
+    };
+    typedef OrderedSet<MU*, MRIdLess> MUSet;
+    typedef OrderedSet<CHI*, MRIdLess> CHISet;
+    typedef OrderedSet<PHI*, MRIdLess> PHISet;
 
     ///Define mem region set
     typedef MRGenerator::MRSet MRSet;

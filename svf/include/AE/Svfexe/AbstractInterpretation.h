@@ -40,6 +40,7 @@
 #include "AE/Svfexe/AEWTO.h"
 #include "AE/Svfexe/AbsExtAPI.h"
 #include "AE/Svfexe/DepOrder.h"
+#include "AE/Svfexe/DepControl.h"
 #include "AE/Svfexe/SVFIRAdapter.h"
 #include "AE/Svfexe/SummaryCache.h"
 #include "AE/Svfexe/PreRuntime.h"
@@ -389,6 +390,26 @@ protected:
         return dep_.get();
     }
     void depPrepare();
+    /// D-071/D-072: reachability by control dependence, one value per basic block (DepControl.h); null when off.
+    std::unique_ptr<DepControl> depCtl_;
+    /// Whether node is reached under the block rule: a block member reads its block's first node; a block's first
+    /// node is reached if a CD parent edge is live or the block post-dominates the entry block and the function
+    /// entry has a state. Only for nodes DepControl knows (depControlled).
+    bool depReached(const ICFGNode* node);
+    bool depControlled(const ICFGNode* node) const
+    {
+        return depCtl_ && !SVFUtil::isa<FunEntryICFGNode>(node) && node->getFun() &&
+               (depCtl_->entryOf(node) || depCtl_->parents(node));
+    }
+    /// A CD parent edge is live: its branch node has a state and the edge is feasible there (full-sparse: the J1
+    /// arm test, isArmLive).
+    virtual bool depEdgeLive(const IntraCFGEdge* edge);
+    /// D-072 transition gate (AE_DEP_STRICT, outside the phase): every state keeps the facet chain's lifetimes and
+    /// sizes as a shadow (BoxAddressDomain::chainShadow); every read compares the route-carried value with it and
+    /// aborts if the routed one is weaker (a freed object missing, a size not covering the chain's).
+    bool depDual_ = false;
+    void depCompareLifetime(const State& routed, SVF::Location location, const ICFGNode* node) const;
+    void depCompareSize(const State& routed, std::uint32_t base, const ICFGNode* node) const;
     /// AE_DEP_STRICT: whether two states carry the same in-edge facets
     /// (reachability and bottom, lifetimes, allocation sizes, walk markers).
     virtual bool depSameFacets(const State& before, const State& after) const
@@ -856,6 +877,16 @@ protected:
         pre::Dag dag;
         // Field-set keys of each component (E1), for the runtime check.
         std::vector<NodeBS> keyReads, keyAdds;
+        // AE_PRE_ACCESS_CHECK: each component's whole read and write sets.
+        std::vector<NodeBS> reads, writes;
+    };
+    struct AccessScope
+    {
+        bool pushed = false;
+        AccessScope(const PreList& list, std::uint32_t index);
+        ~AccessScope();
+        AccessScope(const AccessScope&) = delete;
+        AccessScope& operator=(const AccessScope&) = delete;
     };
     /// Field-set keys (Room #1688 E1). Field creation (GEP address
     /// computation, string models) and field-set walks (stores, byte-copy and

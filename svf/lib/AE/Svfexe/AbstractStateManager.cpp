@@ -459,7 +459,10 @@ void AbstractInterpretation::recordAllocationSize(const AddrStmt* address)
             result = multiply(result, bytes);
         }
     }
-    ensureState(node).observeAllocationSize(base->getId(), result);
+    State& target = ensureState(node);
+    target.observeAllocationSize(base->getId(), result);
+    if (State* shadow = target.writableChainShadow())
+        shadow->observeAllocationSize(base->getId(), result);
 }
 
 std::optional<AbstractInterpretation::AllocationSizeBounds>
@@ -479,6 +482,8 @@ AbstractInterpretation::getAllocationSizeAt(
                 allocation = addr;
     if (!AllocationSizeState())
         return allocation ? std::optional{getAllocaInstByteSize(allocation)} : std::nullopt;
+    if (depDual_ && hasAbsState(access))
+        depCompareSize(state(access), base.getId(), access);
     const auto* size = hasAbsState(access) ? state(access).allocationSize(base.getId()) : nullptr;
     if (!size)
         return std::nullopt;
@@ -708,6 +713,8 @@ SVF::Variable AbstractInterpretation::memoryVariable(
 {
     // Original's getIDFromAddr redirects freed-object accesses to its
     // BlackHole memory cell. This is an interpreter policy, not Address Top.
+    if (depDual_)
+        depCompareLifetime(denseState, adapter_.location(object), nullptr);
     if (denseState.lifetimes().mayBeFreed(adapter_.location(object)))
         return adapter_.contentVariable(*SVFUtil::cast<ObjVar>(
                                             svfir->getGNode(svfir->getBlackHoleNode())));
@@ -1333,8 +1340,12 @@ void AbstractInterpretation::updateMemoryValue(
 void AbstractInterpretation::markFreedMemory(SVF::Location location,
         const ICFGNode* node)
 {
-    if (!location.isNull())
-        ensureState(node).lifetimes().release(location);
+    if (location.isNull())
+        return;
+    State& target = ensureState(node);
+    target.lifetimes().release(location);
+    if (State* shadow = target.writableChainShadow())
+        shadow->lifetimes().release(location);
 }
 
 bool AbstractInterpretation::isFreedMemory(SVF::Location location,
@@ -1342,7 +1353,10 @@ bool AbstractInterpretation::isFreedMemory(SVF::Location location,
 {
     if (abstractTrace_.count(node) == 0 || location.isNull())
         return false;
-    return state(node).lifetimes().mayBeFreed(location);
+    const State& current = state(node);
+    if (depDual_)
+        depCompareLifetime(current, location, node);
+    return current.lifetimes().mayBeFreed(location);
 }
 
 void AbstractInterpretation::updateValue(const SVFVar* var,
@@ -1635,7 +1649,12 @@ AbstractInterpretation::staticMemoryCell(const ObjVar& object) const
     // the existing entry). The lookup after a skip runs with this thread's
     // shared hold back, so no insert can run beside it.
     pre::exclusive([&] { return staticMemoryCells_.find(&object) == staticMemoryCells_.end(); },
-                   [&] { created = &createStaticMemoryCell(object); });
+                   [&]
+    {
+        if (pre::tablesFrozen)
+            pre::grewAfterFreeze("static-cell", object.getId());
+        created = &createStaticMemoryCell(object);
+    });
     if (!created)
         created = &staticMemoryCells_.find(&object)->second;
     return *created;

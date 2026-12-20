@@ -54,8 +54,8 @@ public:
     //@{
     typedef Set<const CallICFGNode*> CallSiteSet;
     typedef PAG::CallSiteToFunPtrMap CallSiteToFunPtrMap;
-    typedef Set<const FunObjVar*> FunctionSet;
-    typedef OrderedMap<const CallICFGNode*, FunctionSet> CallEdgeMap;
+    typedef CallGraph::FunctionSet FunctionSet;  // id order (DET.md §3)
+    typedef CallGraph::CallEdgeMap CallEdgeMap;
     typedef SCCDetection<CallGraph*> CallGraphSCC;
     typedef Set<const GlobalObjVar*> VTableSet;
     typedef Set<const FunObjVar*> VFunSet;

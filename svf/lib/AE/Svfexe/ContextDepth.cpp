@@ -298,7 +298,11 @@ void AbstractInterpretation::capHavoc(const RetICFGNode* ret, const NodeBS& extr
     State& after = ensureState(ret);
     for (NodeID id : frees)
         if (const auto* object = svfir->getObjVar(id))
+        {
             after.lifetimes().release(adapter_.location(*object)); // may-freed (a join with the live path)
+            if (State* shadow = after.writableChainShadow())
+                shadow->lifetimes().release(adapter_.location(*object));
+        }
 }
 
 bool AbstractInterpretation::capTopEntry(const ICFGNode* node)

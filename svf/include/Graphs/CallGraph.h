@@ -34,6 +34,7 @@
 #include "SVFValues/SVFValue.h"
 #include "Graphs/ICFG.h"
 #include <set>
+#include "Util/IdOrder.h"
 
 namespace SVF
 {
@@ -244,8 +245,12 @@ public:
     typedef std::pair<const CallICFGNode*, const FunObjVar*> CallSitePair;
     typedef Map<CallSitePair, CallSiteID> CallSiteToIdMap;
     typedef Map<CallSiteID, CallSitePair> IdToCallSiteMap;
-    typedef Set<const FunObjVar*> FunctionSet;
-    typedef OrderedMap<const CallICFGNode*, FunctionSet> CallEdgeMap;
+    /// Callees and indirect call sites in id order, not address order
+    /// (determinism, DET.md §3): Andersen and PAGBuilder resolve indirect
+    /// calls in this order and number call sites as they go, and AE's
+    /// handleFunCall visits callees in it.
+    typedef OrderedSet<const FunObjVar*, IdLess> FunctionSet;
+    typedef OrderedMap<const CallICFGNode*, FunctionSet, IdLess> CallEdgeMap;
     typedef CallGraphEdgeSet::iterator CallGraphEdgeIter;
     typedef CallGraphEdgeSet::const_iterator CallGraphEdgeConstIter;
 

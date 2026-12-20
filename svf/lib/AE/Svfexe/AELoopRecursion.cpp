@@ -867,6 +867,7 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                 ActTaskScope task(actTask);
                 ContextScope scope(base);
                 KeyScope keys(list.keyReads[index], list.keyAdds[index]);
+                AccessScope access(list, index);
                 handleWTOComponent(list.comps[index], caller);
             });
         }

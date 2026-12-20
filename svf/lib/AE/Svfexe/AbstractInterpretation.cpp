@@ -27,6 +27,7 @@
 //
 
 #include <mutex>
+#include <functional>
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/ReadCheck.h"
 #include <chrono>
@@ -52,10 +53,29 @@
 #include <memory>
 #include <set>
 #include <utility>
+#include <sys/resource.h>
+#include <atomic>
 
 using namespace SVF;
 using namespace SVFUtil;
 namespace SVF { void aeLoopProfileActivation(const FunObjVar* fun); }
+namespace
+{
+// Determinism diagnostics (Boss #6301/#6304, test only).
+// AE_DET_TRACE=<file>: one line per activation and per indirect call, for first-divergence diffs between runs.
+// AE_DET_SORT_CALLEES=1: visit an indirect call's Andersen targets in id order instead of hash-set order.
+std::FILE* detTrace()
+{
+    static std::FILE* file = std::getenv("AE_DET_TRACE") ? std::fopen(std::getenv("AE_DET_TRACE"), "w") : nullptr;
+    return file;
+}
+std::mutex detTraceMutex;
+bool detSortCallees()
+{
+    static const bool on = std::getenv("AE_DET_SORT_CALLEES") != nullptr;
+    return on;
+}
+} // namespace
 namespace
 {
 std::mutex& componentMemoMutex()
@@ -63,6 +83,7 @@ std::mutex& componentMemoMutex()
     static std::mutex mutex;
     return mutex;
 }
+void fieldCensus(PAG* pag, const char* when);
 } // namespace
 
 
@@ -450,6 +471,10 @@ void AbstractInterpretation::analyse()
     if (ComponentMemoCheckOption() && memoRetPhase())
         summary::changedKeyRowsFlag() = true;
     analyzeFromAllProgEntries();
+    fieldCensus(svfir, "end");
+    if (pre::tablesFrozen)
+        SVFUtil::errs() << "AE_DEP_FROZEN growth=" << pre::grewAfterFreezeCount()
+                        << " layout=" << adapter_.memoryLayout().cells().size() << '\n';
     if (ComponentMemoEnabled() && ComponentMemoCallRule())
         SVFUtil::outs() << "AE_MEMO_CALL_RULE pass=" << label << " candidates=" << callrule::candidates
                         << " refused=" << callrule::refused << " recursive=" << callrule::recursive
@@ -691,6 +716,89 @@ void AbstractInterpretation::printExternalWriteCensus()
                     << " empty_pts_slot_loads_stored_through=" << emptySlotLoadStores << '\n';
 }
 
+namespace
+{
+// AE_FIELD_CENSUS (Boss #6423, D-069 cost): the field objects the total
+// prefill rule would create. A base b that is field-sensitive gets one field
+// per offset in [0, maxOffset(b)-1] (offset 0 is the base itself under
+// -ff-eq-base). "prefill" creates them all, prints time and peak RSS, exits.
+std::size_t peakRssBytes()
+{
+    struct rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+#if defined(__APPLE__)
+    return static_cast<std::size_t>(usage.ru_maxrss);
+#else
+    return static_cast<std::size_t>(usage.ru_maxrss) * 1024;
+#endif
+}
+
+void fieldCensus(PAG* pag, const char* when)
+{
+    const char* mode = std::getenv("AE_FIELD_CENSUS");
+    if (!mode)
+        return;
+    std::size_t bases = 0, insensitive = 0, dummy = 0, heap = 0, gep = 0;
+    std::size_t total = 0, missing = 0, ownedFields = 0;
+    std::size_t hist[6] = {0, 0, 0, 0, 0, 0}; // 1, 2-8, 9-64, 65-511, 512, >512
+    const bool ffEqBase = Options::FirstFieldEqBase();
+    std::vector<const BaseObjVar*> sensitive;
+    for (const auto& item : *pag)
+    {
+        const SVFVar* var = item.second;
+        if (SVFUtil::isa<GepObjVar>(var))
+        {
+            ++gep;
+            continue;
+        }
+        const auto* base = SVFUtil::dyn_cast<BaseObjVar>(var);
+        if (!base)
+            continue;
+        ++bases;
+        dummy += SVFUtil::isa<DummyObjVar>(base);
+        heap += SVFUtil::isa<HeapObjVar>(base);
+        if (base->isFieldInsensitive())
+        {
+            ++insensitive;
+            continue;
+        }
+        const u32_t max = base->getMaxFieldOffsetLimit();
+        hist[max <= 1 ? 0 : max <= 8 ? 1 : max <= 64 ? 2 : max < 512 ? 3 : max == 512 ? 4 : 5]++;
+        const std::size_t want = max - (ffEqBase ? 1 : 0);
+        total += want;
+        std::size_t have = 0;
+        for (u32_t off = ffEqBase ? 1 : 0; off < max; ++off)
+            have += pag->getGepObjNodeMap().count(std::make_pair(base->getId(), static_cast<APOffset>(off)));
+        ownedFields += have;
+        missing += want - have;
+        sensitive.push_back(base);
+    }
+    SVFUtil::errs() << "AE_FIELD_CENSUS when=" << when << " bases=" << bases << " insensitive=" << insensitive
+                    << " dummy=" << dummy << " heap=" << heap << " gep_objs=" << gep
+                    << " rule_fields=" << total << " existing_in_rule=" << ownedFields << " missing=" << missing
+                    << " max1=" << hist[0] << " max2_8=" << hist[1] << " max9_64=" << hist[2]
+                    << " max65_511=" << hist[3] << " max512=" << hist[4] << " max_gt512=" << hist[5]
+                    << " rss=" << peakRssBytes() << '\n';
+    if (std::string(mode) != "prefill" || std::string(when) != "start")
+        return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::size_t rss0 = peakRssBytes();
+    for (const BaseObjVar* base : sensitive)
+    {
+        for (u32_t off = 0; off < base->getMaxFieldOffsetLimit(); ++off)
+            pag->getGepObjVar(base, static_cast<APOffset>(off));
+        pag->getAllFieldsObjVars(base);
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::size_t after = 0;
+    for (const auto& item : *pag)
+        after += SVFUtil::isa<GepObjVar>(item.second);
+    SVFUtil::errs() << "AE_FIELD_PREFILL gep_objs=" << after << " created=" << (after - gep) << " seconds=" << secs
+                    << " rss_before=" << rss0 << " rss_after=" << peakRssBytes() << '\n';
+    std::exit(0);
+}
+} // namespace
+
 void AbstractInterpretation::analyzeFromAllProgEntries()
 {
     initCountedAllocationBases();
@@ -763,6 +871,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         assert(false && "No entry functions found for analysis");
         return;
     }
+    fieldCensus(svfir, "start");
     // handle Global ICFGNode of SVFModule
     handleGlobalNode();
     const ICFGNode* globalNode = icfg->getGlobalICFGNode();
@@ -1475,6 +1584,31 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
             watchInit.before = watchInit.status();
         }
     }
+    // AE_DET_TRACE_FUN=<name> (with AE_DET_TRACE): every handling of a node of that function, with whether
+    // the node has a state when handling starts and when it ends.
+    static const char* detFun = std::getenv("AE_DET_TRACE_FUN");
+    struct DetNodeTrace
+    {
+        AbstractInterpretation* self = nullptr;
+        const ICFGNode* node = nullptr;
+        ~DetNodeTrace()
+        {
+            if (!self)
+                return;
+            std::lock_guard<std::mutex> lock(detTraceMutex);
+            std::fprintf(detTrace(), "N %u end=%d\n", node->getId(), self->hasAbsState(node) ? 1 : 0);
+        }
+    } detNodeTrace;
+    if (detFun && detTrace() && node->getFun() && node->getFun()->getName() == detFun)
+    {
+        {
+            std::lock_guard<std::mutex> lock(detTraceMutex);
+            std::fprintf(detTrace(), "N %u start=%d kind=%d ctx=%zu\n", node->getId(), hasAbsState(node) ? 1 : 0,
+                         static_cast<int>(node->getNodeKind()), callContext().size());
+        }
+        detNodeTrace.self = this;
+        detNodeTrace.node = node;
+    }
     if (traceNodeText && node->getId() == std::strtoul(traceNodeText, nullptr, 10))
     {
         std::string context;
@@ -1602,6 +1736,11 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     callContext().push_back(caller);
     OvlAt ovlAt(nullptr);
     const FunObjVar* fun = funEntry->getFun();
+    if (std::FILE* trace = detTrace())
+    {
+        std::lock_guard<std::mutex> lock(detTraceMutex);
+        std::fprintf(trace, "F %u %u %zu %s\n", funEntry->getId(), caller ? caller->getId() : 0u, callContext().size(), fun->getName().c_str());
+    }
     if (activationCounts())
         ++activations()[fun->getName()];
     // The call rule's epochs, snapshots and records are shared tables written
@@ -1823,6 +1962,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             ActTaskScope task(actTask);
             ContextScope scope(base);
             KeyScope keys(list.keyReads[index], list.keyAdds[index]);
+            AccessScope access(list, index);
             runComponent(list.comps[index]);
         });
     }
@@ -2431,34 +2571,48 @@ void AbstractInterpretation::handleWTOComponent(const ICFGWTOComp* comp,
         const ICFGNode* node = singleton->getICFGNode();
         if (inputInstalled || mergeStatesFromPredecessors(node))
         {
-            // AE_DEP_STRICT (-ae-dep-order): a non-writer must leave the facets as its merge found them; an
-            // unlisted writer aborts here instead of changing rows (DEP-ORDER.md).
-            static const bool depStrict = std::getenv("AE_DEP_STRICT") != nullptr;
-            if (depStrict && dep_ && !dep_->writer(node))
-            {
-                std::optional<State> before;
-                {
-                    OvlAt ovlAt(node);
-                    before = state(node);
-                }
-                handleICFGNode(node);
-                OvlAt ovlAt(node);
-                if (!hasAbsState(node) || !depSameFacets(*before, state(node)))
-                {
-                    SVFUtil::errs() << "AE_DEP_STRICT: non-writer node " << node->getId() << " in "
-                                    << (node->getFun() ? node->getFun()->getName() : std::string("-"))
-                                    << " changed the facets: " << node->toString() << '\n';
-                    std::abort();
-                }
-            }
-            else
-                handleICFGNode(node);
+            handleICFGNode(node);
         }
     }
     else if (const ICFGCycleWTO* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
     {
         if (inputInstalled || mergeStatesFromPredecessors(cycle->head()->getICFGNode()))
+        {
+            static const char* watch = std::getenv("AE_DET_WATCH");
+            if (watch && detTrace())
+            {
+                std::lock_guard<std::mutex> lock(detTraceMutex);
+                std::fprintf(detTrace(), "R head=%u fun=%s ctx=%zu\n", cycle->head()->getICFGNode()->getId(),
+                             cycle->head()->getICFGNode()->getFun()->getName().c_str(), callContext().size());
+            }
             handleLoopOrRecursion(cycle, caller);
+        }
+        else if (const char* watch = std::getenv("AE_DET_WATCH"); watch && detTrace())
+        {
+            // AE_DET_WATCH=<node id>: name each skipped cycle (head without a state) that contains the node,
+            // and whether the node has a state at the time.
+            const NodeID target = static_cast<NodeID>(std::strtoul(watch, nullptr, 10));
+            std::function<bool(const ICFGWTOComp*)> contains = [&](const ICFGWTOComp* c)
+            {
+                if (const auto* one = SVFUtil::dyn_cast<ICFGSingletonWTO>(c))
+                    return one->getICFGNode()->getId() == target;
+                const auto* cyc = SVFUtil::cast<ICFGCycleWTO>(c);
+                if (cyc->head()->getICFGNode()->getId() == target)
+                    return true;
+                for (const ICFGWTOComp* sub : cyc->getWTOComponents())
+                    if (contains(sub))
+                        return true;
+                return false;
+            };
+            if (contains(cycle))
+            {
+                std::lock_guard<std::mutex> lock(detTraceMutex);
+                std::fprintf(detTrace(), "S head=%u fun=%s ctx=%zu watched_state=%d\n",
+                             cycle->head()->getICFGNode()->getId(),
+                             cycle->head()->getICFGNode()->getFun()->getName().c_str(), callContext().size(),
+                             hasAbsState(icfg->getICFGNode(target)) ? 1 : 0);
+            }
+        }
     }
 }
 
@@ -2477,26 +2631,97 @@ void AbstractInterpretation::depPrepare()
         refuse("needs -ae-walk-markers=false (D-067)");
     if (!RelationalOptions::AbsentTop())
         refuse("refuses -ae-absent-top=false (D-068)");
-    Set<const ICFGNode*> heads;
-    std::function<void(const ICFGWTOComp*)> walk = [&](const ICFGWTOComp* comp)
-    {
-        if (const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
+    // scatterCycleValues writes a cycle value back to its definition site.
+    // With -ae-widen-loop-values (default) that site is a cycle value's own
+    // definition, inside the cycle task's write set; the other branch writes
+    // values defined outside the cycle, which no task declares (Boss #6413 b).
+    if (!RelationalOptions::WidenLoopValues())
+        refuse("refuses -ae-widen-loop-values=false (undeclared scatter writes)");
+    // Field names are created at run time and whole-object operations
+    // enumerate the names that exist; D-070 removes that order effect. Until
+    // then the engine runs only field-insensitive, as every paper run does
+    // (Boss #6440).
+    if (Options::MaxFieldLimit() != 0)
+        refuse("needs -field-limit=0 until D-070 (field names created at run time)");
+    // Boss #6449: every object and its static memory cell are registered now,
+    // so neither table grows during the analysis (pre::tablesFrozen).
+    std::size_t registered = 0;
+    for (const auto& item : *svfir)
+        if (const auto* object = SVFUtil::dyn_cast<ObjVar>(item.second))
         {
-            heads.insert(cycle->head()->getICFGNode());
-            for (const ICFGWTOComp* inner : cycle->getWTOComponents())
-                walk(inner);
+            (void)locationOf(object);
+            (void)staticMemoryCell(*object);
+            ++registered;
         }
-    };
-    for (const auto& item : preAnalysis->getFuncToWTO())
-        for (const ICFGWTOComp* comp : item.second->getWTOComponents())
-            walk(comp);
-    dep_ = std::make_unique<DepFacets>();
-    dep_->build(*icfg, heads, [&](const CallICFGNode* call) { return isExtCall(call); }, false);
-    SVFUtil::errs() << "AE_DEP_WRITERS heads=" << heads.size();
-    for (int r = 0; r < DepFacets::NumReasons; ++r)
-        SVFUtil::errs() << ' ' << DepFacets::name(static_cast<DepFacets::Reason>(r)) << '='
-                        << dep_->count(static_cast<DepFacets::Reason>(r));
-    SVFUtil::errs() << '\n';
+    pre::tablesFrozen = true;
+    SVFUtil::errs() << "AE_DEP_REGISTERED objects=" << registered
+                    << " layout=" << adapter_.memoryLayout().cells().size() << '\n';
+    depCtl_ = std::make_unique<DepControl>();
+    depCtl_->build(*icfg);
+    depDual_ = std::getenv("AE_DEP_STRICT") != nullptr;
+    SVFUtil::errs() << "AE_DEP_CONTROL blocks=" << depCtl_->blocks() << " cd_edges=" << depCtl_->cdEdges()
+                    << " fake_exits=" << depCtl_->fakeExits() << " missing_edges=" << depCtl_->missingEdges()
+                    << " dual=" << depDual_ << '\n';
+}
+
+bool AbstractInterpretation::depReached(const ICFGNode* node)
+{
+    if (const ICFGNode* first = depCtl_->entryOf(node))
+        return hasAbsState(first);
+    const DepControl::Parents* parents = depCtl_->parents(node);
+    if (!parents)
+        return false;
+    if (parents->fromEntry && hasAbsState(icfg->getFunEntryICFGNode(node->getFun())))
+        return true;
+    for (const IntraCFGEdge* edge : parents->edges)
+        if (depEdgeLive(edge))
+            return true;
+    return false;
+}
+
+bool AbstractInterpretation::depEdgeLive(const IntraCFGEdge* edge)
+{
+    const ICFGNode* branch = edge->getSrcNode();
+    if (!hasAbsState(branch) || state(branch).isBottom())
+        return false;
+    return !edge->getCondition() || isBranchEdgeFeasibleAt(edge, branch);
+}
+
+void AbstractInterpretation::depCompareLifetime(const State& routed, SVF::Location location,
+        const ICFGNode* node) const
+{
+    const State* chain = routed.chainShadow();
+    if (!chain || location.isNull() || !chain->lifetimes().mayBeFreed(location) ||
+            routed.lifetimes().mayBeFreed(location))
+        return;
+    SVFUtil::errs() << "AE_DEP_DUAL node=" << (node ? (long long)node->getId() : -1LL) << " base="
+                    << svfir->getBaseObject(adapter_.object(location).getId())->getId() << " object="
+                    << adapter_.object(location).getId() << " kind=lifetime: the chain has it may-freed, the routes "
+                    << "do not" << (node ? " at " + node->toString().substr(0, 160) : std::string()) << '\n';
+    std::abort();
+}
+
+void AbstractInterpretation::depCompareSize(const State& routed, std::uint32_t base, const ICFGNode* node) const
+{
+    const State* chain = routed.chainShadow();
+    if (!chain)
+        return;
+    const Interval* expected = chain->allocationSize(base);
+    const Interval* got = routed.allocationSize(base);
+    static std::atomic<std::uint64_t> stronger{0};
+    if (!expected)
+    {
+        if (got && stronger.fetch_add(1) < 20)
+            SVFUtil::errs() << "AE_DEP_DUAL_STRONGER node=" << node->getId() << " base=" << base
+                            << " kind=size: routes have " << got->toString() << ", the chain none\n";
+        return;
+    }
+    if (got && expected->isSubsetOf(*got))
+        return;
+    SVFUtil::errs() << "AE_DEP_DUAL node=" << node->getId() << " base=" << base << " kind=size: chain "
+                    << expected->toString() << ", routes " << (got ? got->toString() : std::string("none"))
+                    << " at " << node->toString().substr(0, 160) << '\n';
+    std::abort();
 }
 
 void AbstractInterpretation::handleCallSite(const ICFGNode* node)
@@ -2611,7 +2836,19 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
     // Indirect call: use Andersen's call graph to get all resolved callees.
     if (callGraph->hasIndCSCallees(callNode))
     {
-        const auto& callees = callGraph->getIndCSCallees(callNode);
+        const auto& calleeSet = callGraph->getIndCSCallees(callNode);
+        std::vector<const FunObjVar*> callees(calleeSet.begin(), calleeSet.end());
+        if (detSortCallees())
+            std::sort(callees.begin(), callees.end(),
+                      [](const FunObjVar* a, const FunObjVar* b) { return a->getId() < b->getId(); });
+        if (std::FILE* trace = detTrace())
+        {
+            std::lock_guard<std::mutex> lock(detTraceMutex);
+            std::fprintf(trace, "I %u", callNode->getId());
+            for (const FunObjVar* callee : callees)
+                std::fprintf(trace, " %s", callee->getName().c_str());
+            std::fprintf(trace, "\n");
+        }
         for (const FunObjVar* callee : callees)
         {
             if (callee->isDeclaration() ||

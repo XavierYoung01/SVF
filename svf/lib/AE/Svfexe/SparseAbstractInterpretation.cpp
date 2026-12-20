@@ -21,6 +21,7 @@
 //===---------------------------------------------------------------------===//
 
 #include "AE/Svfexe/SparseAbstractInterpretation.h"
+#include "AE/Svfexe/DetStaticDump.h"
 #include "AE/Svfexe/NodeScalarReads.h"
 #include "AE/Svfexe/ReadCheck.h"
 #include "AE/Svfexe/RelationalOptions.h"
@@ -503,30 +504,16 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
     const ICFGNode* cappedCall = capped ? SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode() : nullptr;
     if (capped && !hasAbsState(cappedCall))
         return false;
-    // One merge. With `dep` (-ae-dep-order, DEP-ORDER.md) a non-writer joins its facet sources, and a writer reads
-    // an unconditional intra in-edge from a non-writer at that node's facet sources; without it, v1.10's merge.
-    const auto mergeInto = [&](State& merged, const DepFacets* dep, bool census) -> bool
+    // v1.10's merge over the in-edges. `chain` (D-072 dual check) joins each source's chain shadow instead of its
+    // propagated state, so the result is what the facet chain would carry.
+    const auto mergeInto = [&](State& merged, bool chain, bool census) -> bool
     {
+        const auto carried = [&](const State& source) { return chain ? chainOf(source) : propagatedState(source); };
         bool hasFeasiblePredecessor = false;
         if (capped)
         {
-            merged.joinWith(propagatedState(state(cappedCall)));
+            merged.joinWith(carried(state(cappedCall)));
             hasFeasiblePredecessor = true;
-        }
-        const auto plain = [&](const ICFGNode* source)
-        {
-            if (!hasAbsState(source))
-                return;
-            if (census)
-                preCensusRead(node, source, CensusRead::Flow);
-            merged.joinWith(propagatedState(state(source)));
-            hasFeasiblePredecessor = true;
-        };
-        if (dep && !dep->writer(node))
-        {
-            for (const ICFGNode* source : dep->sources(node))
-                plain(source);
-            return hasFeasiblePredecessor;
         }
         for (const ICFGEdge* edge : node->getInEdges())
         {
@@ -534,12 +521,6 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
             if (capped && SVFUtil::isa<RetCFGEdge>(edge)) continue;
             // C: other call sites are not read at all (overlays keep them elsewhere).
             if (SVFUtil::isa<CallCFGEdge>(edge) && !entryJoins(node, predecessor)) continue;
-            if (dep && !dep->writer(predecessor) && SVFUtil::isa<IntraCFGEdge>(edge) && !DepFacets::conditional(edge))
-            {
-                for (const ICFGNode* source : dep->sources(predecessor))
-                    plain(source);
-                continue;
-            }
             if (!hasAbsState(predecessor)) continue;
             const auto* branch = SVFUtil::dyn_cast<IntraCFGEdge>(edge);
             if (!branch && !SVFUtil::isa<CallCFGEdge>(edge) && !SVFUtil::isa<RetCFGEdge>(edge)) continue;
@@ -555,34 +536,45 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
                 std::optional<State> refined;
                 const BranchMemory decision = refineBranchMemory(branch, input, refined);
                 if (decision == BranchMemory::Infeasible) continue;
-                merged.joinWith(propagatedState(decision == BranchMemory::Unrefined &&
-                                                PreserveFeasibleBranchMemory() ? input : *refined));
+                merged.joinWith(carried(decision == BranchMemory::Unrefined &&
+                                        PreserveFeasibleBranchMemory() ? input : *refined));
             }
             else
-                merged.joinWith(propagatedState(state(predecessor)));
+                merged.joinWith(carried(state(predecessor)));
             hasFeasiblePredecessor = true;
         }
         return hasFeasiblePredecessor;
     };
     State merged = bottomState();
-    const DepFacets* dep = depFacets();
-    const bool hasFeasiblePredecessor = mergeInto(merged, dep, true);
-    // AE_DEP_CHECK (one thread): the v1.10 merge from the in-edges must give the same facets at every node.
-    static const bool depCheck = std::getenv("AE_DEP_CHECK") != nullptr;
-    if (dep && depCheck && !pre::inPhase())
+    bool hasFeasiblePredecessor = false;
+    const bool dual = depDual_ && !pre::inPhase();
+    std::optional<State> chain;
+    bool chainReached = false;
+    if (dual)
     {
         readcheck::Mute mute;
-        State legacy = bottomState();
-        const bool legacyFeasible = mergeInto(legacy, nullptr, false);
-        if (legacyFeasible != hasFeasiblePredecessor || (legacyFeasible && !legacy.isIdenticalTo(merged)))
+        chain.emplace(bottomState());
+        chainReached = mergeInto(*chain, true, false);
+    }
+    if (depControlled(node))
+    {
+        // -ae-dep-order (D-071, D-072): reachability by control dependence, one value per block; the state starts
+        // from the memory Top base with no facets. Lifetimes and sizes arrive on the routes (full-sparse merge).
+        hasFeasiblePredecessor = depReached(node);
+        if (hasFeasiblePredecessor)
+            merged = depBaseState();
+        if (dual && chainReached && !hasFeasiblePredecessor)
         {
-            SVFUtil::errs() << "AE_DEP_CHECK: node " << node->getId() << " in "
-                            << (node->getFun() ? node->getFun()->getName() : std::string("-")) << " ("
-                            << DepFacets::name(dep->reason(node)) << ") merges differently: feasible "
-                            << legacyFeasible << " -> " << hasFeasiblePredecessor << ": " << node->toString() << '\n';
+            SVFUtil::errs() << "AE_DEP_STRICT: the in-edge merge reaches node " << node->getId() << " in "
+                            << (node->getFun() ? node->getFun()->getName() : std::string("-"))
+                            << ", control dependence does not: " << node->toString() << '\n';
             std::abort();
         }
     }
+    else
+        hasFeasiblePredecessor = mergeInto(merged, false, true);
+    if (hasFeasiblePredecessor && dual)
+        merged.setChainShadow(std::make_shared<State>(chainReached ? std::move(*chain) : depBaseState()));
     if (hasFeasiblePredecessor)
         updateFlowState(node, std::move(merged));
     return hasFeasiblePredecessor;
@@ -767,6 +759,8 @@ void collectLoopExits(const ICFGWTOComp* component, Set<const ICFGNode*>& exits)
 
 FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
 {
+    // -ae-dep-order item 3 (D-072): frees, variable-size allocations and their reads become route events.
+    DepLifetimeSizeRoutes = RelationalOptions::DepOrder();
     SVFGBuilder builder(true);
     builder.buildFullSVFG(preAnalysis->getPointerAnalysis());
     Set<const ICFGNode*> loopExits;
@@ -780,6 +774,14 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
                      *svfir, SparseRoutesOption(), std::move(loopExits));
+    // AE_DET_STATIC_DUMP=<file> (diagnostic, DET.md §3): write the static id
+    // maps; AE_DET_STATIC_EXIT=1 then stops before the analysis.
+    if (const char* dumpFile = std::getenv("AE_DET_STATIC_DUMP"))
+    {
+        detStaticDump(dumpFile, *svfir, *icfg, *preAnalysis, *builder.getSVFG(), objRoutes_.get());
+        if (std::getenv("AE_DET_STATIC_EXIT"))
+            std::exit(0);
+    }
     // AE_ROUTE_SHAPE (diagnostic): route edges by where they cross functions.
     // body_from_other counts routes from another function's node straight
     // into a body node (neither entry nor return site), the C1 body class.
@@ -839,6 +841,24 @@ FullSparseAbstractInterpretation::~FullSparseAbstractInterpretation() = default;
 
 FullSparseAbstractInterpretation::State FullSparseAbstractInterpretation::
 propagatedState(const State& source) const
+{
+    // -ae-dep-order: no state rides a whole-state chain (D-072); facets travel on the routes.
+    if (depCtl_)
+        return source.isBottom() ? bottomState() : topState();
+    return facetState(source);
+}
+
+FullSparseAbstractInterpretation::State FullSparseAbstractInterpretation::chainOf(const State& source) const
+{
+    if (source.isBottom())
+        return bottomState();
+    if (const State* shadow = source.chainShadow())
+        return *shadow;
+    return facetState(source);
+}
+
+FullSparseAbstractInterpretation::State FullSparseAbstractInterpretation::
+facetState(const State& source) const
 {
     if (source.isBottom())
         return bottomState();
@@ -1093,11 +1113,91 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const bool traceLoad = traceWalkRoutes && std::any_of(statements.begin(), statements.end(),
         [](const SVFStmt* statement) { return SVFUtil::isa<LoadStmt>(statement); });
     std::vector<std::uint32_t> boundIds;
+    Map<const IntraCFGEdge*, bool> armLive;
+    const bool entry = SVFUtil::isa<FunEntryICFGNode>(node);
+    // J1: the bases of a route edge that arrive only by passing a branch edge that is not live at its branch.
+    const auto droppedOn = [&](const SparseObjEdge* edge)
+    {
+        NodeBS dropped;
+        if (const auto* arrivals = objRoutes_->getArrivals(edge))
+        {
+            NodeBS live;
+            for (const auto& [passed, bases] : arrivals->passed)
+            {
+                NodeBS pending = bases;
+                pending.intersectWithComplement(arrivals->direct);
+                if (pending.empty())
+                    continue;
+                dropped |= pending;
+                auto known = armLive.find(passed);
+                if (known == armLive.end())
+                {
+                    preCensusRead(node, passed->getSrcNode(), CensusRead::Arm);
+                    known = armLive.emplace(passed, isArmLive(passed)).first;
+                }
+                if (known->second)
+                    live |= pending;
+            }
+            dropped.intersectWithComplement(live);
+        }
+        return dropped;
+    };
+    // -ae-dep-order (D-072): lifetimes and allocation sizes are per-object values on the routes. A route edge from
+    // a live source carries each of its bases' freed marks (base and fields) and allocation size, under the same
+    // source, branch and J1 tests the contents pass below. Done first so the freed status is final before
+    // contents are mapped (a freed object's contents live in the black-hole cell).
+    if (depCtl_)
+        for (const auto* edge : edges)
+        {
+            const auto* sourceNode = edge->getSrcNode();
+            const ICFGNode* source = sourceNode->getICFGNode();
+            if (entry && source != node && SVFUtil::isa<CallICFGNode>(source) && !entryJoins(node, source))
+                continue;
+            // A capped call never ran its callees: the bases routed from their exits keep the lifetimes and sizes
+            // that reached the call (the call's chi reads them; capHavoc then adds the capped frees).
+            const bool cappedExit = capped && source != node && SVFUtil::isa<FunExitICFGNode>(source);
+            const ICFGNode* from = cappedExit ? SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode() : source;
+            const State* input = from == node ? (previous ? &*previous : nullptr)
+                                 : (hasAbsState(from) ? &state(from) : nullptr);
+            if (!input || input->isBottom())
+                continue;
+            std::optional<State> refined;
+            if (!cappedExit && sourceNode->branch)
+            {
+                const BranchMemory decision = refineBranchMemory(sourceNode->branch, *input, refined);
+                if (decision == BranchMemory::Infeasible ||
+                        (decision == BranchMemory::Unrefined && !PreserveFeasibleBranchMemory()))
+                    continue;
+            }
+            const NodeBS dropped = cappedExit ? NodeBS() : droppedOn(edge);
+            const bool anyFreed = !input->lifetimes().isBottom();
+            for (NodeID base : edge->getBases())
+            {
+                if (dropped.test(base))
+                    continue;
+                if (anyFreed)
+                {
+                    const BaseObjVar* baseObject = svfir->getBaseObject(base);
+                    const auto release = [&](NodeID id)
+                    {
+                        const auto* object = svfir->getObjVar(id);
+                        if (!object)
+                            return;
+                        const Location location = adapter_.location(*object);
+                        if (input->lifetimes().mayBeFreed(location))
+                            merged.lifetimes().release(location);
+                    };
+                    release(base);
+                    for (NodeID id : svfir->getAllFieldsObjVars(baseObject))
+                        release(id);
+                }
+                if (const Interval* size = input->allocationSize(base))
+                    merged.observeAllocationSize(base, *size);
+            }
+        }
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
-    Map<const IntraCFGEdge*, bool> armLive;
     CensusAt censusAt(node);
-    const bool entry = SVFUtil::isa<FunEntryICFGNode>(node);
     for (const auto* edge : edges)
     {
         const auto* sourceNode = edge->getSrcNode();
@@ -1140,28 +1240,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
         }
         // J1: a base that reached this node only by passing a branch counts
         // only if one of the branch edges it passed is feasible there.
-        NodeBS dropped;
-        if (const auto* arrivals = objRoutes_->getArrivals(edge))
-        {
-            NodeBS live;
-            for (const auto& [passed, bases] : arrivals->passed)
-            {
-                NodeBS pending = bases;
-                pending.intersectWithComplement(arrivals->direct);
-                if (pending.empty())
-                    continue;
-                dropped |= pending;
-                auto known = armLive.find(passed);
-                if (known == armLive.end())
-                {
-                    preCensusRead(node, passed->getSrcNode(), CensusRead::Arm);
-                    known = armLive.emplace(passed, isArmLive(passed)).first;
-                }
-                if (known->second)
-                    live |= pending;
-            }
-            dropped.intersectWithComplement(live);
-        }
+        const NodeBS dropped = droppedOn(edge);
         static const char* probeNode = std::getenv("AE_PROBE_MERGE");
         if (probeNode && node->getId() == (NodeID)std::atoi(probeNode))
         {

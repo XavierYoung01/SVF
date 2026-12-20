@@ -78,7 +78,7 @@ BoxAddressDomain::BoxAddressDomain(
 BoxAddressDomain::BoxAddressDomain(const BoxAddressDomain& other)
     : numerical_(cloneNumerical(*other.numerical_)),
       memoryLayout_(other.memoryLayout_), addresses_(other.addresses_),
-      lifetimes_(other.lifetimes_),
+      lifetimes_(other.lifetimes_), chainShadow_(other.chainShadow_),
       allocationSizes_(other.allocationSizes_), walkMarkers_(other.walkMarkers_),
       trackInitialization_(other.trackInitialization_),
       numericalInitialization_(other.numericalInitialization_),
@@ -94,6 +94,7 @@ BoxAddressDomain& BoxAddressDomain::operator=(const BoxAddressDomain& other)
     memoryLayout_ = other.memoryLayout_;
     addresses_ = other.addresses_;
     lifetimes_ = other.lifetimes_;
+    chainShadow_ = other.chainShadow_;
     allocationSizes_ = other.allocationSizes_;
     walkMarkers_ = other.walkMarkers_;
     trackInitialization_ = other.trackInitialization_;
