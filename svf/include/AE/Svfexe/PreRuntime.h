@@ -17,6 +17,7 @@
 #ifndef SVF_AE_PRE_RUNTIME_H
 #define SVF_AE_PRE_RUNTIME_H
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -65,6 +66,27 @@ void exclusive(const std::function<bool()>& needed, const std::function<void()>&
 bool inExclusive();
 
 void printStats();
+
+/// AE_PRE_ACCESS_CHECK (Boss #6413, RUNTIME-REVIEW.md condition 1): every access to a node table (NodeSlots.h) during
+/// the phase must lie in the running task's declared sets; a miss aborts (=count: count and print the first 50).
+/// `frame`: the slot sits in an activation frame. Set before the phase; one load per access when off.
+extern bool accessOn;
+void accessSlow(std::size_t node, bool write, bool frame);
+inline void access(std::size_t node, bool write, bool frame)
+{
+    if (accessOn)
+        accessSlow(node, write, frame);
+}
+/// The running task's sets (pointers stay valid for the task). rep: the component's node (head or singleton).
+void accessPush(const void* reads, const void* writes, std::size_t rep);
+void accessPop();
+
+/// Boss #6449 (owner principle): under -ae-dep-order every object and its static memory cell are registered before
+/// the analysis; afterwards the layout and the static-cell table are read-only. A growth after the freeze is counted
+/// and, under AE_DEP_STRICT, aborts. `table` names the table, `id` the object.
+extern bool tablesFrozen;
+void grewAfterFreeze(const char* table, std::size_t id);
+std::uint64_t grewAfterFreezeCount();
 
 /// AE_PRE_SPAN: a clock reading (0 when off) and time inside the current task
 /// that could be split across threads (large memory merges, route b).

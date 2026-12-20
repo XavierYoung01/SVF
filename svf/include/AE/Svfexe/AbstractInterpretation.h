@@ -856,6 +856,16 @@ protected:
         pre::Dag dag;
         // Field-set keys of each component (E1), for the runtime check.
         std::vector<NodeBS> keyReads, keyAdds;
+        // AE_PRE_ACCESS_CHECK: each component's whole read and write sets.
+        std::vector<NodeBS> reads, writes;
+    };
+    struct AccessScope
+    {
+        bool pushed = false;
+        AccessScope(const PreList& list, std::uint32_t index);
+        ~AccessScope();
+        AccessScope(const AccessScope&) = delete;
+        AccessScope& operator=(const AccessScope&) = delete;
     };
     /// Field-set keys (Room #1688 E1). Field creation (GEP address
     /// computation, string models) and field-set walks (stores, byte-copy and

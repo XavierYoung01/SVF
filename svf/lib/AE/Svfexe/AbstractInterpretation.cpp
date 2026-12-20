@@ -52,6 +52,7 @@
 #include <memory>
 #include <set>
 #include <utility>
+#include <sys/resource.h>
 
 using namespace SVF;
 using namespace SVFUtil;
@@ -63,6 +64,7 @@ std::mutex& componentMemoMutex()
     static std::mutex mutex;
     return mutex;
 }
+void fieldCensus(PAG* pag, const char* when);
 } // namespace
 
 
@@ -450,6 +452,10 @@ void AbstractInterpretation::analyse()
     if (ComponentMemoCheckOption() && memoRetPhase())
         summary::changedKeyRowsFlag() = true;
     analyzeFromAllProgEntries();
+    fieldCensus(svfir, "end");
+    if (pre::tablesFrozen)
+        SVFUtil::errs() << "AE_DEP_FROZEN growth=" << pre::grewAfterFreezeCount()
+                        << " layout=" << adapter_.memoryLayout().cells().size() << '\n';
     if (ComponentMemoEnabled() && ComponentMemoCallRule())
         SVFUtil::outs() << "AE_MEMO_CALL_RULE pass=" << label << " candidates=" << callrule::candidates
                         << " refused=" << callrule::refused << " recursive=" << callrule::recursive
@@ -691,6 +697,89 @@ void AbstractInterpretation::printExternalWriteCensus()
                     << " empty_pts_slot_loads_stored_through=" << emptySlotLoadStores << '\n';
 }
 
+namespace
+{
+// AE_FIELD_CENSUS (Boss #6423, D-069 cost): the field objects the total
+// prefill rule would create. A base b that is field-sensitive gets one field
+// per offset in [0, maxOffset(b)-1] (offset 0 is the base itself under
+// -ff-eq-base). "prefill" creates them all, prints time and peak RSS, exits.
+std::size_t peakRssBytes()
+{
+    struct rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+#if defined(__APPLE__)
+    return static_cast<std::size_t>(usage.ru_maxrss);
+#else
+    return static_cast<std::size_t>(usage.ru_maxrss) * 1024;
+#endif
+}
+
+void fieldCensus(PAG* pag, const char* when)
+{
+    const char* mode = std::getenv("AE_FIELD_CENSUS");
+    if (!mode)
+        return;
+    std::size_t bases = 0, insensitive = 0, dummy = 0, heap = 0, gep = 0;
+    std::size_t total = 0, missing = 0, ownedFields = 0;
+    std::size_t hist[6] = {0, 0, 0, 0, 0, 0}; // 1, 2-8, 9-64, 65-511, 512, >512
+    const bool ffEqBase = Options::FirstFieldEqBase();
+    std::vector<const BaseObjVar*> sensitive;
+    for (const auto& item : *pag)
+    {
+        const SVFVar* var = item.second;
+        if (SVFUtil::isa<GepObjVar>(var))
+        {
+            ++gep;
+            continue;
+        }
+        const auto* base = SVFUtil::dyn_cast<BaseObjVar>(var);
+        if (!base)
+            continue;
+        ++bases;
+        dummy += SVFUtil::isa<DummyObjVar>(base);
+        heap += SVFUtil::isa<HeapObjVar>(base);
+        if (base->isFieldInsensitive())
+        {
+            ++insensitive;
+            continue;
+        }
+        const u32_t max = base->getMaxFieldOffsetLimit();
+        hist[max <= 1 ? 0 : max <= 8 ? 1 : max <= 64 ? 2 : max < 512 ? 3 : max == 512 ? 4 : 5]++;
+        const std::size_t want = max - (ffEqBase ? 1 : 0);
+        total += want;
+        std::size_t have = 0;
+        for (u32_t off = ffEqBase ? 1 : 0; off < max; ++off)
+            have += pag->getGepObjNodeMap().count(std::make_pair(base->getId(), static_cast<APOffset>(off)));
+        ownedFields += have;
+        missing += want - have;
+        sensitive.push_back(base);
+    }
+    SVFUtil::errs() << "AE_FIELD_CENSUS when=" << when << " bases=" << bases << " insensitive=" << insensitive
+                    << " dummy=" << dummy << " heap=" << heap << " gep_objs=" << gep
+                    << " rule_fields=" << total << " existing_in_rule=" << ownedFields << " missing=" << missing
+                    << " max1=" << hist[0] << " max2_8=" << hist[1] << " max9_64=" << hist[2]
+                    << " max65_511=" << hist[3] << " max512=" << hist[4] << " max_gt512=" << hist[5]
+                    << " rss=" << peakRssBytes() << '\n';
+    if (std::string(mode) != "prefill" || std::string(when) != "start")
+        return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::size_t rss0 = peakRssBytes();
+    for (const BaseObjVar* base : sensitive)
+    {
+        for (u32_t off = 0; off < base->getMaxFieldOffsetLimit(); ++off)
+            pag->getGepObjVar(base, static_cast<APOffset>(off));
+        pag->getAllFieldsObjVars(base);
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::size_t after = 0;
+    for (const auto& item : *pag)
+        after += SVFUtil::isa<GepObjVar>(item.second);
+    SVFUtil::errs() << "AE_FIELD_PREFILL gep_objs=" << after << " created=" << (after - gep) << " seconds=" << secs
+                    << " rss_before=" << rss0 << " rss_after=" << peakRssBytes() << '\n';
+    std::exit(0);
+}
+} // namespace
+
 void AbstractInterpretation::analyzeFromAllProgEntries()
 {
     initCountedAllocationBases();
@@ -763,6 +852,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
         assert(false && "No entry functions found for analysis");
         return;
     }
+    fieldCensus(svfir, "start");
     // handle Global ICFGNode of SVFModule
     handleGlobalNode();
     const ICFGNode* globalNode = icfg->getGlobalICFGNode();
@@ -1823,6 +1913,7 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
             ActTaskScope task(actTask);
             ContextScope scope(base);
             KeyScope keys(list.keyReads[index], list.keyAdds[index]);
+            AccessScope access(list, index);
             runComponent(list.comps[index]);
         });
     }
@@ -2477,6 +2568,31 @@ void AbstractInterpretation::depPrepare()
         refuse("needs -ae-walk-markers=false (D-067)");
     if (!RelationalOptions::AbsentTop())
         refuse("refuses -ae-absent-top=false (D-068)");
+    // scatterCycleValues writes a cycle value back to its definition site.
+    // With -ae-widen-loop-values (default) that site is a cycle value's own
+    // definition, inside the cycle task's write set; the other branch writes
+    // values defined outside the cycle, which no task declares (Boss #6413 b).
+    if (!RelationalOptions::WidenLoopValues())
+        refuse("refuses -ae-widen-loop-values=false (undeclared scatter writes)");
+    // Field names are created at run time and whole-object operations
+    // enumerate the names that exist; D-070 removes that order effect. Until
+    // then the engine runs only field-insensitive, as every paper run does
+    // (Boss #6440).
+    if (Options::MaxFieldLimit() != 0)
+        refuse("needs -field-limit=0 until D-070 (field names created at run time)");
+    // Boss #6449: every object and its static memory cell are registered now,
+    // so neither table grows during the analysis (pre::tablesFrozen).
+    std::size_t registered = 0;
+    for (const auto& item : *svfir)
+        if (const auto* object = SVFUtil::dyn_cast<ObjVar>(item.second))
+        {
+            (void)locationOf(object);
+            (void)staticMemoryCell(*object);
+            ++registered;
+        }
+    pre::tablesFrozen = true;
+    SVFUtil::errs() << "AE_DEP_REGISTERED objects=" << registered
+                    << " layout=" << adapter_.memoryLayout().cells().size() << '\n';
     Set<const ICFGNode*> heads;
     std::function<void(const ICFGWTOComp*)> walk = [&](const ICFGWTOComp* comp)
     {

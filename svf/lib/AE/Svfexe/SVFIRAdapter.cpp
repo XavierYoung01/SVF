@@ -152,7 +152,11 @@ void SVFIRAdapter::registerObject(const ObjVar& object) const
         pre::exclusive([&]
         {
             if (!memoryLayout_.contains(key))
+            {
+                if (pre::tablesFrozen)
+                    pre::grewAfterFreeze("layout", object.getId());
                 memoryLayout_.extend(key, contentVariable(object));
+            }
         });
 }
 

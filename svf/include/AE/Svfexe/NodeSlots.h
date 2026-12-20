@@ -233,7 +233,7 @@ public:
     std::size_t erase(key_type key)
     {
         std::size_t index = key->getId();
-        Slots* slots = locate(index);
+        Slots* slots = locate(index, true);
         if (!slots || index >= slots->size() || !(*slots)[index])
             return 0;
         (*slots)[index].reset();
@@ -306,21 +306,23 @@ private:
     }
     /// The slot vector holding node `index`, with index rewritten to the
     /// node's position in it: an activation frame's table or the shared one.
-    Slots* locate(std::size_t& index)
+    Slots* locate(std::size_t& index, bool write = false)
     {
         if (overlay_ >= 0 && ovl::on)
             if (ovl::Frame* frame = ovl::resolve(index))
             {
+                pre::access(index, write, true);
                 index = ovl::localOf[index];
                 return static_cast<Slots*>(ovl::table(frame, static_cast<std::uint32_t>(overlay_),
                                                       &makeSlots, &dropSlots, &keepSlot));
             }
+        pre::access(index, write, false);
         return &slots_;
     }
     std::unique_ptr<value_type>& slotFor(key_type key, Slots*& slots, std::size_t& index)
     {
         index = key->getId();
-        slots = locate(index);
+        slots = locate(index, true);
         if (slots != &slots_)
             return (*slots)[index];
         if (index >= slots_.size())
@@ -395,6 +397,7 @@ public:
     std::size_t count(key_type key) const
     {
         const std::size_t index = key->getId();
+        pre::access(index, false, false);
         return index < slots_.size() && __atomic_load_n(&slots_[index], __ATOMIC_RELAXED) ? 1 : 0;
     }
     const_iterator find(key_type key) const
@@ -404,6 +407,7 @@ public:
     std::pair<iterator, bool> insert(key_type key)
     {
         const std::size_t index = key->getId();
+        pre::access(index, true, false);
         if (index >= slots_.size())
         {
             if (pre::inPhase())
@@ -423,6 +427,7 @@ public:
     std::size_t erase(key_type key)
     {
         const std::size_t index = key->getId();
+        pre::access(index, true, false);
         if (index >= slots_.size() || !__atomic_exchange_n(&slots_[index], nullptr, __ATOMIC_RELAXED))
             return 0;
         size_.fetch_sub(1, std::memory_order_relaxed);

@@ -1635,7 +1635,12 @@ AbstractInterpretation::staticMemoryCell(const ObjVar& object) const
     // the existing entry). The lookup after a skip runs with this thread's
     // shared hold back, so no insert can run beside it.
     pre::exclusive([&] { return staticMemoryCells_.find(&object) == staticMemoryCells_.end(); },
-                   [&] { created = &createStaticMemoryCell(object); });
+                   [&]
+    {
+        if (pre::tablesFrozen)
+            pre::grewAfterFreeze("static-cell", object.getId());
+        created = &createStaticMemoryCell(object);
+    });
     if (!created)
         created = &staticMemoryCells_.find(&object)->second;
     return *created;
