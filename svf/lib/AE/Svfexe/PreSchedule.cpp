@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <execinfo.h>
 
 using namespace SVF;
 
@@ -236,6 +237,16 @@ void pre::accessSlow(std::size_t node, bool write, bool frame)
     std::fprintf(stderr, "AE_PRE_ACCESS_MISS %s of node %zu%s outside the sets of task %zu (depth %zu)\n  node: %s\n  task: %s\n",
                  write ? "write" : "read", node, frame ? " (frame)" : "", top.rep, accessStack.size(),
                  describe(node).c_str(), describe(top.rep).c_str());
+    // AE_PRE_ACCESS_BT=1 (diagnostic): the reading site, to name the state an undeclared access touches (#6472).
+    static const bool bt = std::getenv("AE_PRE_ACCESS_BT") != nullptr;
+    if (bt)
+    {
+        void* frames[12];
+        const int n = backtrace(frames, 12);
+        std::fflush(stderr);
+        if (n > 2)
+            backtrace_symbols_fd(frames + 2, n - 2, 2);
+    }
     if (!accessCount)
         std::abort();
 }

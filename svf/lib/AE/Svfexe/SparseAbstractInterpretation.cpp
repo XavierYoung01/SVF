@@ -440,6 +440,13 @@ void SemiSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
             return; // the activating site's actuals: preEntrySiteReads
         add(operand, false);
     });
+    // -ae-dep-order (D-071): a block's first node tests its CD parent edges at their branches (depReached ->
+    // isArmLive), reading each condition's operands as a branch in-edge's test does.
+    if (depControlled(node))
+        if (const DepControl::Parents* parents = depCtl_->parents(node))
+            for (const IntraCFGEdge* edge : parents->edges)
+                forEachBranchEdgeRead(edge, readHooks(), ScalarRead::EdgeCondition,
+                                      [&](const SVFVar* operand, ScalarRead, const ICFGNode*) { add(operand, false); });
     for (const SVFStmt* statement : node->getSVFStmts())
         add(statement->getDstNode(), !SVFUtil::isa<StoreStmt>(statement));
     if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
