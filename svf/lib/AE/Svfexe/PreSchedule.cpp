@@ -984,6 +984,7 @@ std::uint64_t hitsCContext = 0;
 std::atomic<std::uint64_t> inputRunMismatch{0};
 std::atomic<std::uint64_t> memoStored{0};
 std::atomic<std::uint64_t> splitOverlay{0}; // split hits served by a record moved from the previous activation
+std::atomic<std::uint64_t> trimmedChildren{0}; // memory fix: callee frames trimmed when their caller's activation ended
 std::atomic<std::uint64_t> touchedPut{0}; // item 6: hit nodes touched first (copied from the previous generation)
 
 struct Frame
@@ -1032,6 +1033,32 @@ struct Frame
         live.fetch_sub(1);
     }
     /// Keep the exit node's tables only (a record kept for a return site).
+    /// Item 6 memory fix (Boss #7198): an in-place frame whose owner's activation ended keeps only its exit, valid
+    /// for its last run (a hit in the owner's next activation carries it to a return site, as the old trimmed
+    /// record did). Its own children, previous generation, memo and head runs go; a later activation from the call
+    /// string starts empty and cannot hit.
+    void trimInPlace()
+    {
+        records.clear();
+        headRun.clear();
+        memo.clear();
+        const std::uint32_t exit = exitLocal[fun];
+        for (std::size_t t = 0; t < tables.size(); ++t)
+        {
+            if (tables[t])
+                keeps[t](tables[t], exit);
+            if (t < prevTables.size() && prevTables[t])
+                keeps[t](prevTables[t], UINT32_MAX);
+        }
+        for (std::size_t i = 0; i < producer.size(); ++i)
+        {
+            prevStamp[i].store(0, std::memory_order_relaxed);
+            if (i == exit)
+                continue;
+            producer[i] = 0;
+            stamp[i].store(0, std::memory_order_relaxed);
+        }
+    }
     void trimToExit()
     {
         prev.reset();
@@ -1338,7 +1365,7 @@ void AbstractInterpretation::ovlReport()
     for (const auto& [key, record] : ovl::sharedRecords)
         sharedTables += record ? 1 : 0;
     std::fprintf(stderr, "AE_OVL_STATS frames=%llu peak_live=%llu live_end=%llu prev_taken=%llu records_stored=%llu "
-                 "records_moved=%llu hits=%llu hits_c_context=%llu input_run_mismatch=%llu via_reads=%llu via_absent=%llu fallbacks=%llu shared_records=%zu memo_inputs=%zu memo_frames=%llu split_overlay=%llu touched_put=%llu\n",
+                 "records_moved=%llu hits=%llu hits_c_context=%llu input_run_mismatch=%llu via_reads=%llu via_absent=%llu fallbacks=%llu shared_records=%zu memo_inputs=%zu memo_frames=%llu split_overlay=%llu touched_put=%llu trimmed_children=%llu\n",
                  (unsigned long long)ovl::made.load(), (unsigned long long)ovl::peak.load(),
                  (unsigned long long)ovl::live.load(), (unsigned long long)ovl::prevTaken.load(),
                  (unsigned long long)ovl::recordsStored.load(), (unsigned long long)ovl::recordsMoved.load(),
@@ -1348,7 +1375,7 @@ void AbstractInterpretation::ovlReport()
                  (unsigned long long)ovl::viaAbsent.load(),
                  (unsigned long long)ovl::fallbacks.load(), sharedTables, componentMemo_.inputs.size(),
                  (unsigned long long)ovl::memoStored.load(), (unsigned long long)ovl::splitOverlay.load(),
-                 (unsigned long long)ovl::touchedPut.load());
+                 (unsigned long long)ovl::touchedPut.load(), (unsigned long long)ovl::trimmedChildren.load());
     // Post-analysis reads (digest, reports) see the shared slots only.
     ovl::sharedRecords.clear();
     ovl::on = false;
@@ -1659,6 +1686,16 @@ AbstractInterpretation::ActScope::~ActScope()
     if (engine->ovlDigestOn_)
         engine->ovlDigestActivation(done);
     ovl::top = done->parent;
+    // Memory fix: the activation's callee frames served reuse within it; keep their exits only (their own children
+    // go with them), so frames live as long as their caller's activation, as before item 6.
+    {
+        std::lock_guard<std::mutex> guard(done->mutex);
+        for (auto& [key, child] : done->records)
+        {
+            child->trimInPlace();
+            ++ovl::trimmedChildren;
+        }
+    }
     done->busy.store(false);
     if (ownsFrame)
         delete done;
