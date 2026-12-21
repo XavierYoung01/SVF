@@ -1457,7 +1457,9 @@ bool AbstractInterpretation::exactMemoOn()
         const char* value = std::getenv("AE_EXACT_MEMO");
         return !value || std::string(value) != "0";
     }();
-    return enabled && ovl::on;
+    // Reviewer #7329: only under D-076 (no callee subtree reaches a shared-slot recursive function) and
+    // AE_OVL_STRICT (the paper configuration's checks).
+    return enabled && ovl::on && ovl::strict && recTopOn();
 }
 
 bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr, std::optional<ExactProbe>& probe)
@@ -1530,6 +1532,10 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
         return false;
     }
     input->layoutGeneration = summaryGeneration();
+    // Reviewer #7329: the overflow detector's GEP offset table changes detection (as in the component memo's key).
+    for (const auto& detector : detectors)
+        if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
+            input->gepOffsetRevision = overflow->gepOffsetRevision();
     std::vector<NodeID> key = ovl::contextIds(callContext());
     key.push_back(static_cast<NodeID>(frame->fun));
     std::shared_ptr<exact::Entry> found;
@@ -1590,6 +1596,8 @@ void AbstractInterpretation::exactMemoStore(const ICFGNode* entry, void* framePt
 
 void AbstractInterpretation::ovlReport()
 {
+    if (ovl::on && !exactMemoOn())
+        std::fprintf(stderr, "AE_EXACT_MEMO off strict=%d d076=%d\n", ovl::strict ? 1 : 0, recTopOn() ? 1 : 0);
     if (exactMemoOn())
     {
         std::fprintf(stderr, "AE_EXACT_MEMO hits=%llu misses=%llu stored=%llu unreachable=%llu entries=%zu "
