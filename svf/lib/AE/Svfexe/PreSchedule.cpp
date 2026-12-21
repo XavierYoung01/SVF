@@ -1433,7 +1433,7 @@ struct Entry
 };
 std::mutex mutex;
 std::map<std::vector<NodeID>, std::shared_ptr<Entry>> memo;
-std::atomic<std::uint64_t> hits{0}, misses{0}, stored{0}, unreachable{0}, exitSlots{0};
+std::atomic<std::uint64_t> hits{0}, misses{0}, stored{0}, unreachable{0}, exitSlots{0}, noExit{0};
 std::atomic<std::uint64_t> checked{0}, checkDiffs{0}; // AE_EXACT_MEMO_CHECK: hits re-run and compared
 std::atomic<std::uint64_t> checkDiffTable[8];           // per table (0 trace, 1 defined, 2 memo-contexts, 3 support)
 bool checkMode()
@@ -1464,6 +1464,12 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
 {
     auto* frame = static_cast<ovl::Frame*>(framePtr);
     const FunObjVar* fun = entry->getFun();
+    // A callee whose WTO has no exit node (it never returns) has nothing to put back: not memoized.
+    if (ovl::exitLocal[frame->fun] == UINT32_MAX)
+    {
+        ++exact::noExit;
+        return false;
+    }
     // The entry's merged input, probed as the component memo probes a head (merge, read, restore), inside the entry
     // component's own key and access scopes when the phase runs.
     std::optional<ComponentInput> input;
@@ -1587,11 +1593,12 @@ void AbstractInterpretation::ovlReport()
     if (exactMemoOn())
     {
         std::fprintf(stderr, "AE_EXACT_MEMO hits=%llu misses=%llu stored=%llu unreachable=%llu entries=%zu "
-                     "exit_slots=%llu node_visits=%llu checked=%llu check_diffs=%llu\n", (unsigned long long)exact::hits.load(),
+                     "exit_slots=%llu node_visits=%llu checked=%llu check_diffs=%llu no_exit=%llu\n", (unsigned long long)exact::hits.load(),
                      (unsigned long long)exact::misses.load(), (unsigned long long)exact::stored.load(),
                      (unsigned long long)exact::unreachable.load(), exact::memo.size(),
                      (unsigned long long)exact::exitSlots.load(), (unsigned long long)exactVisits().load(),
-                     (unsigned long long)exact::checked.load(), (unsigned long long)exact::checkDiffs.load());
+                     (unsigned long long)exact::checked.load(), (unsigned long long)exact::checkDiffs.load(),
+                     (unsigned long long)exact::noExit.load());
         if (exact::checkMode())
             std::fprintf(stderr, "AE_EXACT_MEMO_CHECK by_table trace=%llu defined=%llu memo_contexts=%llu support=%llu\n",
                          (unsigned long long)exact::checkDiffTable[0].load(), (unsigned long long)exact::checkDiffTable[1].load(),
