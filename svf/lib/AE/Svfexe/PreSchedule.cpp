@@ -963,6 +963,7 @@ static std::uint32_t tableCount = 0;
 static std::vector<void* (*)(std::size_t)> makes;
 static std::vector<void (*)(void*)> drops;
 static std::vector<void (*)(void*, std::size_t)> keeps;
+static std::vector<void (*)(void*, void*, std::size_t)> shifts;
 std::atomic<std::uint64_t> made{0}, live{0}, peak{0}, fallbacks{0}, viaReads{0}, prevTaken{0},
     recordsStored{0}, recordsMoved{0}, hitsFromPrev{0}, viaAbsent{0};
 // Checks under AE_OVL_STRICT, one thread. The context of each head's latest run or hit, as
@@ -974,6 +975,7 @@ std::uint64_t hitsCContext = 0;
 std::atomic<std::uint64_t> inputRunMismatch{0};
 std::atomic<std::uint64_t> memoStored{0};
 std::atomic<std::uint64_t> splitOverlay{0}; // split hits served by a record moved from the previous activation
+std::atomic<std::uint64_t> touchedPut{0}; // item 6: hit nodes touched first (copied from the previous generation)
 
 struct Frame
 {
@@ -983,7 +985,18 @@ struct Frame
     std::vector<const CallICFGNode*> context;
     std::vector<void*> tables;
     std::vector<std::uint64_t> producer;                // per local node: activation that handled it
-    std::unordered_map<NodeID, std::uint64_t> headRun;  // component head -> activation of its run
+    // Item 6 (in-place frames): component head -> (activation of the run whose result the frame holds, activation
+    // in which that result was last valid: the run itself, or a later activation whose memo hit carried it).
+    std::unordered_map<NodeID, std::pair<std::uint64_t, std::uint64_t>> headRun;
+    // Item 6: one frame per call string, reused by each activation from it. id is the current activation (run);
+    // prevRun the previous one from this call string (0: none). A node's slots belong to the run in stamp; the
+    // first write in a run moves them to prevTables (prevStamp). ownerRun: the owner frame's activation in which
+    // this frame last ran or was carried by a hit (a return site reads it only within that activation).
+    std::uint64_t prevRun = 0;
+    std::uint64_t ownerRun = 0;
+    std::vector<void*> prevTables;
+    std::unique_ptr<std::atomic<std::uint64_t>[]> stamp, prevStamp;
+    std::atomic<bool> busy{false}; // a live activation holds the frame (F2)
     std::unique_ptr<Frame> prev; // the previous activation from the same call site in the same caller activation
     std::map<std::pair<NodeID, std::int32_t>, std::unique_ptr<Frame>> records; // (call node, callee) -> finished activation
     std::unordered_map<NodeID, std::shared_ptr<void>> memo; // component head -> AbstractInterpretation::OvlMemo
@@ -1004,6 +1017,9 @@ struct Frame
         for (std::size_t t = 0; t < tables.size(); ++t)
             if (tables[t])
                 drops[t](tables[t]);
+        for (std::size_t t = 0; t < prevTables.size(); ++t)
+            if (prevTables[t])
+                drops[t](prevTables[t]);
         live.fetch_sub(1);
     }
     /// Keep the exit node's tables only (a record kept for a return site).
@@ -1027,14 +1043,29 @@ void (*describe)(std::size_t node) = nullptr;
 thread_local Frame* top = nullptr;
 thread_local NodeID via = 0;        // 1 + the call node whose return site is being handled
 thread_local Frame* forced = nullptr; // reads of forced->fun go to this frame (put-back)
-static std::map<std::pair<NodeID, std::int32_t>, std::unique_ptr<Frame>> sharedRecords;
+thread_local Frame* prevGen = nullptr; // reads of this frame's nodes go to its previous generation (put-back)
+// The engine's call string outside the parallel phase's tasks (callContext() without a task's ContextScope).
+const std::vector<const CallICFGNode*>* baseContext = nullptr;
+// Frames of calls whose caller has no frame (roots, recursive functions): keyed by the callee's full call string
+// (call-site ids) and callee, so contexts never replace each other (Reviewer #6883).
+static std::map<std::pair<std::vector<NodeID>, std::int32_t>, std::unique_ptr<Frame>> sharedRecords;
 static std::mutex sharedRecordsMutex;
+static std::vector<NodeID> contextIds(const std::vector<const CallICFGNode*>& context)
+{
+    std::vector<NodeID> ids;
+    ids.reserve(context.size());
+    for (const CallICFGNode* call : context)
+        ids.push_back(call ? call->getId() : 0);
+    return ids;
+}
 
-std::uint32_t registerTable(void* (*make)(std::size_t), void (*drop)(void*), void (*keep)(void*, std::size_t))
+std::uint32_t registerTable(void* (*make)(std::size_t), void (*drop)(void*), void (*keep)(void*, std::size_t),
+                            void (*shift)(void*, void*, std::size_t))
 {
     makes.push_back(make);
     drops.push_back(drop);
     keeps.push_back(keep);
+    shifts.push_back(shift);
     return tableCount++;
 }
 
@@ -1042,9 +1073,46 @@ void Frame::init(std::int32_t f)
 {
     fun = f;
     tables.resize(tableCount, nullptr);
+    prevTables.resize(tableCount, nullptr);
     for (std::uint32_t t = 0; t < tableCount; ++t)
+    {
         tables[t] = makes[t](funSize[f]);
+        prevTables[t] = makes[t](funSize[f]);
+    }
     producer.assign(funSize[f], 0);
+    stamp.reset(new std::atomic<std::uint64_t>[funSize[f]]);
+    prevStamp.reset(new std::atomic<std::uint64_t>[funSize[f]]);
+    for (std::uint32_t i = 0; i < funSize[f]; ++i)
+    {
+        stamp[i].store(0, std::memory_order_relaxed);
+        prevStamp[i].store(0, std::memory_order_relaxed);
+    }
+}
+
+void* slotTable(Frame* frame, std::uint32_t t, std::size_t local, bool write)
+{
+    if (prevGen == frame)
+    {
+        if (write)
+        {
+            std::fprintf(stderr, "AE_OVL: write to a previous generation (node local %zu)\n", local);
+            std::abort();
+        }
+        return frame->prevTables[t];
+    }
+    // A node's slots are written by its own task only, and every reader is ordered after it (the schedule); a read
+    // of a stale slot changes nothing.
+    const std::uint64_t run = frame->id;
+    const std::uint64_t at = frame->stamp[local].load(std::memory_order_acquire);
+    if (at == run)
+        return frame->tables[t];
+    if (!write)
+        return nullptr;
+    for (std::uint32_t u = 0; u < tableCount; ++u)
+        shifts[u](frame->tables[u], frame->prevTables[u], local);
+    frame->prevStamp[local].store(at, std::memory_order_relaxed);
+    frame->stamp[local].store(run, std::memory_order_release);
+    return frame->tables[t];
 }
 
 void* table(Frame* frame, std::uint32_t t, void* (*)(std::size_t), void (*)(void*), void (*)(void*, std::size_t))
@@ -1066,14 +1134,32 @@ static Frame* ownerOf(NodeID call, bool& shared)
     return nullptr;
 }
 
-using Records = std::map<std::pair<NodeID, std::int32_t>, std::unique_ptr<Frame>>;
-/// The records of a call node's owner and the lock that guards them.
-static Records* recordsOf(NodeID call, std::mutex*& lock)
+/// The frame a return site of `call` reads for callee unit f: the callee frame kept under the call's owner, valid
+/// only if it ran (or a memo hit carried it) in the owner's current activation; under a frame-less owner, the frame
+/// of the callee's call string (the caller's string at the return site plus the call).
+static Frame* recordFor(NodeID call, std::int32_t f)
 {
     bool shared = false;
     Frame* owner = ownerOf(call, shared);
-    lock = shared ? &sharedRecordsMutex : owner ? &owner->mutex : nullptr;
-    return shared ? &sharedRecords : owner ? &owner->records : nullptr;
+    if (shared)
+    {
+        // The caller's call string, as callContext() gives it at the return site.
+        const std::vector<const CallICFGNode*>* caller = tlsContext ? tlsContext : baseContext;
+        if (!caller)
+            return nullptr;
+        std::vector<NodeID> key = contextIds(*caller);
+        key.push_back(call);
+        std::lock_guard<std::mutex> guard(sharedRecordsMutex);
+        const auto found = sharedRecords.find({key, f});
+        return found == sharedRecords.end() ? nullptr : found->second.get();
+    }
+    if (!owner)
+        return nullptr;
+    std::lock_guard<std::mutex> guard(owner->mutex);
+    const auto found = owner->records.find({call, f});
+    if (found == owner->records.end() || found->second->ownerRun != owner->id)
+        return nullptr;
+    return found->second.get();
 }
 
 Frame* resolve(std::size_t node)
@@ -1090,16 +1176,10 @@ Frame* resolve(std::size_t node)
             return frame;
     if (via)
     {
-        std::mutex* lock = nullptr;
-        if (auto* records = recordsOf(via - 1, lock))
+        if (Frame* record = recordFor(via - 1, f))
         {
-            std::lock_guard<std::mutex> guard(*lock);
-            const auto found = records->find({via - 1, f});
-            if (found != records->end())
-            {
-                viaReads.fetch_add(1, std::memory_order_relaxed);
-                return found->second.get();
-            }
+            viaReads.fetch_add(1, std::memory_order_relaxed);
+            return record;
         }
         // A return site whose call has not run this callee in this caller
         // activation: no record means no state (the shared slots of overlay
@@ -1130,6 +1210,54 @@ struct Force
     ~Force() { forced = saved; }
 };
 
+/// Reads of frame's nodes see its previous generation (a memo hit's values written outside the component).
+struct PrevGen
+{
+    Frame* saved;
+    explicit PrevGen(Frame* frame) : saved(prevGen) { prevGen = frame; }
+    ~PrevGen() { prevGen = saved; }
+};
+
+/// The frame for an activation of callee unit f from `call` with call string `context`: the frame kept for that call
+/// string, or a new one. A caller with a frame keeps it among its records under (call, f); a frame-less caller
+/// under the full call string. Returns nullptr if the call's function has an overlay but no frame on the chain.
+static Frame* acquire(NodeID call, std::int32_t f, const std::vector<const CallICFGNode*>& context, bool& created)
+{
+    bool shared = false;
+    Frame* owner = ownerOf(call, shared);
+    created = false;
+    const auto make = [&]()
+    {
+        auto frame = std::make_unique<Frame>();
+        frame->init(f);
+        frame->context = context;
+        created = true;
+        return frame;
+    };
+    if (shared)
+    {
+        std::lock_guard<std::mutex> guard(sharedRecordsMutex);
+        std::unique_ptr<Frame>& slot = sharedRecords[{contextIds(context), f}];
+        if (!slot)
+            slot = make();
+        return slot.get();
+    }
+    if (!owner)
+        return nullptr;
+    std::lock_guard<std::mutex> guard(owner->mutex);
+    std::unique_ptr<Frame>& slot = owner->records[{call, f}];
+    // The owner's own frame is one per call string, so its record for (call, f) has this call string.
+    if (slot && slot->context != context)
+    {
+        std::fprintf(stderr, "AE_OVL: frame for call %u reached with another call string\n", call);
+        std::abort();
+    }
+    if (!slot)
+        slot = make();
+    slot->ownerRun = owner->id;
+    return slot.get();
+}
+
 std::uint64_t producerAt(const Frame* frame, std::size_t node)
 {
     return frame->producer.empty() ? 0 : frame->producer[localOf[node]];
@@ -1138,6 +1266,29 @@ std::uint64_t producerAt(const Frame* frame, std::size_t node)
 std::uint64_t& producerOf(Frame* frame, std::size_t node)
 {
     return frame->producer[localOf[node]];
+}
+
+std::uint64_t stampAt(const Frame* frame, std::size_t node)
+{
+    return frame->stamp[localOf[node]].load(std::memory_order_acquire);
+}
+
+std::uint64_t prevStampAt(const Frame* frame, std::size_t node)
+{
+    return frame->prevStamp[localOf[node]].load(std::memory_order_acquire);
+}
+
+/// A memo hit at head is possible when the frame's previous activation holds the head's result (it ran there, or a
+/// hit carried it): memoRun is the run that computed it. Caller holds frame->mutex.
+bool headValidLocked(const Frame* frame, NodeID head, std::uint64_t& memoRun)
+{
+    if (!frame->prevRun)
+        return false;
+    const auto found = frame->headRun.find(head);
+    if (found == frame->headRun.end() || found->second.second != frame->prevRun)
+        return false;
+    memoRun = found->second.first;
+    return true;
 }
 } // namespace ovl
 } // namespace SVF
@@ -1178,7 +1329,7 @@ void AbstractInterpretation::ovlReport()
     for (const auto& [key, record] : ovl::sharedRecords)
         sharedTables += record ? 1 : 0;
     std::fprintf(stderr, "AE_OVL_STATS frames=%llu peak_live=%llu live_end=%llu prev_taken=%llu records_stored=%llu "
-                 "records_moved=%llu hits=%llu hits_c_context=%llu input_run_mismatch=%llu via_reads=%llu via_absent=%llu fallbacks=%llu shared_records=%zu memo_inputs=%zu memo_frames=%llu split_overlay=%llu\n",
+                 "records_moved=%llu hits=%llu hits_c_context=%llu input_run_mismatch=%llu via_reads=%llu via_absent=%llu fallbacks=%llu shared_records=%zu memo_inputs=%zu memo_frames=%llu split_overlay=%llu touched_put=%llu\n",
                  (unsigned long long)ovl::made.load(), (unsigned long long)ovl::peak.load(),
                  (unsigned long long)ovl::live.load(), (unsigned long long)ovl::prevTaken.load(),
                  (unsigned long long)ovl::recordsStored.load(), (unsigned long long)ovl::recordsMoved.load(),
@@ -1187,7 +1338,8 @@ void AbstractInterpretation::ovlReport()
                  (unsigned long long)ovl::viaReads.load(),
                  (unsigned long long)ovl::viaAbsent.load(),
                  (unsigned long long)ovl::fallbacks.load(), sharedTables, componentMemo_.inputs.size(),
-                 (unsigned long long)ovl::memoStored.load(), (unsigned long long)ovl::splitOverlay.load());
+                 (unsigned long long)ovl::memoStored.load(), (unsigned long long)ovl::splitOverlay.load(),
+                 (unsigned long long)ovl::touchedPut.load());
     // Post-analysis reads (digest, reports) see the shared slots only.
     ovl::sharedRecords.clear();
     ovl::on = false;
@@ -1236,13 +1388,19 @@ void AbstractInterpretation::ovlShadowRan(const ICFGNode* head)
 
 const AbstractInterpretation::ComponentInput* AbstractInterpretation::ovlMemoPrev(const ICFGNode* head) const
 {
+    // Item 6: the frame's own memo, if its previous activation holds the head's result (exact call string).
     ovl::Frame* frame = ovl::resolve(head->getId());
-    if (!frame || !frame->prev)
+    if (!frame)
         return nullptr;
     // Only this head's task touches the entry; the lock covers the map.
-    std::lock_guard<std::mutex> guard(frame->prev->mutex);
-    const auto found = frame->prev->memo.find(head->getId());
-    return found == frame->prev->memo.end() ? nullptr : &static_cast<OvlMemo*>(found->second.get())->input;
+    std::lock_guard<std::mutex> guard(frame->mutex);
+    std::uint64_t memoRun = 0;
+    if (!ovl::headValidLocked(frame, head->getId(), memoRun))
+        return nullptr;
+    const auto found = frame->memo.find(head->getId());
+    if (found == frame->memo.end() || static_cast<OvlMemo*>(found->second.get())->run != memoRun)
+        return nullptr;
+    return &static_cast<OvlMemo*>(found->second.get())->input;
 }
 
 void AbstractInterpretation::ovlMemoStore(const ICFGNode* head, ComponentInput&& input)
@@ -1268,10 +1426,11 @@ bool AbstractInterpretation::ovlCallee(const FunObjVar* fun) const
 bool AbstractInterpretation::ovlHitPossible(const ICFGNode* head) const
 {
     ovl::Frame* frame = ovl::resolve(head->getId());
-    if (!frame || !frame->prev)
+    if (!frame)
         return false;
-    std::lock_guard<std::mutex> guard(frame->prev->mutex);
-    return frame->prev->headRun.count(head->getId()) != 0;
+    std::lock_guard<std::mutex> guard(frame->mutex);
+    std::uint64_t memoRun = 0;
+    return ovl::headValidLocked(frame, head->getId(), memoRun);
 }
 
 /// Whether the previous activation's frame holds a table at node.
@@ -1332,6 +1491,7 @@ void AbstractInterpretation::ovlPrepare(const std::vector<const FunObjVar*>& roo
         std::fprintf(stderr, "  node %zu: %s\n", id, node->toString().substr(0, 160).c_str());
     };
     ovl::strict = std::getenv("AE_OVL_STRICT") != nullptr;
+    ovl::baseContext = &activeCallContext_;
     ovlDigestOn_ = std::getenv("AE_PRE_DIGEST") != nullptr;
     if (ovlDigestOn_)
         preDigestNames();
@@ -1419,26 +1579,37 @@ AbstractInterpretation::ActScope::ActScope(AbstractInterpretation& engine, const
         if (f < 0 || context.empty() || (!context.back() && !capRoot))
             return;
         caller = context.back();
-        auto* frame = new ovl::Frame();
-        frame->init(f);
-        frame->parent = ovl::top;
-        frame->id = id;
-        frame->context = context;
-        std::mutex* lock = nullptr;
-        if (auto* records = caller ? ovl::recordsOf(caller->getId(), lock) : nullptr)
+        // Item 6: one frame per call string, reused in place (no prev, no put-back copies, no trimming).
+        ovl::Frame* frame = nullptr;
+        bool created = false;
+        if (caller)
         {
-            std::lock_guard<std::mutex> guard(*lock);
-            const auto found = records->find({caller->getId(), f});
-            if (found != records->end())
+            frame = ovl::acquire(caller->getId(), f, context, created);
+            if (!frame)
             {
-                if (found->second->context == context)
-                {
-                    frame->prev = std::move(found->second);
-                    ++ovl::prevTaken;
-                }
-                records->erase(found);
+                std::fprintf(stderr, "AE_OVL: no frame owns call %u\n", caller->getId());
+                std::abort();
             }
+            ovl::recordsStored += created;
         }
+        else
+        {
+            // -ae-context-depth post-pass root: no call site keeps it.
+            frame = new ovl::Frame();
+            frame->init(f);
+            frame->context = context;
+            ownsFrame = true;
+        }
+        if (frame->busy.exchange(true))
+        {
+            std::fprintf(stderr, "AE_OVL: frame of call string (depth %zu, fun %d) held by two live activations\n",
+                         context.size(), f);
+            std::abort();
+        }
+        ovl::prevTaken += frame->id != 0;
+        frame->prevRun = frame->id;
+        frame->id = id;
+        frame->parent = ovl::top;
         ovl::top = frame;
         this->frame = frame;
         this->engine = &engine;
@@ -1474,29 +1645,14 @@ AbstractInterpretation::ActScope::~ActScope()
     act::stack.pop_back();
     if (!frame)
         return;
-    // Commit: the finished activation becomes the record of its call site in
-    // the caller's frame (or the shared records). It keeps its node tables for
-    // the next activation's put-back; its own records keep their exits only.
-    std::unique_ptr<ovl::Frame> done(static_cast<ovl::Frame*>(frame));
+    // Item 6: the frame stays where it is kept (its owner's records, or the shared records under its call string).
+    auto* done = static_cast<ovl::Frame*>(frame);
     if (engine->ovlDigestOn_)
-        engine->ovlDigestActivation(done.get());
+        engine->ovlDigestActivation(done);
     ovl::top = done->parent;
-    done->prev.reset();
-    for (auto& [key, record] : done->records)
-        record->trimToExit();
-    // -ae-context-depth: a post-pass root has no call site to keep its record for.
-    if (!caller)
-        return;
-    std::mutex* lock = nullptr;
-    auto* records = ovl::recordsOf(caller->getId(), lock);
-    if (!records)
-    {
-        std::fprintf(stderr, "AE_OVL: no frame owns call %u\n", caller->getId());
-        std::abort();
-    }
-    std::lock_guard<std::mutex> guard(*lock);
-    (*records)[{caller->getId(), done->fun}] = std::move(done);
-    ++ovl::recordsStored;
+    done->busy.store(false);
+    if (ownsFrame)
+        delete done;
 }
 
 void AbstractInterpretation::actHandled(const ICFGNode* node)
@@ -1519,7 +1675,7 @@ void AbstractInterpretation::actRan(const ICFGNode* head)
         {
             {
                 std::lock_guard<std::mutex> guard(frame->mutex);
-                frame->headRun[head->getId()] = act::stack.back();
+                frame->headRun[head->getId()] = {act::stack.back(), frame->id};
             }
             act::emptyRuns += ovl::producerAt(frame, head->getId()) != act::stack.back();
             return;
@@ -1560,7 +1716,7 @@ AbstractInterpretation::ActCheckSnapshot AbstractInterpretation::actCheckSnapsho
         {
             std::lock_guard<std::mutex> guard(prev->mutex);
             const auto found = prev->headRun.find(nodes.front()->getId());
-            prevRun = found == prev->headRun.end() ? 0 : found->second;
+            prevRun = found == prev->headRun.end() ? 0 : found->second.first;
         }
         for (const auto* node : nodes)
         {
@@ -1961,14 +2117,13 @@ bool AbstractInterpretation::actHitUsable(const ICFGWTOComp* comp, const ICFGNod
     if (!act::on || act::stack.empty())
         return true;
     ovl::Frame* frame = ovl::on ? ovl::resolve(head->getId()) : nullptr;
-    ovl::Frame* prev = frame ? frame->prev.get() : nullptr;
-    if (frame && !prev)
-        return false;
+    ovl::Frame* prev = nullptr; // item 6: frames are reused in place; the previous activation is the frame itself
     std::uint64_t memoRun = act::lastRunOf(head->getId());
-    if (prev)
+    if (frame)
     {
-        std::lock_guard<std::mutex> guard(prev->mutex);
-        memoRun = prev->headRun.at(head->getId());
+        std::lock_guard<std::mutex> guard(frame->mutex);
+        if (!ovl::headValidLocked(frame, head->getId(), memoRun))
+            return false;
     }
     std::vector<const ICFGNode*> nodes;
     collectNodes(comp, nodes);
@@ -2018,11 +2173,12 @@ bool AbstractInterpretation::actHitUsable(const ICFGWTOComp* comp, const ICFGNod
                              node->getFun() ? node->getFun()->getName().c_str() : "?");
             return false;
         }
-        if (prev)
+        if (frame)
         {
-            // Overlays: the previous activation holds only tables it computed
-            // or put back, each with its producer.
-            if (prevHas(node) && ovl::producerAt(prev, node->getId()) != memoRun)
+            // Item 6: a node valid in the previous activation holds the memo run's tables (it ran there or a hit
+            // carried it), with their producer.
+            if (ovl::stampAt(frame, node->getId()) == frame->prevRun &&
+                    ovl::producerAt(frame, node->getId()) != memoRun)
             {
                 ++act::hitRefused;
                 return false;
@@ -2396,32 +2552,23 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
     // A put-back: its reads are not a transfer's (AE_READ_CHECK).
     readcheck::Mute readCheckMute;
     auto* frame = static_cast<ovl::Frame*>(current);
-    ovl::Frame* prev = frame->prev.get();
-    if (!prev)
+    // Item 6 (in-place frames): the frame's previous activation holds the head's result; a hit restamps it into
+    // this activation. No tables are copied, and the memo input stays in the frame.
+    std::unique_lock<std::mutex> frameLock(frame->mutex);
+    std::uint64_t memoRun = 0;
+    if (!ovl::headValidLocked(frame, head->getId(), memoRun))
     {
         std::fprintf(stderr, "AE_OVL: hit without a previous run (head=%u)\n", head->getId());
         std::abort();
     }
-    // Both frames' maps change below; other tasks of this activation may
-    // touch other heads' entries meanwhile.
-    std::unique_lock<std::mutex> prevLock(prev->mutex, std::defer_lock);
-    std::unique_lock<std::mutex> frameLock(frame->mutex, std::defer_lock);
-    std::lock(prevLock, frameLock);
-    if (!prev->headRun.count(head->getId()))
-    {
-        std::fprintf(stderr, "AE_OVL: hit without a previous run (head=%u)\n", head->getId());
-        std::abort();
-    }
-    const std::uint64_t memoRun = prev->headRun.at(head->getId());
-    frame->headRun[head->getId()] = memoRun;
+    const std::uint64_t prevRun = frame->prevRun;
+    frame->headRun[head->getId()] = {memoRun, frame->id};
     ++act::hits;
     ++ovl::hitsFromPrev;
-    // The memo input travels with the put-back: the next activation from this
-    // site compares against it.
-    const auto memo = prev->memo.find(head->getId());
     if (ovl::strict)
     {
-        const std::uint64_t stored = memo == prev->memo.end() ? UINT64_MAX
+        const auto memo = frame->memo.find(head->getId());
+        const std::uint64_t stored = memo == frame->memo.end() ? UINT64_MAX
                                      : static_cast<OvlMemo*>(memo->second.get())->run;
         if (stored != memoRun)
         {
@@ -2432,13 +2579,20 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
             std::abort();
         }
     }
-    if (memo != prev->memo.end())
-    {
-        frame->memo[head->getId()] = std::move(memo->second);
-        prev->memo.erase(memo);
-    }
+    // The component's calls did not run: their callee frames, valid in the previous activation, stay valid for
+    // return sites outside the component.
+    std::vector<const ICFGNode*> nodes;
+    collectNodes(comp, nodes);
+    for (const ICFGNode* node : nodes)
+        if (SVFUtil::isa<CallICFGNode>(node))
+            for (auto it = frame->records.lower_bound({node->getId(), INT32_MIN});
+                    it != frame->records.end() && it->first.first == node->getId(); ++it)
+                if (it->second->ownerRun == prevRun)
+                {
+                    it->second->ownerRun = frame->id;
+                    ++ovl::recordsMoved;
+                }
     frameLock.unlock();
-    prevLock.unlock();
     static const bool shadow = !cSameRules() || std::getenv("AE_OVL_SHADOW") != nullptr;
     if (shadow && ovl::strict && pre::threads() <= 1)
     {
@@ -2446,8 +2600,6 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
         ovl::hitsCContext += last == callContext();
         last = callContext();
     }
-    std::vector<const ICFGNode*> nodes;
-    collectNodes(comp, nodes);
     for (const ICFGNode* node : nodes)
     {
         if (hasAbsState(node))
@@ -2457,14 +2609,47 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
                          head->getId(), node->getId());
             std::abort();
         }
-        ActTables taken;
+        if (ovl::resolve(node->getId()) != frame)
         {
-            ovl::Force force(prev);
-            actTake(node, taken);
+            std::fprintf(stderr, "AE_OVL: component node %u outside the head's frame\n", node->getId());
+            std::abort();
         }
-        if (!taken.state && !taken.defined && !taken.support)
+        const std::size_t local = ovl::localOf[node->getId()];
+        const std::uint64_t at = frame->stamp[local].load(std::memory_order_acquire);
+        if (at == frame->id)
+        {
+            // Touched in this activation before the hit, without a state (e.g. the head's merge left other tables):
+            // the memo run's tables are the previous generation. Put its state and defined values back over them,
+            // as the put-back from a previous frame did (actTake/actPut).
+            if (frame->prevStamp[local].load(std::memory_order_acquire) != prevRun)
+                continue;
+            ActTables taken;
+            {
+                ovl::PrevGen prevGen(frame);
+                const auto state = abstractTrace_.find(node);
+                if (state != abstractTrace_.end())
+                    taken.state.emplace(state->second);
+                const auto defined = definedValues_.find(node);
+                if (defined != definedValues_.end())
+                    taken.defined.emplace(defined->second);
+            }
+            if (!taken.state && !taken.defined)
+                continue;
+            if (ovl::producerAt(frame, node->getId()) != memoRun)
+            {
+                ++act::memoMismatch;
+                std::fprintf(stderr, "AE_OVL: put-back from another run (head=%u node=%u memo_run=%llu)\n",
+                             head->getId(), node->getId(), (unsigned long long)memoRun);
+                std::abort();
+            }
+            actPut(node, taken);
+            ++act::memoPut;
+            ++ovl::touchedPut;
             continue;
-        const std::uint64_t producer = ovl::producerAt(prev, node->getId());
+        }
+        if (at != prevRun)
+            continue; // not written by the memo run: absent, as in a fresh frame
+        const std::uint64_t producer = ovl::producerAt(frame, node->getId());
         if (producer != memoRun)
         {
             ++act::memoMismatch;
@@ -2473,13 +2658,12 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
                          (unsigned long long)memoRun);
             std::abort();
         }
-        actPut(node, taken);
-        ovl::producerOf(frame, node->getId()) = producer;
+        frame->stamp[local].store(frame->id, std::memory_order_release);
         ++act::memoPut;
     }
-    // Values the component writes at nodes outside it come from the previous
-    // activation's tables at those nodes, unless this activation wrote them.
-    // A cache shared by the tasks (step 4); entries are never erased.
+    // Values the component writes at nodes outside it come from the previous activation's tables at those nodes,
+    // unless this activation wrote them: in place, that is the node's previous generation, if the previous
+    // activation wrote it. A cache shared by the tasks (step 4); entries are never erased.
     std::unique_lock<std::mutex> outsideLock(actOutsideMutex());
     auto outside = actOutside_.find(comp);
     if (outside == actOutside_.end())
@@ -2509,9 +2693,15 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
             ++act::outsideNoState;
             continue;
         }
+        ovl::Frame* atFrame = ovl::resolve(at->getId());
+        if (atFrame != frame || ovl::prevStampAt(frame, at->getId()) != prevRun)
+        {
+            ++act::outsideNoRetired;
+            continue;
+        }
         ActTables source;
         {
-            ovl::Force force(prev);
+            ovl::PrevGen prevGen(frame);
             const auto state = abstractTrace_.find(at);
             if (state != abstractTrace_.end())
                 source.state.emplace(state->second);
@@ -2529,18 +2719,6 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
         else
             ++act::outsideMismatch;
     }
-    // The component's calls did not run: their records (callee exits) come
-    // from the previous activation, for return sites outside the component.
-    std::scoped_lock recordLocks(prev->mutex, frame->mutex);
-    for (const ICFGNode* node : nodes)
-        if (SVFUtil::isa<CallICFGNode>(node))
-            for (auto it = prev->records.lower_bound({node->getId(), INT32_MIN});
-                    it != prev->records.end() && it->first.first == node->getId();)
-            {
-                frame->records[it->first] = std::move(it->second);
-                it = prev->records.erase(it);
-                ++ovl::recordsMoved;
-            }
 }
 
 void AbstractInterpretation::actOutsideWrites(const ICFGNode* node,

@@ -37,6 +37,11 @@ extern std::vector<std::int32_t> funOf;    // node id -> overlay function index,
 extern std::vector<std::uint32_t> localOf; // node id -> index among its function's nodes
 extern std::vector<std::uint32_t> funSize; // overlay function index -> node count
 Frame* resolve(std::size_t node);
+/// Item 6 (in-place frames, -ae-dep-order): a frame is reused by every activation from its call string, so each node
+/// carries the run (activation id) that wrote it. The table `table` of frame at local node `local`: nullptr for a
+/// read of a slot not written in the frame's current run (reads as absent); a write first moves the node's stale
+/// slots in every table to the previous generation. Under PrevGen the previous generation is read instead.
+void* slotTable(Frame* frame, std::uint32_t table, std::size_t local, bool write);
 /// The activation that produced node's table in frame (0: none).
 std::uint64_t producerAt(const Frame* frame, std::size_t node);
 /// The frame's table `table`, created by make(size) on first use. drop frees
@@ -45,7 +50,8 @@ void* table(Frame* frame, std::uint32_t table, void* (*make)(std::size_t), void 
             void (*keep)(void*, std::size_t));
 /// Register a table kind before the analysis; every frame creates its tables
 /// when it starts (step 4: no lazy creation while tasks share a frame).
-std::uint32_t registerTable(void* (*make)(std::size_t), void (*drop)(void*), void (*keep)(void*, std::size_t));
+std::uint32_t registerTable(void* (*make)(std::size_t), void (*drop)(void*), void (*keep)(void*, std::size_t),
+                            void (*shift)(void*, void*, std::size_t));
 } // namespace ovl
 
 template <typename Node, typename V>
@@ -156,7 +162,7 @@ public:
     void enableOverlay()
     {
         if (overlay_ < 0)
-            overlay_ = static_cast<std::int32_t>(ovl::registerTable(&makeSlots, &dropSlots, &keepSlot));
+            overlay_ = static_cast<std::int32_t>(ovl::registerTable(&makeSlots, &dropSlots, &keepSlot, &shiftSlot));
     }
 
     iterator find(key_type key)
@@ -297,6 +303,11 @@ private:
     {
         delete static_cast<Slots*>(slots);
     }
+    /// Move slot i of `from` to `to` (in-place frames: the current generation becomes the previous one).
+    static void shiftSlot(void* from, void* to, std::size_t i)
+    {
+        (*static_cast<Slots*>(to))[i] = std::move((*static_cast<Slots*>(from))[i]);
+    }
     static void keepSlot(void* slots, std::size_t keep)
     {
         Slots& all = *static_cast<Slots*>(slots);
@@ -313,8 +324,7 @@ private:
             {
                 pre::access(index, write, true);
                 index = ovl::localOf[index];
-                return static_cast<Slots*>(ovl::table(frame, static_cast<std::uint32_t>(overlay_),
-                                                      &makeSlots, &dropSlots, &keepSlot));
+                return static_cast<Slots*>(ovl::slotTable(frame, static_cast<std::uint32_t>(overlay_), index, write));
             }
         pre::access(index, write, false);
         return &slots_;

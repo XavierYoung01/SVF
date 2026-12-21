@@ -1026,6 +1026,7 @@ protected:
     {
         bool active;
         void* frame = nullptr;
+        bool ownsFrame = false; // item 6: a post-pass root frame, kept by no call site
         const ICFGNode* caller = nullptr;
         AbstractInterpretation* engine = nullptr;
         ActScope(AbstractInterpretation& engine, const FunObjVar* fun, const ICFGNode* entry,
