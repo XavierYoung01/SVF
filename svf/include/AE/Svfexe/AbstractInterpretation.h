@@ -1058,7 +1058,21 @@ protected:
     /// k: 0 = the merged engine, UINT32_MAX = no cap (option C as before).
     static std::uint32_t capDepth();
     static bool capOn();
-    /// This call, from the current activation, would create an activation deeper than k.
+    /// D-076 (owner, Room #6895/#6914): a call into a recursive call-graph SCC is capped (Top through the cap path)
+    /// and its callees are not analysed. On by default under -ae-dep-order; -ae-recursive-top=on|off overrides.
+    static bool recTopOn();
+    /// The cap tables are built and capped returns are handled: k is finite, or D-076 is on (R1: not only under k).
+    static bool capAny()
+    {
+        return capOn() || recTopOn();
+    }
+    /// D-076: the call has a callee with a body in a recursive SCC, and none in its caller's own SCC (built by
+    /// capPrepare, so read-only in the phase). Such a call is capped in every context.
+    bool recTopCall(const CallICFGNode* call) const
+    {
+        return recTopOn() && recTopCalls_.test(call->getId());
+    }
+    /// This call, from the current activation, would create an activation deeper than k (or is a D-076 call).
     bool capCall(const CallICFGNode* call);
     /// node is the return site of a call that capCall refuses in the current activation.
     bool cappedReturn(const ICFGNode* node);
@@ -1082,6 +1096,10 @@ protected:
     }
     Map<const FunObjVar*, NodeBS> capWrites_, capFrees_;
     Set<const FunObjVar*> capWritesAll_;
+    /// D-076: the calls recTopCall caps; and per call with both body and external callees (Reviewer #6901 R2), the
+    /// bases its external callees may write and whether they may write anything (a black-hole argument).
+    NodeBS recTopCalls_;
+    Map<NodeID, std::pair<NodeBS, bool>> capCallExtra_;
     NodeBS capProgramFrees_;
     std::mutex capTargetsMutex_;
     std::set<NodeID> capTargets_;

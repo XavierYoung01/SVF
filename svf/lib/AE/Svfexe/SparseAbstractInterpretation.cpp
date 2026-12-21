@@ -529,7 +529,7 @@ bool SemiSparseAbstractInterpretation::mergeStatesFromPredecessors(const ICFGNod
         capInstallTopEntry(SVFUtil::cast<FunEntryICFGNode>(node));
         return true;
     }
-    const bool capped = capOn() && cappedReturn(node);
+    const bool capped = capAny() && cappedReturn(node);
     const ICFGNode* cappedCall = capped ? SVFUtil::cast<RetICFGNode>(node)->getCallICFGNode() : nullptr;
     if (capped && !hasAbsState(cappedCall))
         return false;
@@ -847,7 +847,7 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     }();
     if (RelationalOptions::DepOrder() && passCalls)
     {
-        if (capOn() && capWrites_.empty())
+        if (capAny() && capWrites_.empty())
             capPrepare();
         auto* pta = preAnalysis->getPointerAnalysis();
         DepCallPass = [this, pta](const CallICFGNode* call, NodeBS& keep)
@@ -866,7 +866,7 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
                     return false;
                 if (pta->inSameCallGraphSCC(call->getCaller(), callee))
                     return false;
-                if (capOn())
+                if (capAny())
                 {
                     if (capWritesAll_.count(callee))
                         return false;
@@ -881,6 +881,40 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
                      *svfir, SparseRoutesOption(), std::move(loopExits));
     DepCallPass = nullptr;
+    // D-076 (Reviewer #6901 R3): a capped call's havoc lands at its return site, so no base it may write or free may
+    // pass that call on an option-2 route. Checked for every D-076 call.
+    if (recTopOn())
+        for (NodeID id : recTopCalls_)
+        {
+            const auto* call = SVFUtil::cast<CallICFGNode>(icfg->getICFGNode(id));
+            const NodeBS* keep = objRoutes_->passKeep(call);
+            if (!keep)
+                continue;
+            NodeBS needed;
+            bool all = false;
+            for (const FunObjVar* callee : capCallees(call))
+            {
+                all |= capWritesAll_.count(callee) != 0;
+                if (const auto w = capWrites_.find(callee); w != capWrites_.end())
+                    needed |= w->second;
+                if (const auto f = capFrees_.find(callee); f != capFrees_.end())
+                    for (NodeID object : f->second)
+                        if (const auto* base = svfir->getBaseObject(object))
+                            needed.set(base->getId());
+            }
+            if (const auto extra = capCallExtra_.find(id); extra != capCallExtra_.end())
+            {
+                needed |= extra->second.first;
+                all |= extra->second.second;
+            }
+            needed.intersectWithComplement(*keep);
+            if (all || !needed.empty())
+            {
+                std::fprintf(stderr, "AE_RECURSIVE_TOP: call %u passes %u bases its capped callees may write%s\n",
+                             id, needed.count(), all ? " (write-all)" : "");
+                std::abort();
+            }
+        }
     aetime::routesEnd = aetime::Clock::now();
     // AE_DET_STATIC_DUMP=<file> (diagnostic, DET.md §3): write the static id
     // maps; AE_DET_STATIC_EXIT=1 then stops before the analysis.
@@ -1070,7 +1104,7 @@ void FullSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
     // Memory reaches the node along its routes; J1 reads each passed branch.
     const bool callerOnly = preEntryCallerSets_ && SVFUtil::isa<FunEntryICFGNode>(node);
     // -ae-dep-order: lifetimes and sizes arrive on the meta routes; a capped return reads them at its call.
-    const bool capped = metaRoutes_ && capOn() && cappedReturn(node);
+    const bool capped = metaRoutes_ && capAny() && cappedReturn(node);
     for (const SparseObjGraph* routes : {objRoutes_.get(), metaRoutes_.get()})
         if (routes)
             for (const auto* edge : routes->getInputs(node))
@@ -1219,7 +1253,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     OvlAt ovlAt(node);
     if (capOn() && capTopEntry(node))
         return Base::mergeStatesFromPredecessors(node);
-    const bool capped = capOn() && cappedReturn(node);
+    const bool capped = capAny() && cappedReturn(node);
     NodeBS cappedBases; // bases routed from the exits of the callees a capped call never ran (Reviewer #4894 B)
     std::optional<State> previous;
     NodeBS previousSupport;
@@ -1624,7 +1658,7 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                     for (const auto* edge : objRoutes_->getInputs(icfg->getFunEntryICFGNode(callee)))
                         if (edge->getSrcNode()->getICFGNode() == call)
                             mu |= edge->getBases();
-                if (capOn())
+                if (capAny())
                 {
                     if (capWritesAll_.count(callee))
                         blocked = true;

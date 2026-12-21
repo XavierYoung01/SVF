@@ -18,6 +18,7 @@
 
 #include "AE/Svfexe/AbstractInterpretation.h"
 #include "AE/Svfexe/PreRuntime.h"
+#include "AE/Svfexe/RelationalOptions.h"
 #include "Graphs/CallGraph.h"
 #include "Util/ExtAPI.h"
 #include "Util/Options.h"
@@ -44,6 +45,34 @@ static const Option<bool> ContextPost(
     "Under -ae-context-depth=k (1 <= k < inf), run every callee of a capped call once more after the fixpoint from a "
     "Top entry so its checks are reported (default true; v1.10 paper 2 uses false)",
     true);
+
+// D-076 (owner, Room #6895/#6914): every call into a recursive call-graph SCC is an unknown call, through the cap
+// path below (Top result, Top for W, may-freed F), and its callee is not analysed. On by default under -ae-dep-order;
+// the v1.10 arm turns it on with -ae-recursive-top=on, so both arms run under the same rule.
+static const Option<std::string> RecursiveTop(
+    "ae-recursive-top",
+    "D-076: calls into recursive call-graph SCCs return Top through the cap path and their callees are not "
+    "analysed: on|off (default: on under -ae-dep-order, else off)",
+    "");
+
+bool AbstractInterpretation::recTopOn()
+{
+    static const bool on = []
+    {
+        const std::string text = RecursiveTop();
+        if (text == "on" || text == "true")
+            return true;
+        if (text == "off" || text == "false")
+            return false;
+        if (!text.empty())
+        {
+            std::fprintf(stderr, "AE_RECURSIVE_TOP: expects on or off\n");
+            std::exit(2);
+        }
+        return RelationalOptions::DepOrder();
+    }();
+    return on;
+}
 
 std::uint32_t AbstractInterpretation::capDepth()
 {
@@ -107,7 +136,8 @@ bool AbstractInterpretation::capCall(const CallICFGNode* call)
 {
     // The current activation is at depth callContext().size() (handleFunction
     // pushes one entry per non-recursive activation, main included).
-    return capOn() && callContext().size() + 1 > capDepth() && !capCallees(call).empty();
+    const bool deep = capOn() && callContext().size() + 1 > capDepth();
+    return (deep || recTopCall(call)) && !capCallees(call).empty();
 }
 
 bool AbstractInterpretation::cappedReturn(const ICFGNode* node)
@@ -209,9 +239,13 @@ void AbstractInterpretation::capPrepare()
                 for (const FunObjVar* callee : callGraph->getIndCSCallees(call))
                     callees.push_back(callee);
             bool external = callees.empty() && !call->getCalledFunction();
+            bool anyBody = false;
+            NodeBS callExtra;
+            bool callAll = false;
             for (const FunObjVar* callee : callees)
             {
                 const bool body = !callee->isDeclaration();
+                anyBody |= body;
                 if (body)
                     calls[fun].insert(callee);
                 // External models write through pointer arguments and named globals; an extapi body without a
@@ -223,7 +257,10 @@ void AbstractInterpretation::capPrepare()
                     {
                         const auto found = globals.find(name);
                         if (found != globals.end())
+                        {
                             writes.set(found->second);
+                            callExtra.set(found->second);
+                        }
                     }
                 }
                 if (freeList.count(callee->getName()) && call->arg_size() >= 1)
@@ -234,7 +271,27 @@ void AbstractInterpretation::capPrepare()
             if (external)
                 for (u32_t i = 0; i < call->arg_size(); ++i)
                     if (const SVFVar* argument = call->getArgument(i); argument && argument->isPointer())
+                    {
                         reach(pta->getPts(argument->getId()), writes, all);
+                        reach(pta->getPts(argument->getId()), callExtra, callAll);
+                    }
+            // D-076 R2: a call that is capped as a whole also stands for its external callees.
+            if (external && anyBody)
+                capCallExtra_[call->getId()] = {std::move(callExtra), callAll};
+            if (recTopOn() && anyBody)
+            {
+                bool recursive = false, ownScc = false;
+                for (const FunObjVar* callee : callees)
+                {
+                    if (callee->isDeclaration() || !pta->isInRecursion(callee))
+                        continue;
+                    recursive = true;
+                    ownScc |= pta->inSameCallGraphSCC(fun, callee);
+                }
+                // A call inside the callee's own SCC only runs in a root recursive SCC, which iterates as before.
+                if (recursive && !ownScc)
+                    recTopCalls_.set(call->getId());
+            }
         }
         if (all)
             capWritesAll_.insert(fun);
@@ -257,6 +314,22 @@ void AbstractInterpretation::capPrepare()
             }
     }
     std::uint64_t all = capWritesAll_.size();
+    if (recTopOn())
+    {
+        std::uint64_t writeAll = 0, mixed = 0;
+        for (NodeID id : recTopCalls_)
+        {
+            const auto* call = SVFUtil::cast<CallICFGNode>(icfg->getICFGNode(id));
+            bool any = false;
+            for (const FunObjVar* callee : capCallees(call))
+                any |= capWritesAll_.count(callee) != 0;
+            const auto extra = capCallExtra_.find(id);
+            mixed += extra != capCallExtra_.end();
+            writeAll += any || (extra != capCallExtra_.end() && extra->second.second);
+        }
+        std::fprintf(stderr, "AE_RECURSIVE_TOP calls=%u write_all_calls=%llu mixed_external_calls=%llu\n",
+                     recTopCalls_.count(), (unsigned long long)writeAll, (unsigned long long)mixed);
+    }
     std::fprintf(stderr, "AE_CONTEXT_DEPTH k=%u functions=%zu write_all=%llu program_frees=%u\n", capDepth(),
                  capWrites_.size(), (unsigned long long)all, capProgramFrees_.count());
 }
@@ -278,6 +351,13 @@ void AbstractInterpretation::capHavoc(const RetICFGNode* ret, const NodeBS& extr
             frees |= found->second;
         all |= capWritesAll_.count(callee) != 0;
     }
+    if (const auto extra = capCallExtra_.find(call->getId()); extra != capCallExtra_.end())
+    {
+        bases |= extra->second.first;
+        all |= extra->second.second;
+    }
+    // Write-all: the layout is the schema every state shares (MemoryLayout), registered before the phase under
+    // -ae-dep-order, so this weakens every registered object (Reviewer #6901 R4).
     if (all)
         for (const auto& [location, content] : state.memoryLayout().cells())
             if (const auto* object = objectAt(location))

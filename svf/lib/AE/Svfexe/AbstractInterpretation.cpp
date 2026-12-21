@@ -896,7 +896,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     handleGlobalNode();
     const ICFGNode* globalNode = icfg->getGlobalICFGNode();
     depPrepare();
-    if (capOn() && capWrites_.empty())
+    if (capAny() && capWrites_.empty())
         capPrepare();
     d074Rebuild();
     if (pre::threads() > 0)
@@ -3296,7 +3296,7 @@ void AbstractInterpretation::updateStateOnRet(const RetPE* retPE)
 {
     const ICFGNode* node = retPE->getICFGNode();
     // -ae-context-depth: the result of a call deeper than k is unknown (Top; the black hole for a pointer).
-    if (capOn() && cappedReturn(node))
+    if (capAny() && cappedReturn(node))
     {
         const bool pointer = retPE->getLHSVar()->isPointer();
         updateValue(retPE->getLHSVar(), pointer ? SVF::Interval::bottom() : SVF::Interval::top(),

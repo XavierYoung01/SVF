@@ -3202,6 +3202,10 @@ void AbstractInterpretation::preparePreSchedule()
             const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
             if (!call || isExtCall(call))
                 continue;
+            // D-076: a capped call never runs its callees, in any context; its sets are its own (it writes its
+            // return site, which the call node's sets already hold).
+            if (recTopCall(call))
+                continue;
             std::vector<const FunObjVar*>& targets = callees[node];
             if (const FunObjVar* callee = call->getCalledFunction())
                 targets.push_back(callee);

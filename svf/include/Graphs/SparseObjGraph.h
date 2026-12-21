@@ -175,6 +175,13 @@ public:
         return pag;
     }
 
+    /// D-073 option 2: the bases that stop at this call when others pass it, or nullptr when none pass it.
+    const NodeBS* passKeep(const CallICFGNode* call) const
+    {
+        const auto found = callPass.find(call);
+        return found != callPass.end() && found->second ? &*found->second : nullptr;
+    }
+
 private:
     typedef std::pair<const ICFGNode*, const IntraCFGEdge*> NodeKey;
     typedef std::pair<NodeKey, NodeKey> EdgeKey;
