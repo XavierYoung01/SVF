@@ -5024,7 +5024,7 @@ void AbstractInterpretation::d074Rebuild()
     std::vector<char> self(n, 0), inOldCycle(n, 0), member(n, 0);
     std::vector<std::int32_t> compOf(n, -1);
     std::size_t funs = 0, nodesTotal = 0, oldCycleNodes = 0, sccNodes = 0, cycles = 0, selfLoops = 0, depthMax = 0,
-                largest = 0, edges = 0;
+                largest = 0, edges = 0, foreignDefs = 0;
     // Deterministic order over functions (by entry id).
     std::vector<std::pair<NodeID, const FunObjVar*>> order;
     for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
@@ -5128,8 +5128,19 @@ void AbstractInterpretation::d074Rebuild()
                     lhs = SVFUtil::dyn_cast<ValVar>(a->getLHSVar());
                 else if (const auto* m = SVFUtil::dyn_cast<MultiOpndStmt>(stmt))
                     lhs = m->getRes();
-                if (lhs)
+                // Reviewer #6916: the head widens only values stored at the head itself, so the gather and
+                // scatter of cloneCycleHeadState / widenCycleState touch no other member.
+                if (SVFUtil::isa<StoreStmt>(stmt))
+                    continue; // a store's LHS is its pointer, defined elsewhere
+                if (lhs && d074DefSite(lhs) == headNode)
                     defined.insert(lhs);
+                else if (lhs)
+                {
+                    ++foreignDefs;
+                    if (std::getenv("AE_D074_DUMP"))
+                        SVFUtil::errs() << "AE_D074_FOREIGN head=" << head << " " << stmt->toString().substr(0, 80)
+                                        << " site=" << d074DefSite(lhs)->getId() << '\n';
+                }
             }
             const auto* cycle = new ICFGCycleWTO(SVFUtil::cast<ICFGSingletonWTO>(wto->own(new ICFGSingletonWTO(headNode))),
                                                  std::move(body));
@@ -5183,6 +5194,22 @@ void AbstractInterpretation::d074Rebuild()
             }
             plan.reads.assign(plan.nodes.size(), nullptr);
             plan.writes.assign(plan.nodes.size(), nullptr);
+            plan.sites.assign(plan.nodes.size(), {});
+            for (std::uint32_t j = 0; j < plan.nodes.size(); ++j)
+                for (const SVFStmt* stmt : plan.nodes[j]->getSVFStmts())
+                {
+                    if (SVFUtil::isa<StoreStmt>(stmt))
+                        continue;
+                    const ValVar* lhs = nullptr;
+                    if (const auto* a = SVFUtil::dyn_cast<AssignStmt>(stmt))
+                        lhs = SVFUtil::dyn_cast<ValVar>(a->getLHSVar());
+                    else if (const auto* m = SVFUtil::dyn_cast<MultiOpndStmt>(stmt))
+                        lhs = m->getRes();
+                    const ICFGNode* site = lhs ? d074DefSite(lhs) : nullptr;
+                    if (site && site != plan.nodes[j] &&
+                            std::find(plan.sites[j].begin(), plan.sites[j].end(), site) == plan.sites[j].end())
+                        plan.sites[j].push_back(site);
+                }
         }
         if (wto->getWTOComponents().empty() ||
                 !SVFUtil::isa<ICFGSingletonWTO>(wto->getWTOComponents().front()) ||
@@ -5224,7 +5251,7 @@ void AbstractInterpretation::d074Rebuild()
     d074Refresh();
     SVFUtil::errs() << "AE_D074 funs=" << funs << " nodes=" << nodesTotal << " old_cycle_nodes=" << oldCycleNodes
                     << " scc_nodes=" << sccNodes << " cycles=" << cycles << " self_loops=" << selfLoops
-                    << " largest=" << largest << " depth_max=" << depthMax << " edges=" << edges << " seconds="
+                    << " largest=" << largest << " depth_max=" << depthMax << " edges=" << edges << " foreign_defs=" << foreignDefs << " seconds="
                     << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << '\n';
 }
 
@@ -5290,6 +5317,22 @@ void AbstractInterpretation::d074RunScc(const ICFGCycleWTO* cycle, const D074Pla
             if (narrowing && headOf && narrowings[i] >= narrowLimit)
                 continue; // W4: stopping at the bound is sound (values not recomputed are only larger)
             const bool had = hasAbsState(node);
+            // Values the member defines but stores at another node: their states are part of its output.
+            std::vector<std::optional<State>> siteBefore;
+            if (!pushAll)
+                for (const ICFGNode* site : plan.sites[i])
+                    siteBefore.push_back(hasAbsState(site) ? std::optional<State>(state(site)) : std::nullopt);
+            const auto sitesChanged = [&]()
+            {
+                for (std::size_t k = 0; k < siteBefore.size(); ++k)
+                {
+                    const ICFGNode* site = plan.sites[i][k];
+                    if (hasAbsState(site) != siteBefore[k].has_value() ||
+                            (siteBefore[k] && !state(site).isIdenticalTo(*siteBefore[k])))
+                        return true;
+                }
+                return false;
+            };
             std::unique_ptr<SVF::AbstractDomain> previous;
             std::optional<State> before;
             if (headOf && had)
@@ -5339,6 +5382,8 @@ void AbstractInterpretation::d074RunScc(const ICFGCycleWTO* cycle, const D074Pla
                     changed = !narrowCycleState(*previous, *current, headOf);
                 }
             }
+            if (!changed && !pushAll && !siteBefore.empty() && sitesChanged())
+                changed = true;
             ++visits[i];
             if (changed)
                 for (std::uint32_t j : plan.succ[i])

@@ -89,6 +89,10 @@ protected:
     void scatterCycleValues(const State&, const ICFGNode*);
     bool preSelfDependent(const ICFGNode* node) const override;
     void d074Refresh() override;
+    const ICFGNode* d074DefSite(const ValVar* var) const override
+    {
+        return getICFGNode(var);
+    }
     /// AE_READ_CHECK: report a read of var that the node's NodeScalarReads
     /// list (the memo key's source) lacks.
     void readCheck(const ValVar* var, const ICFGNode* reader) const;

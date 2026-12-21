@@ -702,6 +702,10 @@ void SemiSparseAbstractInterpretation::collectComponentScalarInputs(
 std::unique_ptr<SVF::AbstractDomain>
 SemiSparseAbstractInterpretation::cloneCycleHeadState(const ICFGCycleWTO* cycle)
 {
+    // D-074 (Reviewer #6916, Boss #6919): a dependence head widens and narrows only its own state; no gather of the
+    // cycle's values from other definition sites (and no scatter back).
+    if (d074Cycles_.count(cycle))
+        return std::make_unique<State>(state(cycle->head()->getICFGNode()));
     CensusAt censusAt(cycle->head()->getICFGNode());
     State snapshot = state(cycle->head()->getICFGNode());
     forgetScalarValues(snapshot);
@@ -765,6 +769,8 @@ bool SemiSparseAbstractInterpretation::widenCycleState(const SVF::AbstractDomain
         const SVF::AbstractDomain& current, const ICFGCycleWTO* cycle)
 {
     const bool fixpoint = Base::widenCycleState(previous, current, cycle);
+    if (d074Cycles_.count(cycle))
+        return fixpoint;
     const ICFGNode* head = cycle->head()->getICFGNode();
     const State snapshot = state(head);
     scatterCycleValues(snapshot, head);
@@ -775,7 +781,7 @@ bool SemiSparseAbstractInterpretation::narrowCycleState(const SVF::AbstractDomai
         const SVF::AbstractDomain& current, const ICFGCycleWTO* cycle)
 {
     const bool fixpoint = Base::narrowCycleState(previous, current, cycle);
-    if (!fixpoint)
+    if (!fixpoint && !d074Cycles_.count(cycle))
     {
         const ICFGNode* head = cycle->head()->getICFGNode();
         const State snapshot = state(head);

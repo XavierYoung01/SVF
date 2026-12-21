@@ -1227,6 +1227,11 @@ protected:
     {
         return false;
     }
+    /// D-074: where a value is stored (sparse: its mapped definition node).
+    virtual const ICFGNode* d074DefSite(const ValVar* var) const
+    {
+        return var->getICFGNode();
+    }
     /// D-074: tables derived from the WTOs, rebuilt after d074Rebuild.
     virtual void d074Refresh() {}
     /// D-074: the cycles d074Rebuild made. Such a cycle runs whatever its head's state (D3: an SCC is gated by its
@@ -1244,6 +1249,9 @@ protected:
         std::vector<const ICFGCycleWTO*> head;
         std::vector<std::vector<std::uint32_t>> succ;
         std::vector<const NodeBS*> reads, writes;
+        /// Nodes other than the member where a value it defines is stored (sparse mapping); their states count as
+        /// the member's output in the change test (Reviewer #6916).
+        std::vector<std::vector<const ICFGNode*>> sites;
     };
     Map<const ICFGCycleWTO*, D074Plan> d074Plans_;
     void d074BindSets();
