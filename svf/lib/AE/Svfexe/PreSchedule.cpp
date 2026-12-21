@@ -5099,14 +5099,39 @@ void AbstractInterpretation::d074Rebuild()
             std::vector<std::uint32_t> sorted = comp;
             std::sort(sorted.begin(), sorted.end());
             std::unordered_set<std::uint32_t> set(sorted.begin(), sorted.end());
-            std::uint32_t head = sorted[0];
+            // Reviewer #6941: a head widens only its own state, so it must store every value it defines. Members
+            // that define a value stored at another node (sparse mapping) are not head candidates unless no member
+            // qualifies; among candidates, most in-edges from inside, ties by smallest id.
+            const auto storesOwn = [&](std::uint32_t v)
+            {
+                const ICFGNode* node = icfg->getICFGNode(v);
+                for (const SVFStmt* stmt : node->getSVFStmts())
+                {
+                    if (SVFUtil::isa<StoreStmt>(stmt))
+                        continue;
+                    const ValVar* lhs = nullptr;
+                    if (const auto* a = SVFUtil::dyn_cast<AssignStmt>(stmt))
+                        lhs = SVFUtil::dyn_cast<ValVar>(a->getLHSVar());
+                    else if (const auto* m = SVFUtil::dyn_cast<MultiOpndStmt>(stmt))
+                        lhs = m->getRes();
+                    if (lhs && d074DefSite(lhs) != node)
+                        return false;
+                }
+                return true;
+            };
+            bool anyOwn = false;
+            for (std::uint32_t v : sorted)
+                anyOwn |= storesOwn(v);
+            std::uint32_t head = UINT32_MAX;
             std::size_t best = 0;
             for (std::uint32_t v : sorted)
             {
+                if (anyOwn && !storesOwn(v))
+                    continue;
                 std::size_t k = 0;
                 for (std::uint32_t u : in[v])
                     k += set.count(u);
-                if (k > best)
+                if (head == UINT32_MAX || k > best)
                 {
                     best = k;
                     head = v;
