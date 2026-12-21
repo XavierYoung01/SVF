@@ -41,6 +41,8 @@
 
 using namespace SVF;
 
+std::atomic<std::uint64_t>& exactVisits();
+
 namespace
 {
 thread_local summary::Cache::Context* tlsContext = nullptr;
@@ -973,6 +975,10 @@ static std::vector<void* (*)(std::size_t)> makes;
 static std::vector<void (*)(void*)> drops;
 static std::vector<void (*)(void*, std::size_t)> keeps;
 static std::vector<void (*)(void*, void*, std::size_t)> shifts;
+static std::vector<void* (*)(const void*, std::size_t)> copies; // exact memo: copy a slot out
+static std::vector<void (*)(void*, std::size_t, const void*)> puts; // exact memo: put a copy back
+static std::vector<void (*)(void*)> frees;                          // exact memo: free a copy
+static std::vector<bool (*)(const void*, const void*)> sames;       // exact memo check: compare two copies
 std::atomic<std::uint64_t> made{0}, live{0}, peak{0}, fallbacks{0}, viaReads{0}, prevTaken{0},
     recordsStored{0}, recordsMoved{0}, hitsFromPrev{0}, viaAbsent{0};
 // Checks under AE_OVL_STRICT, one thread. The context of each head's latest run or hit, as
@@ -1102,7 +1108,58 @@ std::uint32_t registerTable(void* (*make)(std::size_t), void (*drop)(void*), voi
     drops.push_back(drop);
     keeps.push_back(keep);
     shifts.push_back(shift);
+    copies.push_back(nullptr);
+    puts.push_back(nullptr);
+    frees.push_back(nullptr);
+    sames.push_back(nullptr);
     return tableCount++;
+}
+
+void registerSlotCopies(std::uint32_t table, void* (*copy)(const void*, std::size_t),
+                        void (*put)(void*, std::size_t, const void*), void (*free)(void*),
+                        bool (*same)(const void*, const void*))
+{
+    sames[table] = same;
+    copies[table] = copy;
+    puts[table] = put;
+    frees[table] = free;
+}
+
+/// Exact memo (Boss #7315): copies of every table's slot at local node `local` written in the frame's current run
+/// (all nullptr if the node was not written in it).
+std::vector<void*> saveSlots(const Frame* frame, std::uint32_t local)
+{
+    std::vector<void*> saved(tableCount, nullptr);
+    if (frame->stamp[local].load(std::memory_order_acquire) != frame->id)
+        return saved;
+    for (std::uint32_t t = 0; t < tableCount; ++t)
+        saved[t] = copies[t](frame->tables[t], local);
+    return saved;
+}
+
+/// Put saved slots back at local node `local` as written by the frame's current run.
+void restoreSlots(Frame* frame, std::uint32_t local, const std::vector<void*>& saved)
+{
+    for (std::uint32_t t = 0; t < tableCount; ++t)
+        puts[t](slotTable(frame, t, local, true), local, saved[t]);
+}
+
+/// Bit t set when table t's two saved slots differ.
+std::uint32_t differingSlots(const std::vector<void*>& a, const std::vector<void*>& b)
+{
+    std::uint32_t bits = 0;
+    for (std::uint32_t t = 0; t < tableCount && t < 32; ++t)
+        if (sames[t] && !sames[t](a[t], b[t]))
+            bits |= 1u << t;
+    return bits;
+}
+
+void freeSlots(std::vector<void*>& saved)
+{
+    for (std::uint32_t t = 0; t < saved.size(); ++t)
+        if (saved[t])
+            frees[t](saved[t]);
+    saved.clear();
 }
 
 void Frame::init(std::int32_t f)
@@ -1357,8 +1414,189 @@ void AbstractInterpretation::ovlEnableTables()
     componentMemo_.lastContexts.enableOverlay();
 }
 
+namespace
+{
+namespace exact
+{
+struct Entry
+{
+    AbstractInterpretation::ExactProbe probe; // key and entry input of the stored run
+    std::vector<void*> exit;                  // copies of the exit's tables (owned)
+    Entry(AbstractInterpretation::ExactProbe&& stored, std::vector<void*>&& slots)
+        : probe(std::move(stored)), exit(std::move(slots)) {}
+    Entry(const Entry&) = delete;
+    Entry& operator=(const Entry&) = delete;
+    ~Entry()
+    {
+        ovl::freeSlots(exit);
+    }
+};
+std::mutex mutex;
+std::map<std::vector<NodeID>, std::shared_ptr<Entry>> memo;
+std::atomic<std::uint64_t> hits{0}, misses{0}, stored{0}, unreachable{0}, exitSlots{0};
+std::atomic<std::uint64_t> checked{0}, checkDiffs{0}; // AE_EXACT_MEMO_CHECK: hits re-run and compared
+std::atomic<std::uint64_t> checkDiffTable[8];           // per table (0 trace, 1 defined, 2 memo-contexts, 3 support)
+bool checkMode()
+{
+    static const bool on = std::getenv("AE_EXACT_MEMO_CHECK") != nullptr;
+    return on;
+}
+} // namespace exact
+} // namespace
+
+std::atomic<std::uint64_t>& exactVisits()
+{
+    static std::atomic<std::uint64_t> visits{0}; // node transfers of the analysis (handleICFGNode)
+    return visits;
+}
+
+bool AbstractInterpretation::exactMemoOn()
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("AE_EXACT_MEMO");
+        return !value || std::string(value) != "0";
+    }();
+    return enabled && ovl::on;
+}
+
+bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr, std::optional<ExactProbe>& probe)
+{
+    auto* frame = static_cast<ovl::Frame*>(framePtr);
+    const FunObjVar* fun = entry->getFun();
+    // The entry's merged input, probed as the component memo probes a head (merge, read, restore), inside the entry
+    // component's own key and access scopes when the phase runs.
+    std::optional<ComponentInput> input;
+    std::vector<std::pair<SVF::Interval, SVF::AddressSet>> formals;
+    const auto probeFormals = [&]
+    {
+        // What updateStateOnCall would join into each formal, without writing it.
+        if (capOn() && capTopEntry(entry))
+            return;
+        for (const SVFStmt* statement : entry->getSVFStmts())
+            if (const auto* callPE = SVFUtil::dyn_cast<CallPE>(statement))
+            {
+                SVF::Interval interval = SVF::Interval::bottom();
+                SVF::AddressSet addresses = SVF::AddressSet::bottom();
+                for (u32_t i = 0; i < callPE->getOpVarNum(); ++i)
+                {
+                    const ICFGNode* site = callPE->getOpCallICFGNode(i);
+                    if (entryJoins(entry, site) && hasAbsState(site))
+                    {
+                        interval.joinWith(getInterval(callPE->getOpVar(i), site));
+                        addresses.joinWith(getAddressSet(callPE->getOpVar(i), site));
+                    }
+                }
+                formals.emplace_back(std::move(interval), std::move(addresses));
+            }
+    };
+    {
+        readcheck::Mute mute;
+        if (pre::inPhase())
+        {
+            const PreList& list = preList(fun);
+            std::uint32_t index = 0;
+            while (index < list.comps.size())
+            {
+                const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(list.comps[index]);
+                if (single && single->getICFGNode() == entry)
+                    break;
+                ++index;
+            }
+            if (index == list.comps.size())
+                return false;
+            KeyScope keys(list.keyReads[index], list.keyAdds[index]);
+            AccessScope access(list, index);
+            input = probeComponentInput(entry, true);
+            if (input)
+                probeFormals();
+        }
+        else
+        {
+            input = probeComponentInput(entry, true);
+            if (input)
+                probeFormals();
+        }
+    }
+    if (!input)
+    {
+        ++exact::unreachable;
+        return false;
+    }
+    input->layoutGeneration = summaryGeneration();
+    std::vector<NodeID> key = ovl::contextIds(callContext());
+    key.push_back(static_cast<NodeID>(frame->fun));
+    std::shared_ptr<exact::Entry> found;
+    {
+        std::lock_guard<std::mutex> guard(exact::mutex);
+        const auto it = exact::memo.find(key);
+        if (it != exact::memo.end())
+            found = it->second;
+    }
+    if (found && found->probe.formals == formals && ComponentInputEqual()(found->probe.input, *input))
+    {
+        // Hit: the callee's run is a function of this input, its call string and the generation; put its exit back
+        // as written by this activation (return sites read it through the call's record) and run nothing inside.
+        if (exact::checkMode())
+        {
+            // Check mode: run the body anyway and compare its exit with the stored one when it is stored.
+            ++exact::checked;
+            probe = ExactProbe{std::move(key), std::move(*input), std::move(formals), found};
+            return false;
+        }
+        const std::uint32_t exitLocal = ovl::exitLocal[frame->fun];
+        ovl::restoreSlots(frame, exitLocal, found->exit);
+        if (!act::stack.empty())
+            frame->producer[exitLocal] = act::stack.back();
+        ++exact::hits;
+        return true;
+    }
+    ++exact::misses;
+    probe = ExactProbe{std::move(key), std::move(*input), std::move(formals)};
+    return false;
+}
+
+void AbstractInterpretation::exactMemoStore(const ICFGNode* entry, void* framePtr, ExactProbe&& probe)
+{
+    auto* frame = static_cast<ovl::Frame*>(framePtr);
+    auto stored = std::make_shared<exact::Entry>(std::move(probe), ovl::saveSlots(frame, ovl::exitLocal[frame->fun]));
+    for (void* slot : stored->exit)
+        exact::exitSlots += slot != nullptr;
+    if (stored->probe.checkAgainst)
+    {
+        const auto* before = static_cast<const exact::Entry*>(stored->probe.checkAgainst.get());
+        const std::uint32_t bits = ovl::differingSlots(before->exit, stored->exit);
+        for (int table = 0; table < 8; ++table)
+            if (bits >> table & 1u)
+            {
+                ++exact::checkDiffTable[table];
+                if (exact::checkDiffs++ < 10)
+                    std::fprintf(stderr, "AE_EXACT_MEMO_CHECK diff fun=%s table=%d depth=%zu stored=%s rerun=%s\n",
+                                 entry->getFun()->getName().c_str(), table, stored->probe.key.size() - 1,
+                                 before->exit[table] ? "set" : "empty", stored->exit[table] ? "set" : "empty");
+            }
+        stored->probe.checkAgainst.reset();
+    }
+    std::lock_guard<std::mutex> guard(exact::mutex);
+    exact::memo.insert_or_assign(stored->probe.key, stored);
+    ++exact::stored;
+}
+
 void AbstractInterpretation::ovlReport()
 {
+    if (exactMemoOn())
+    {
+        std::fprintf(stderr, "AE_EXACT_MEMO hits=%llu misses=%llu stored=%llu unreachable=%llu entries=%zu "
+                     "exit_slots=%llu node_visits=%llu checked=%llu check_diffs=%llu\n", (unsigned long long)exact::hits.load(),
+                     (unsigned long long)exact::misses.load(), (unsigned long long)exact::stored.load(),
+                     (unsigned long long)exact::unreachable.load(), exact::memo.size(),
+                     (unsigned long long)exact::exitSlots.load(), (unsigned long long)exactVisits().load(),
+                     (unsigned long long)exact::checked.load(), (unsigned long long)exact::checkDiffs.load());
+        if (exact::checkMode())
+            std::fprintf(stderr, "AE_EXACT_MEMO_CHECK by_table trace=%llu defined=%llu memo_contexts=%llu support=%llu\n",
+                         (unsigned long long)exact::checkDiffTable[0].load(), (unsigned long long)exact::checkDiffTable[1].load(),
+                         (unsigned long long)exact::checkDiffTable[2].load(), (unsigned long long)exact::checkDiffTable[3].load());
+    }
     if (!ovl::on)
         return;
     std::size_t sharedTables = 0;
@@ -5035,6 +5273,7 @@ std::vector<std::atomic<std::uint32_t>>& d074Visits()
 
 void AbstractInterpretation::d074Visit(const ICFGNode* node)
 {
+    exactVisits().fetch_add(1, std::memory_order_relaxed);
     if (!d074VisitsOn() || node->getId() >= d074Visits().size())
         return;
     d074Visits()[node->getId()].fetch_add(1, std::memory_order_relaxed);

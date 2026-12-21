@@ -1885,6 +1885,13 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
                       actEmptyOn() && isRecursiveFun(fun));
     if (summary::Journal::recording())
         summary::Journal::get().noteActivation(fun);
+    // Exact-match activation memo (Boss #7315): an identical entry input skips the whole callee.
+    std::optional<ExactProbe> exactProbe;
+    if (caller && actScope.frame && exactMemoOn() && exactMemoTry(funEntry, actScope.frame, exactProbe))
+    {
+        callContext().pop_back();
+        return;
+    }
 
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
@@ -2099,6 +2106,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         while (!worklist.empty())
             runComponent(worklist.pop());
     }
+    if (exactProbe)
+        exactMemoStore(funEntry, actScope.frame, std::move(*exactProbe));
     callContext().pop_back();
 }
 

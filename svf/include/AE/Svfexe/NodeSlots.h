@@ -52,6 +52,28 @@ void* table(Frame* frame, std::uint32_t table, void* (*make)(std::size_t), void 
 /// when it starts (step 4: no lazy creation while tasks share a frame).
 std::uint32_t registerTable(void* (*make)(std::size_t), void (*drop)(void*), void (*keep)(void*, std::size_t),
                             void (*shift)(void*, void*, std::size_t));
+/// Exact-match activation memo (Boss #7315): per table, a heap copy of slot i (nullptr: empty), putting such a copy
+/// back into slot i (nullptr: clear it), and freeing a copy.
+void registerSlotCopies(std::uint32_t table, void* (*copy)(const void*, std::size_t),
+                        void (*put)(void*, std::size_t, const void*), void (*free)(void*),
+                        bool (*same)(const void*, const void*));
+/// Slot equality for the memo's check mode: State by isIdenticalTo, otherwise ==, otherwise not compared (true).
+template <typename V, typename = void> struct HasIdentical : std::false_type {};
+template <typename V>
+struct HasIdentical<V, std::void_t<decltype(std::declval<const V&>().isIdenticalTo(std::declval<const V&>()))>>
+    : std::true_type {};
+template <typename V, typename = void> struct HasEqual : std::false_type {};
+template <typename V>
+struct HasEqual<V, std::void_t<decltype(std::declval<const V&>() == std::declval<const V&>())>> : std::true_type {};
+template <typename V> bool slotSame(const V& a, const V& b)
+{
+    if constexpr (HasIdentical<V>::value)
+        return a.isIdenticalTo(b);
+    else if constexpr (HasEqual<V>::value)
+        return static_cast<bool>(a == b);
+    else
+        return true;
+}
 } // namespace ovl
 
 template <typename Node, typename V>
@@ -162,7 +184,11 @@ public:
     void enableOverlay()
     {
         if (overlay_ < 0)
+        {
             overlay_ = static_cast<std::int32_t>(ovl::registerTable(&makeSlots, &dropSlots, &keepSlot, &shiftSlot));
+            ovl::registerSlotCopies(static_cast<std::uint32_t>(overlay_), &copySlot, &putSlot, &freeCopy,
+                                    &sameCopy);
+        }
     }
 
     iterator find(key_type key)
@@ -307,6 +333,29 @@ private:
     static void shiftSlot(void* from, void* to, std::size_t i)
     {
         (*static_cast<Slots*>(to))[i] = std::move((*static_cast<Slots*>(from))[i]);
+    }
+    static void* copySlot(const void* slots, std::size_t i)
+    {
+        const Slots& all = *static_cast<const Slots*>(slots);
+        return i < all.size() && all[i] ? new value_type(*all[i]) : nullptr;
+    }
+    static void putSlot(void* slots, std::size_t i, const void* copy)
+    {
+        Slots& all = *static_cast<Slots*>(slots);
+        if (copy)
+            all[i] = std::make_unique<value_type>(*static_cast<const value_type*>(copy));
+        else
+            all[i].reset();
+    }
+    static bool sameCopy(const void* a, const void* b)
+    {
+        if (!a || !b)
+            return a == b;
+        return ovl::slotSame(static_cast<const value_type*>(a)->second, static_cast<const value_type*>(b)->second);
+    }
+    static void freeCopy(void* copy)
+    {
+        delete static_cast<value_type*>(copy);
     }
     static void keepSlot(void* slots, std::size_t keep)
     {

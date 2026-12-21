@@ -1021,6 +1021,25 @@ protected:
     /// Whether fun's nodes live in overlays (non-root, non-recursive).
     bool ovlCallee(const FunObjVar* fun) const;
     void ovlReport();
+public:
+    /// Exact-match activation memo (Boss #7315, Room #7309 Q2): per call string (call-site ids and callee), the
+    /// entry's merged input of its last run and copies of its exit's tables. An activation whose entry input is
+    /// identical (ComponentInputEqual, with the summary generation) skips the whole callee, nested callees
+    /// included, and puts the exit back. On by default under overlays; AE_EXACT_MEMO=0 turns it off.
+    struct ExactProbe
+    {
+        std::vector<NodeID> key;
+        ComponentInput input;
+        // The formals' CallPE values: the sparse engine reads the actuals at the call site, outside the entry merge.
+        std::vector<std::pair<SVF::Interval, SVF::AddressSet>> formals;
+        std::shared_ptr<const void> checkAgainst; // AE_EXACT_MEMO_CHECK: the entry this run must reproduce
+    };
+    static bool exactMemoOn();
+    /// Before the callee's components run: true on a hit (exit put back, nothing to run). On a miss, probe holds
+    /// the input to store after the run.
+    bool exactMemoTry(const ICFGNode* entry, void* frame, std::optional<ExactProbe>& probe);
+    void exactMemoStore(const ICFGNode* entry, void* frame, ExactProbe&& probe);
+protected:
     bool ovlRan_ = false;
     struct ActScope
     {
