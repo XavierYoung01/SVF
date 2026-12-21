@@ -542,6 +542,15 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         return;
     }
 
+    // D-074 item 8: an outermost dependence SCC runs as one priority worklist (AE_D074_NESTED=1: the nested runner).
+    static const bool nested = std::getenv("AE_D074_NESTED") && std::string(std::getenv("AE_D074_NESTED")) == "1";
+    if (!nested)
+        if (const auto plan = d074Plans_.find(cycle); plan != d074Plans_.end())
+        {
+            d074RunScc(cycle, plan->second);
+            return;
+        }
+
     bool increasing = true;
     bool widenOnReplay = false;
     const u32_t widenDelay = Options::WidenDelay();

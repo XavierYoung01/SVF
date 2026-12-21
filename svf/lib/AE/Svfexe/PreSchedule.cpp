@@ -4192,6 +4192,8 @@ void AbstractInterpretation::preparePreSchedule()
                      (unsigned long long)pre::kindClosureRaw, (unsigned long long)pre::kindCallEnd,
                      (unsigned long long)pre::kindLoopEnd);
     preDugBuild();
+    if (!d074Plans_.empty())
+        d074BindSets();
     std::fprintf(stderr, "AE_PRE_SCHEDULE lists=%llu components=%llu edges=%llu longest_sum=%llu seconds=%.3f "
                  "ovl_trimmed_funs=%zu ovl_trimmed_writes=%llu\n",
                  (unsigned long long)lists, (unsigned long long)components,
@@ -5142,7 +5144,45 @@ void AbstractInterpretation::d074Rebuild()
                 sccNodes += comp.size();
                 largest = std::max(largest, comp.size());
             }
-            wto->top(make(comp, 0));
+            const ICFGWTOComp* made = make(comp, 0);
+            wto->top(made);
+            const auto* top = SVFUtil::dyn_cast<ICFGCycleWTO>(made);
+            if (!top)
+                continue;
+            // The worklist plan: members in decomposition order (head first, then the body, recursively).
+            D074Plan& plan = d074Plans_[top];
+            std::unordered_map<std::uint32_t, std::uint32_t> rank;
+            std::function<void(const ICFGWTOComp*)> linear = [&](const ICFGWTOComp* c)
+            {
+                const ICFGNode* node;
+                const ICFGCycleWTO* headOf = nullptr;
+                if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(c))
+                    node = single->getICFGNode();
+                else
+                {
+                    headOf = SVFUtil::cast<ICFGCycleWTO>(c);
+                    node = headOf->head()->getICFGNode();
+                }
+                rank[node->getId()] = static_cast<std::uint32_t>(plan.nodes.size());
+                plan.nodes.push_back(node);
+                plan.head.push_back(headOf);
+                if (headOf)
+                    for (const ICFGWTOComp* child : headOf->getWTOComponents())
+                        linear(child);
+            };
+            linear(top);
+            plan.succ.assign(plan.nodes.size(), {});
+            for (std::uint32_t j = 0; j < plan.nodes.size(); ++j)
+                for (std::uint32_t u : in[plan.nodes[j]->getId()])
+                    if (const auto r = rank.find(u); r != rank.end())
+                        plan.succ[r->second].push_back(j);
+            for (auto& list : plan.succ)
+            {
+                std::sort(list.begin(), list.end());
+                list.erase(std::unique(list.begin(), list.end()), list.end());
+            }
+            plan.reads.assign(plan.nodes.size(), nullptr);
+            plan.writes.assign(plan.nodes.size(), nullptr);
         }
         if (wto->getWTOComponents().empty() ||
                 !SVFUtil::isa<ICFGSingletonWTO>(wto->getWTOComponents().front()) ||
@@ -5186,4 +5226,126 @@ void AbstractInterpretation::d074Rebuild()
                     << " scc_nodes=" << sccNodes << " cycles=" << cycles << " self_loops=" << selfLoops
                     << " largest=" << largest << " depth_max=" << depthMax << " edges=" << edges << " seconds="
                     << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << '\n';
+}
+
+void AbstractInterpretation::d074BindSets()
+{
+    // W1: each member's accesses are checked against its own sets in the cycle lists the schedule built (a nested
+    // head against its cycle's union, the outermost head against the enclosing task's).
+    for (auto& [top, plan] : d074Plans_)
+    {
+        std::unordered_map<const ICFGNode*, std::uint32_t> rank;
+        for (std::uint32_t i = 0; i < plan.nodes.size(); ++i)
+            rank[plan.nodes[i]] = i;
+        for (std::uint32_t i = 0; i < plan.nodes.size(); ++i)
+        {
+            const ICFGCycleWTO* cycle = plan.head[i];
+            if (!cycle)
+                continue;
+            const PreList& list = preList(cycle);
+            for (std::uint32_t k = 0; k < list.comps.size() && k < list.reads.size(); ++k)
+            {
+                const ICFGWTOComp* comp = list.comps[k];
+                const ICFGNode* node = SVFUtil::isa<ICFGSingletonWTO>(comp)
+                                       ? SVFUtil::cast<ICFGSingletonWTO>(comp)->getICFGNode()
+                                       : SVFUtil::cast<ICFGCycleWTO>(comp)->head()->getICFGNode();
+                const auto r = rank.find(node);
+                if (r == rank.end())
+                    continue;
+                plan.reads[r->second] = &list.reads[k];
+                plan.writes[r->second] = &list.writes[k];
+            }
+        }
+    }
+}
+
+void AbstractInterpretation::d074RunScc(const ICFGCycleWTO* cycle, const D074Plan& plan)
+{
+    (void)cycle;
+    static const bool pushAll = std::getenv("AE_D074_PUSH_ALL") && std::string(std::getenv("AE_D074_PUSH_ALL")) == "1";
+    constexpr std::uint32_t narrowLimit = 3; // N-c: a fixed count per head, the same at every thread count
+    const std::uint32_t n = static_cast<std::uint32_t>(plan.nodes.size());
+    const u32_t widenDelay = Options::WidenDelay();
+    std::vector<std::uint32_t> visits(n, 0), narrowings(n, 0);
+    std::vector<char> widenOnly(n, 0);
+    std::vector<LoopAddressGrowth> growth(n);
+    struct RestoreGrowth
+    {
+        LoopAddressGrowth*& current;
+        LoopAddressGrowth* saved;
+        ~RestoreGrowth() { current = saved; }
+    } restore{loopAddressGrowth_, loopAddressGrowth_};
+    const auto phase = [&](bool narrowing)
+    {
+        // W3/W5: seeded with every member; popped in canonical rank, no duplicates.
+        std::set<std::uint32_t> work;
+        for (std::uint32_t i = 0; i < n; ++i)
+            work.insert(i);
+        while (!work.empty())
+        {
+            const std::uint32_t i = *work.begin();
+            work.erase(work.begin());
+            const ICFGNode* node = plan.nodes[i];
+            const ICFGCycleWTO* headOf = plan.head[i];
+            if (narrowing && headOf && narrowings[i] >= narrowLimit)
+                continue; // W4: stopping at the bound is sound (values not recomputed are only larger)
+            const bool had = hasAbsState(node);
+            std::unique_ptr<SVF::AbstractDomain> previous;
+            std::optional<State> before;
+            if (headOf && had)
+                previous = cloneCycleHeadState(headOf);
+            else if (!headOf && had && !pushAll)
+                before.emplace(state(node));
+            bool reached;
+            {
+                const bool own = pre::accessOn && plan.reads[i];
+                if (own)
+                    pre::accessPush(plan.reads[i], plan.writes[i], node->getId());
+                reached = mergeStatesFromPredecessors(node);
+                if (reached)
+                    handleICFGNode(node);
+                if (own)
+                    pre::accessPop();
+            }
+            bool changed;
+            if (!headOf)
+                changed = pushAll ? reached : (hasAbsState(node) != had ||
+                                               (before && hasAbsState(node) && !state(node).isIdenticalTo(*before)));
+            else if (!hasAbsState(node))
+                changed = false;
+            else if (!previous)
+                changed = true;
+            else
+            {
+                loopAddressGrowth_ = &growth[i];
+                const auto current = cloneCycleHeadState(headOf);
+                if (!narrowing)
+                {
+                    if (visits[i] < std::max<u32_t>(1, widenDelay))
+                        changed = cycleHeadDifference(*previous, *current) != 0;
+                    else
+                        changed = !widenCycleState(*previous, *current, headOf);
+                }
+                else if (widenOnly[i] || current->isSubsetOf(*previous) != CheckResult::True)
+                {
+                    // W4: narrow only when new <= old; otherwise widen (old join new, and termination) and stop
+                    // narrowing this head.
+                    widenOnly[i] = 1;
+                    changed = !widenCycleState(*previous, *current, headOf);
+                }
+                else
+                {
+                    ++narrowings[i];
+                    changed = !narrowCycleState(*previous, *current, headOf);
+                }
+            }
+            ++visits[i];
+            if (changed)
+                for (std::uint32_t j : plan.succ[i])
+                    work.insert(j);
+        }
+    };
+    phase(false);
+    if (shouldApplyNarrowing(plan.nodes.front()->getFun()))
+        phase(true);
 }

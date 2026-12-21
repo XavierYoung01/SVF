@@ -1234,6 +1234,20 @@ protected:
     Set<const ICFGCycleWTO*> d074Cycles_;
     /// D-074: functions iterated by dependence-graph SCCs.
     Set<const FunObjVar*> d074Funs_;
+    /// D-074 item 8 (Boss #6857, Reviewer #6867 W1-W5): an outermost dependence SCC runs as one sequential task with
+    /// a priority worklist (Sparrow). The plan is frozen before the phase: members in the canonical decomposition
+    /// order (the priority), each member's head cycle (null for a non-head), its dependents inside the SCC, and the
+    /// declared sets its accesses are checked against (null: the enclosing task's).
+    struct D074Plan
+    {
+        std::vector<const ICFGNode*> nodes;
+        std::vector<const ICFGCycleWTO*> head;
+        std::vector<std::vector<std::uint32_t>> succ;
+        std::vector<const NodeBS*> reads, writes;
+    };
+    Map<const ICFGCycleWTO*, D074Plan> d074Plans_;
+    void d074BindSets();
+    void d074RunScc(const ICFGCycleWTO* cycle, const D074Plan& plan);
     /// AE_D074_VISITS (diagnostic): how often each node of those functions is handled, printed at exit.
     void d074Visit(const ICFGNode* node);
     void d074Report();
