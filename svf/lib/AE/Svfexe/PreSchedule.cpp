@@ -1443,6 +1443,9 @@ std::atomic<std::uint64_t> crossHits{0}; // AE_MEMO_INPUT_KEY: hits whose stored
 std::atomic<std::uint64_t> checked{0}, checkDiffs{0}; // AE_EXACT_MEMO_CHECK: hits re-run and compared
 std::atomic<std::uint64_t> checkDiffTable[8];           // per table (0 trace, 1 defined, 2 memo-contexts, 3 support)
 std::atomic<std::uint64_t> checkContextOnly{0}; // input key: only the exit's memo-contexts slot (the call string) differs
+// Input key, print-only (Boss #7621): a miss whose input another activation stored while this one ran (the two ran
+// concurrently, so neither hit). dupStoresSameContext: the other run had the same call string.
+std::atomic<std::uint64_t> dupStores{0}, dupStoresSameContext{0};
 bool checkMode()
 {
     static const bool on = std::getenv("AE_EXACT_MEMO_CHECK") != nullptr;
@@ -1708,7 +1711,18 @@ void AbstractInterpretation::exactMemoStore(const ICFGNode* entry, void* framePt
     {
         // A check-mode rerun keeps the first stored run (its input is already there).
         if (!rerun)
-            exact::inputMemo[stored->probe.key].push_back(stored);
+        {
+            auto& entries = exact::inputMemo[stored->probe.key];
+            for (const auto& entry : entries)
+                if (entry->probe.formals == stored->probe.formals &&
+                        ComponentInputEqual()(entry->probe.input, stored->probe.input))
+                {
+                    ++exact::dupStores;
+                    exact::dupStoresSameContext += entry->context == stored->context;
+                    break;
+                }
+            entries.push_back(stored);
+        }
     }
     else
         exact::memo.insert_or_assign(stored->probe.key, stored);
@@ -1741,9 +1755,10 @@ void AbstractInterpretation::ovlReport()
                 widest = std::max(widest, entries.size());
             }
             std::fprintf(stderr, "AE_MEMO_INPUT_KEY depth_in_key=%d keys=%zu inputs=%zu widest=%zu cross_hits=%llu "
-                         "check_context_only=%llu\n", capOn() && !exact::inputKeyNoDepth() ? 1 : 0,
-                         exact::inputMemo.size(), inputs, widest,
-                         (unsigned long long)exact::crossHits.load(), (unsigned long long)exact::checkContextOnly.load());
+                         "check_context_only=%llu dup_stores=%llu dup_same_context=%llu\n",
+                         capOn() && !exact::inputKeyNoDepth() ? 1 : 0, exact::inputMemo.size(), inputs, widest,
+                         (unsigned long long)exact::crossHits.load(), (unsigned long long)exact::checkContextOnly.load(),
+                         (unsigned long long)exact::dupStores.load(), (unsigned long long)exact::dupStoresSameContext.load());
         }
     }
     if (!ovl::on)
