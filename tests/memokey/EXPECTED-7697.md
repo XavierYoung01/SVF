@@ -200,3 +200,11 @@ Predictions:
 - udlfb: the same rise in queue waits, but its phase is longer (1.4-1.6 s at T8), so it is a smaller share and
   the extra running threads still win.
 - The profile itself costs under 3% of phase (kl8 against k8).
+
+## 23:50 — D-089 (owner, Boss #7740): AE_I011 off only
+
+From now on every arm is flag-off. 102408 (e2fsck items 1–2, ae-b5e9fc63) was cancelled after rep 1's 21 flag-off
+arms (all rc=0, all vs-k1 equal, skip_ancestor=0 in every arm, so the old ancestor test did not bite on e2fsck). Its
+pending successors were cancelled and resubmitted with FLAGS=off, after Nolan's 102438: 102455 lp-ps → 102456 fx-ps-b →
+102457 sx-ps-a reps 2–3 (same run dir, 14 arms, no extras; rep 1's ARM/HOST saved as ARM.r1/HOST.r1) → 102458 fx-ps-a.
+No prediction changes: the predictions for the flag-off arms stand; the AE_I011=1 ones are moot.
