@@ -372,7 +372,7 @@ void AbstractInterpretation::capHavoc(const RetICFGNode* ret, const NodeBS& extr
         fields.set(base->getId());
         for (NodeID field : fields)
             if (const auto* object = svfir->getObjVar(field))
-                weakenMemoryCell(*object, AddressSet::bottom(), ret);
+                weakenMemoryCell(*object, AddressSet::bottom(), ret, WeakenBytes);
         recordWalk(ensureState(ret), *base, State::WeakWalk, fields, true);
     }
     State& after = ensureState(ret);

@@ -138,6 +138,17 @@ void noteLoad(NodeID load, char reason)
 /// effect into a per-base default (flow-insensitive, monotone); a cell without a value whose base has a default
 /// takes it as an initialised value. Reads use the initialised payload only (no decision-B join); a read of a cell
 /// that is only uninitialised yields bottom and is counted here (print-only).
+namespace
+{
+/// I-011 `any` + null: a valid pointer to any exposed object, or null.
+AddressSet anyOrNull()
+{
+    AddressSet any = AddressSet::objectTop();
+    any.insert(Location::null());
+    return any;
+}
+} // namespace
+
 namespace inittrust
 {
 bool trusted()
@@ -196,6 +207,14 @@ void joinAll(unsigned effect)
         return;
     std::unique_lock<std::shared_mutex> lock(table().mutex);
     table().all |= effect;
+}
+/// I-011 T5 (#7537 item 3): the walk may leave pointer bytes that are not one valid pointer (memcpy of an unknown
+/// source, memset, a partial program store, an unanalysed callee). An external write (claim boundary, C3) writes
+/// valid pointers only, so its walk value for a pointer cell is any + null.
+constexpr unsigned MixWalk = 8;
+unsigned walkBits(const char* kind)
+{
+    return SVF::BoxAddressDomain::WeakWalk | (std::strncmp(kind, "ext-", 4) == 0 ? 0u : MixWalk);
 }
 unsigned of(NodeID base)
 {
@@ -956,7 +975,14 @@ void AbstractInterpretation::materializeWalkValue(const ObjVar& object, State& s
         {
             const unsigned width = integer ? integer->getBitWidth() : 0;
             incoming.setInterval(content, width ? integerRange(width, width != 1) : Interval::top());
-            if (pointer)
+            if (pointer && i011::on() && (effect & State::WeakenedAlternative) && !(effect & inittrust::MixWalk))
+            {
+                // I-011 T5: only external writes walked b, so W(b) holds valid pointers or null.
+                AddressSet any = AddressSet::objectTop();
+                any.insert(Location::null());
+                incoming.setAddressSet(content, any);
+            }
+            else if (pointer)
                 incoming.setAddressSet(content, AddressSet::top());
         }
         else if (pointer)
@@ -1425,6 +1451,15 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     materializeWalkValue(*var, read);
     const SVF::Variable content = memoryVariable(*var, read);
     SVF::AddressSet contents = read.addressSet(content);
+    // I-011 T7 (E11, claim boundary): external code initialises an external global with valid pointers or null; its
+    // cell has no indeterminate start, and program stores into it are whole pointers.
+    if (i011::on() && externalGlobalObject(*var))
+    {
+        AddressSet valid = anyOrNull();
+        for (Location location : contents.locations())
+            valid.insert(location);
+        return valid;
+    }
     if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() && reachable &&
             (static_cast<unsigned>(read.addressInitialization().value(content)) &
              static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
@@ -1442,7 +1477,7 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
             observeUnroutedRead(*var, true, node, read))
         return AddressSet::top();
     if (reachable && observeExternalGlobalRead(*var, true, node))
-        return AddressSet::top();
+        return i011::on() ? anyOrNull() : AddressSet::top();
     return contents;
 }
 
@@ -1775,7 +1810,8 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         const ObjVar* object = objectAt(location);
         if (!object || svfir->isNullOrBlkObj(object->getId()))
         {
-            if (pointerResult)
+            // I-011 T3: a read through null is an error (the null-dereference check reports it), so null adds no value.
+            if (pointerResult && !(i011::on() && location.isNull()))
             {
                 addresses.joinWith(AddressSet::top());
                 udref::noteLoad(node->getId(), 'N');
@@ -1790,7 +1826,8 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         {
             if (pointerResult)
             {
-                addresses.joinWith(AddressSet::top());
+                // I-011 claim boundary (C3, E4): external code stores valid pointers or null.
+                addresses.joinWith(i011::on() ? anyOrNull() : AddressSet::top());
                 udref::noteLoad(node->getId(), 'G');
             }
             else
@@ -1820,6 +1857,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
             // the type's full value, as the unrouted branch above does; the Box getter returns only the initialized
             // payload.
             if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() &&
+                    !(i011::on() && externalGlobalObject(*object)) &&
                     !recursiveLocalMustWritten(*object, pointer, node))
             {
                 const bool addressMayBeUninitialized =
@@ -2165,7 +2203,7 @@ void AbstractInterpretation::s1Walk(const BaseObjVar* base, const ICFGNode* node
 {
     // #7466: every whole-object write passes here; "zero" records its own effect, "interior" is a read.
     if (base && inittrust::on() && std::strcmp(kind, "zero") != 0 && std::strcmp(kind, "interior") != 0)
-        inittrust::join(base->getId(), State::WeakWalk);
+        inittrust::join(base->getId(), inittrust::walkBits(kind));
     if (!base || !s1CensusOn())
         return;
     std::lock_guard<std::mutex> guard(s1Mutex_);
@@ -2191,7 +2229,7 @@ void AbstractInterpretation::s1Walk(const BaseObjVar* base, const ICFGNode* node
 
 void AbstractInterpretation::s1WalkAll(const ICFGNode* node, const char* kind) const
 {
-    inittrust::joinAll(State::WeakWalk);
+    inittrust::joinAll(inittrust::walkBits(kind));
     if (inittrust::on() && node && std::getenv("AE_INIT_ALL_SITES"))
     {
         static std::mutex m;
@@ -2298,7 +2336,7 @@ void AbstractInterpretation::s1Report() const
 }
 
 void AbstractInterpretation::weakenMemoryCell(
-    const ObjVar& object, const AddressSet& writtenAddresses, const ICFGNode* node, bool programStore)
+    const ObjVar& object, const AddressSet& writtenAddresses, const ICFGNode* node, char kind)
 {
     auto& state = ensureState(node);
     if (!state.memoryLayout().contains(adapter_.location(object)))
@@ -2320,11 +2358,12 @@ void AbstractInterpretation::weakenMemoryCell(
     addresses.joinWith(writtenAddresses);
     if (type && type->isPointerTy())
     {
-        // I-011 T2: a program store's mixed bytes make the pointer inv (or null when the bytes are zero); the old and
-        // written values stay. An external or whole-object model writes valid pointers (`any`, claim boundary).
-        if (!i011::on())
+        // I-011 T2/T5: a program store's mixed bytes make the pointer inv (or null when the bytes are zero); the old and
+        // written values stay ('P'). Bytes of unknown origin (memcpy of an unknown source, memset, an unanalysed
+        // callee: 'B') may be anything. An external write writes valid pointers ('E': `any`, claim boundary C3).
+        if (!i011::on() || kind == WeakenBytes)
             addresses = AddressSet::top();
-        else if (programStore)
+        else if (kind == WeakenProgram)
             addresses.joinWith(AddressSet::rawOrNull());
         else
         {
@@ -2394,7 +2433,7 @@ void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFG
                 (!pointer && !SVFUtil::isa<SVFIntegerType>(type) &&
                  content.type().kind != NumericKind::IEEEFloat))
         {
-            weakenMemoryCell(*object, AddressSet::bottom(), node);
+            weakenMemoryCell(*object, AddressSet::bottom(), node, WeakenProgram);
             continue;
         }
         const Interval interval = pointer ? Interval::bottom() : Interval::singleton(Rational(0));
@@ -2482,7 +2521,7 @@ void AbstractInterpretation::weakenByteCopyDestination(const ValVar* pointer, co
     }
     for (NodeID id : cells)
         if (const auto* object = svfir->getObjVar(id))
-            weakenMemoryCell(*object, AddressSet::bottom(), node);
+            weakenMemoryCell(*object, AddressSet::bottom(), node, WeakenBytes);
     recordWeakWalks(destinations, node);
 }
 
@@ -3015,7 +3054,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
                             recordMemoryDefinition(*alias, node);
                         }
                         else
-                            weakenMemoryCell(*alias, addresses, node, true);
+                            weakenMemoryCell(*alias, addresses, node, WeakenProgram);
                     }
             return;
         }
@@ -3028,7 +3067,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             for (NodeID id : overlapping)
                 if (weakened.test_and_set(id))
                     if (const auto* affected = svfir->getObjVar(id))
-                        weakenMemoryCell(*affected, addresses, node, true);
+                        weakenMemoryCell(*affected, addresses, node, WeakenProgram);
             return;
         }
         const auto cell = heapRecordLayouts_.find(cellInfo.base->getId());
@@ -3050,7 +3089,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
                     if (member && member->getConstantFieldIdx() != 0)
                         continue;
                     if (accessType && !SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType))
-                        weakenMemoryCell(*alias, addresses, node, true);
+                        weakenMemoryCell(*alias, addresses, node, WeakenProgram);
                     else
                     {
                         weakStore(*alias);
@@ -3061,7 +3100,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         }
         if (accessType && !SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType))
         {
-            weakenMemoryCell(*object, addresses, node, true);
+            weakenMemoryCell(*object, addresses, node, WeakenProgram);
             return;
         }
         if (canStrongStore(pointees, *object, denseState, programStoreType_ ? accessType : nullptr))

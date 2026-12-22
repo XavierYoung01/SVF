@@ -735,10 +735,12 @@ protected:
                            SVF::Variable content,
                            const SVF::Interval& interval,
                            const SVF::AddressSet& addresses);
-    /// I-011 T2: programStore marks a program store whose bytes only partly cover the cell (a mix, so a pointer cell
-    /// may become inv); otherwise the writer is an external or whole-object model, whose pointers are `any`.
+    /// I-011 T2/T5, what wrote a pointer cell's bytes: an external model (valid pointers, `any` + null), a program
+    /// store that only partly covers the cell (a mix: inv or null), or bytes of unknown origin (memcpy of an unknown
+    /// source, memset, an unanalysed callee: Top).
+    static constexpr char WeakenExternal = 'E', WeakenProgram = 'P', WeakenBytes = 'B';
     void weakenMemoryCell(const ObjVar& object, const AddressSet& writtenAddresses,
-                          const ICFGNode* node, bool programStore = false);
+                          const ICFGNode* node, char kind = WeakenExternal);
     /// S1 census (Room #2369, #2385; parallel-dep-20261207/review.md, "S1
     /// census"). A walk applies one effect to every field of a base that exists
     /// when it runs, so a field created on that base later misses the effect.
