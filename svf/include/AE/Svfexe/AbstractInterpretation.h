@@ -58,6 +58,29 @@
 #include <optional>
 #include <set>
 #include <vector>
+#include <cstdlib>
+#include <cstring>
+
+namespace SVF
+{
+/// I-011 (Boss #7489): the memory, initialization and pointer model. AE_I011=1 turns on its transfer functions:
+/// T1 (D-079 strong writes to exact cells), T4 (reads keep the u-term; an indeterminate pointer is inv), and T3
+/// keyed on inv (D-083 for inv only). Off by default; with it off the engine is unchanged.
+namespace i011
+{
+inline bool on()
+{
+    static const bool v = [] { const char* e = std::getenv("AE_I011"); return e && std::strcmp(e, "1") == 0; }();
+    return v;
+}
+/// T1: D-079 strong writes. On with AE_I011=1, or alone with AE_D079=1.
+inline bool d079()
+{
+    static const bool v = [] { const char* e = std::getenv("AE_D079"); return on() || (e && std::strcmp(e, "1") == 0); }();
+    return v;
+}
+} // namespace i011
+} // namespace SVF
 
 namespace SVF
 {
@@ -786,8 +809,19 @@ protected:
                     const NodeBS& fields, bool replaces = false) const;
     void recordWeakWalks(const NodeBS& destinations, const ICFGNode* node);
     /// Strong writes require a definite, non-summary, live memory cell.
+    /// D-079: wholeScalarStore is the stored type of a program store (StoreStmt); with it, a field-insensitive base
+    /// that is one concrete scalar written whole (Reviewer #7137 S1, S2) also takes a strong write.
     bool canStrongStore(const SVF::AddressSet& pointees,
-                        const ObjVar& object, const State& state);
+                        const ObjVar& object, const State& state, const SVFType* wholeScalarStore = nullptr);
+    /// D-079 (Reviewer #7137 S1, S2): the base is one concrete scalar location (global or local of a non-recursive
+    /// function, not heap, array, struct, field object, function or hosted argv) and a store of `stored` covers it.
+    bool wholeScalarBase(const BaseObjVar* base, const SVFType* stored) const;
+    /// D-079 S3: the static must-write kill (pointer's points-to set is exactly one wholeScalarBase written whole).
+    const BaseObjVar* staticScalarKill(const StoreStmt* store) const;
+    /// The stored type of the program store being handled on this thread (D-079, S5: external models stay weak).
+    static thread_local const SVFType* programStoreType_;
+    /// Set by storeValue when the program store wrote its target strongly (S3 check).
+    static thread_local bool programStoreStrong_;
     SVF::Variable memoryVariable(const ObjVar& object,
                                  const State& state) const;
     void assignInterval(State& state, SVF::Variable variable,

@@ -3685,11 +3685,37 @@ void AbstractInterpretation::updateStateOnStore(const StoreStmt* store)
 {
     const ICFGNode* node = store->getICFGNode();
 
+    // D-079: only a program store may take the whole-scalar strong write (S5: external models stay weak).
+    struct ProgramStore
+    {
+        explicit ProgramStore(const SVFType* type)
+        {
+            programStoreType_ = type;
+            programStoreStrong_ = false;
+        }
+        ~ProgramStore()
+        {
+            programStoreType_ = nullptr;
+        }
+    } scope(store->getRHSVar()->getType());
     storeValue(SVFUtil::cast<ValVar>(store->getLHSVar()),
                getInterval(store->getRHSVar(), node),
                getAddressSet(store->getRHSVar(), node), node, store->getRHSVar()->getType(),
                store->getByteAlignment());
-
+    // D-079 S3 (strict): a store the static must-write rule counts as a kill must be strong at run time whenever it
+    // writes at all (its pointer has addresses).
+    static const bool strict = std::getenv("AE_DEP_STRICT") && std::string(std::getenv("AE_DEP_STRICT")) == "1";
+    if (strict && i011::d079() && !programStoreStrong_)
+        if (const BaseObjVar* base = staticScalarKill(store))
+        {
+            const AddressSet pointees = getAddressSet(SVFUtil::cast<ValVar>(store->getLHSVar()), node);
+            if (!pointees.isBottom())
+            {
+                SVFUtil::errs() << "AE_D079_WEAK_KILL node=" << node->getId() << " base=" << base->getName() << " "
+                                << node->getSourceLoc() << '\n';
+                std::abort();
+            }
+        }
 }
 
 void AbstractInterpretation::updateStateOnCopy(const CopyStmt* copy)

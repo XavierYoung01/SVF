@@ -1796,14 +1796,81 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
     }
 }
 
+thread_local const SVFType* AbstractInterpretation::programStoreType_ = nullptr;
+thread_local bool AbstractInterpretation::programStoreStrong_ = false;
+
+namespace
+{
+bool d079On()
+{
+    return i011::d079(); // I-011 T1; off by default on this branch (AE_I011=1 or AE_D079=1)
+}
+} // namespace
+
+namespace
+{
+// S1, constant size: an allocation with an array-size operand other than the constant 1 (a VLA such as "alloca i8, %n",
+// regress vla_fold) is several elements folded into one, not one scalar. ObjTypeInfo's byte size is 0 for globals and
+// stack slots, so isConstantByteSize() cannot tell them apart.
+bool variableLengthAllocation(const BaseObjVar* base)
+{
+    const ICFGNode* node = base->getICFGNode();
+    if (!node)
+        return false;
+    for (const SVFStmt* statement : node->getSVFStmts())
+        if (const auto* address = SVFUtil::dyn_cast<AddrStmt>(statement))
+        {
+            if (address->getRHSVarID() != base->getId())
+                continue;
+            for (const SVFVar* size : address->getArrSize())
+            {
+                const auto* constant = SVFUtil::dyn_cast<ConstIntValVar>(size);
+                if (!constant || constant->getSExtValue() != 1)
+                    return true;
+            }
+        }
+    return false;
+}
+} // namespace
+
+bool AbstractInterpretation::wholeScalarBase(const BaseObjVar* base, const SVFType* stored) const
+{
+    if (!base || !stored || !base->getType())
+        return false;
+    const NodeID id = base->getId();
+    const auto* pta = preAnalysis->getPointerAnalysis();
+    const u32_t size = base->getType()->getByteSize();
+    return !svfir->isNullOrBlkObj(id) && !base->isFunction() && !pta->isHeapMemObj(id) &&
+           !pta->isLocalVarInRecursiveFun(id) && !pta->isArrayMemObj(id) && !base->isArray() && !base->isStruct() &&
+           !hostedArgvAllocation(base) && base->getType()->getTypeInfo()->getNumOfFlattenElements() == 1 &&
+           size != 0 && stored->getByteSize() == size && !variableLengthAllocation(base);
+}
+
+const BaseObjVar* AbstractInterpretation::staticScalarKill(const StoreStmt* store) const
+{
+    const PointsTo& pts = preAnalysis->getPointerAnalysis()->getPts(store->getLHSVar()->getId());
+    if (pts.count() != 1)
+        return nullptr;
+    const BaseObjVar* base = svfir->getBaseObject(*pts.begin());
+    if (!base || base->getId() != *pts.begin() || !wholeScalarBase(base, store->getRHSVar()->getType()))
+        return nullptr;
+    return base;
+}
+
 bool AbstractInterpretation::canStrongStore(
-    const SVF::AddressSet& pointees, const ObjVar& object, const State& state)
+    const SVF::AddressSet& pointees, const ObjVar& object, const State& state, const SVFType* wholeScalarStore)
 {
     if (!pointees.isSingleton())
         return false;
     const BaseObjVar* base = staticMemoryCell(object).base;
     if (base && countedAllocationBases_.count(base->getId()))
         return false;
+    // D-079 (owner, Reviewer #7137): at -field-limit=0 every base is field-insensitive, which alone refused every
+    // strong write. A program store that writes one concrete scalar whole (S1, S2) is strong again; external models
+    // (S5) and every other caller keep the old rule. On with AE_I011=1 or AE_D079=1.
+    if (d079On() && wholeScalarStore && base && base->isFieldInsensitive() && object.getId() == base->getId() &&
+            wholeScalarBase(base, wholeScalarStore))
+        return !state.lifetimes().mayBeFreed(adapter_.location(object));
     {
         const NodeID id = object.getId();
         const auto* pta = preAnalysis->getPointerAnalysis();
@@ -2908,10 +2975,11 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             weakenMemoryCell(*object, addresses, node);
             return;
         }
-        if (canStrongStore(pointees, *object, denseState))
+        if (canStrongStore(pointees, *object, denseState, programStoreType_ ? accessType : nullptr))
         {
             assignMemoryValue(denseState, content, interval, addresses);
             representWalkValue(*object, denseState);
+            programStoreStrong_ = true;
             return;
         }
         // This cell may not be written (or may summarize several concrete
