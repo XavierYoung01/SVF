@@ -133,10 +133,60 @@ struct Scope
         }
     }
 };
+// Indirect calls with several targets: per call node, invocations, targets, wall, the sum of the targets' spans and
+// the sum over invocations of the largest target span (the call's span if its targets ran at once).
+struct IndirectRow
+{
+    std::string fun, slowest;
+    std::size_t targets = 0;
+    std::uint64_t invocations = 0;
+    double wall = 0, span = 0, maxSpan = 0;
+};
+static std::map<std::uint32_t, IndirectRow> indirectRows;
+void indirectSpanAdd(const CallICFGNode* call, std::size_t targets, double wall, double span, double maxSpan,
+                     const std::string& slowest)
+{
+    std::lock_guard<std::mutex> guard(mutex);
+    IndirectRow& row = indirectRows[call->getId()];
+    row.fun = call->getFun()->getName();
+    row.targets = std::max(row.targets, targets);
+    ++row.invocations;
+    row.wall += wall;
+    row.span += span;
+    row.maxSpan += maxSpan;
+    if (!slowest.empty())
+        row.slowest = slowest;
+}
 void report()
 {
     if (!pre::loopSpanOn())
         return;
+    {
+        std::vector<std::pair<std::uint32_t, const IndirectRow*>> order;
+        double wall = 0, span = 0, maxSpan = 0;
+        for (const auto& [id, row] : indirectRows)
+        {
+            order.push_back({id, &row});
+            wall += row.wall;
+            span += row.span;
+            maxSpan += row.maxSpan;
+        }
+        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b)
+        {
+            const double ga = a.second->span - a.second->maxSpan, gb = b.second->span - b.second->maxSpan;
+            return ga != gb ? ga > gb : a.first < b.first;
+        });
+        std::fprintf(stderr, "AE_PRE_LOOPSPAN indirect calls=%zu wall=%.3f targets_span=%.3f largest_target_span=%.3f "
+                     "(multi-target indirect calls; targets run one after another)\n", order.size(), wall, span, maxSpan);
+        for (std::size_t k = 0; k < order.size() && k < 10; ++k)
+        {
+            const IndirectRow& row = *order[k].second;
+            std::fprintf(stderr, "AE_PRE_LOOPSPAN indirect call=%u fun=%s targets=%zu invocations=%llu wall=%.3f "
+                         "targets_span=%.3f largest_target_span=%.3f slowest=%s\n", order[k].first, row.fun.c_str(),
+                         row.targets, (unsigned long long)row.invocations, row.wall, row.span, row.maxSpan,
+                         row.slowest.c_str());
+        }
+    }
     std::vector<std::pair<std::uint32_t, const Row*>> order;
     for (const auto& [head, row] : rows)
         order.push_back({head, &row});

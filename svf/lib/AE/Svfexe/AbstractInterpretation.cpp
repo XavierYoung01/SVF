@@ -58,7 +58,9 @@
 
 using namespace SVF;
 using namespace SVFUtil;
-namespace SVF { void aeLoopProfileActivation(const FunObjVar* fun); namespace loopspan { void report(); } }
+namespace SVF { void aeLoopProfileActivation(const FunObjVar* fun); namespace loopspan { void report();
+void indirectSpanAdd(const CallICFGNode* call, std::size_t targets, double wall, double span, double maxSpan,
+                     const std::string& slowest); } }
 namespace
 {
 // Determinism diagnostics (Boss #6301/#6304, test only).
@@ -3014,14 +3016,36 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
                 std::fprintf(trace, " %s", callee->getName().c_str());
             std::fprintf(trace, "\n");
         }
+        // AE_PRE_LOOPSPAN (diagnostic, Boss #7670): an indirect call runs its targets one after another; record
+        // each target's span (its body DAG's span plus the time outside it) to bound what running them at once saves.
+        const bool targetSpans = pre::loopSpanOn() && pre::inPhase() && callees.size() > 1;
+        double sumSpan = 0, maxSpan = 0, sumWall = 0;
+        std::string slowest;
         for (const FunObjVar* callee : callees)
         {
             if (callee->isDeclaration() ||
                     (isRecursiveFun(callee) && isRecursiveCallSite(callNode, callee)))
                 continue;
             const ICFGNode* calleeEntry = icfg->getFunEntryICFGNode(callee);
+            const double start = targetSpans ? pre::spanClock() : 0;
+            const std::uint64_t seq = targetSpans ? pre::lastDagSpan().seq : 0;
             handleFunction(calleeEntry, callNode);
+            if (targetSpans)
+            {
+                const double wall = pre::spanClock() - start;
+                const pre::DagSpan& body = pre::lastDagSpan();
+                const double span = body.seq != seq ? body.span + std::max(0.0, wall - body.wall) : wall;
+                sumWall += wall;
+                sumSpan += span;
+                if (span > maxSpan)
+                {
+                    maxSpan = span;
+                    slowest = callee->getName();
+                }
+            }
         }
+        if (targetSpans)
+            loopspan::indirectSpanAdd(callNode, callees.size(), sumWall, sumSpan, maxSpan, slowest);
     }
     // Resume return node from caller's state (context-insensitive)
     resumeCall();

@@ -534,6 +534,7 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
         const double wall = now() - runStart;
         if (loopSpanOn())
         {
+            ++tlsLastDag.seq;
             tlsLastDag.wall = wall;
             tlsLastDag.span = longest;
             tlsLastDag.maxTask = 0;
@@ -610,8 +611,12 @@ WaitResult waitFor(const std::function<bool()>& done)
                 ++result.sleeps;
                 ++r.waiters;
                 const auto sleepStart = std::chrono::steady_clock::now();
+                const bool othersReady = !r.ready.empty();
                 r.waitCv.wait(lock);
-                result.slept += std::chrono::duration<double>(std::chrono::steady_clock::now() - sleepStart).count();
+                const double slept = std::chrono::duration<double>(std::chrono::steady_clock::now() - sleepStart).count();
+                result.slept += slept;
+                if (othersReady)
+                    result.sleptReady += slept;
                 --r.waiters;
             }
         }

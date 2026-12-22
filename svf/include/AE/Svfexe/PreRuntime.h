@@ -68,6 +68,7 @@ struct WaitResult
     std::uint64_t sleeps = 0; // times it found nothing to run and slept
     bool nestCapped = false;  // too deep: it did not help
     double slept = 0;         // seconds asleep (Boss #7670)
+    double sleptReady = 0;    // of which other DAGs had queued tasks when the sleep began
     double waited = 0;        // seconds from the call to done()
 };
 WaitResult waitFor(const std::function<bool()>& done);
@@ -97,6 +98,7 @@ void markLoopPass();
 struct DagSpan
 {
     double wall = 0, span = 0, maxTask = 0;
+    std::uint64_t seq = 0; // runs recorded on this thread so far
     std::vector<double> task;
     std::vector<std::uint32_t> critical;
 };

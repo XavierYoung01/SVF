@@ -27,6 +27,9 @@
  *      Author: Yulei Sui
  */
 #include "MSSA/SVFGBuilder.h"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include "Graphs/CallGraph.h"
 #include "Graphs/SparseObjGraph.h"
 #include "Graphs/SVFG.h"
@@ -64,9 +67,12 @@ void SVFGBuilder::buildSVFG()
 /// Create DDA SVFG
 SVFG* SVFGBuilder::build(BVDataPTAImpl* pta, VFG::VFGK kind)
 {
-
+    // AE_ROUTES_SPLIT (print-only, Boss #7644/#7670): seconds in memory SSA and in the SVFG build.
+    const bool split = std::getenv("AE_ROUTES_SPLIT") != nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
     auto mssa = buildMSSA(
                     pta, (VFG::PTRONLYSVFG == kind || VFG::PTRONLYSVFG_OPT == kind));
+    const auto t1 = std::chrono::steady_clock::now();
 
     DBOUT(DGENERAL, outs() << pasMsg("Build Sparse Value-Flow Graph \n"));
     if (kind == VFG::FULLSVFG_OPT || kind == VFG::PTRONLYSVFG_OPT)
@@ -78,6 +84,10 @@ SVFG* SVFGBuilder::build(BVDataPTAImpl* pta, VFG::VFGK kind)
     /// Update call graph using pre-analysis results
     if (SVFGWithIndCall)
         svfg->updateCallGraph(pta);
+    if (split)
+        std::fprintf(stderr, "AE_ROUTES_SPLIT mssa_s=%.3f svfg_s=%.3f\n",
+                     std::chrono::duration<double>(t1 - t0).count(),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
 
     if (svfg->getMSSA()->getPTA()->printStat())
         svfg->performStat();

@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 
 using namespace SVF;
@@ -464,6 +466,7 @@ SparseObjGraph::SparseObjGraph(MetaRoutes, ICFG& graph, PointerAnalysis& pointer
 
 void SparseObjGraph::connectEvents(const Map<NodeID, Set<const ICFGNode*>>& eventsByBase)
 {
+    const auto connectStart = std::chrono::steady_clock::now();
     // Index events by location and by function: a base is routed inside a
     // function only if it has an event there (as in the per-base walk, whose
     // sources are the base's events and the entries of their functions).
@@ -518,13 +521,36 @@ void SparseObjGraph::connectEvents(const Map<NodeID, Set<const ICFGNode*>>& even
     for (const auto& event : eventsAt)
         eventsByFun[event.first->getFun()].push_back({event.first, &event.second});
     static const std::vector<std::pair<const ICFGNode*, const NodeBS*>> noEvents;
+    // AE_ROUTES_SPLIT (print-only, Boss #7644/#7670): seconds indexing events, in the per-function walks (and the
+    // largest single function's walk), and in finalize.
+    static const bool split = std::getenv("AE_ROUTES_SPLIT") != nullptr;
+    const auto walkStart = std::chrono::steady_clock::now();
+    double longestWalk = 0;
+    const FunObjVar* longestFun = nullptr;
     for (const auto& [fun, bases] : funBases)
     {
         const auto events = eventsByFun.find(fun);
+        const auto one = split ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         connectFunction(fun, bases, eventsAt, events == eventsByFun.end() ? noEvents : events->second);
+        if (split)
+        {
+            const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - one).count();
+            if (t > longestWalk)
+            {
+                longestWalk = t;
+                longestFun = fun;
+            }
+        }
     }
-
+    const auto finalizeStart = std::chrono::steady_clock::now();
     finalize();
+    if (split)
+        std::fprintf(stderr, "AE_ROUTES_SPLIT graph=%s index_s=%.3f walks_s=%.3f functions=%zu longest_walk_s=%.3f "
+                     "longest_fun=%s finalize_s=%.3f\n", meta ? "meta" : "obj",
+                     std::chrono::duration<double>(walkStart - connectStart).count(),
+                     std::chrono::duration<double>(finalizeStart - walkStart).count(), funBases.size(), longestWalk,
+                     longestFun ? longestFun->getName().c_str() : "-",
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - finalizeStart).count());
 }
 
 SparseObjGraph::~SparseObjGraph() = default;

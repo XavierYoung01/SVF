@@ -826,6 +826,10 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     DepLifetimeSizeRoutes = RelationalOptions::DepOrder();
     SVFGBuilder builder(true);
     builder.buildFullSVFG(preAnalysis->getPointerAnalysis());
+    // AE_ROUTES_SPLIT (print-only, Boss #7644/#7670): where route setup spends its time.
+    const bool routesSplit = std::getenv("AE_ROUTES_SPLIT") != nullptr;
+    const auto splitAt = [] { return aetime::Clock::now(); };
+    const auto afterSvfg = splitAt();
     Set<const ICFGNode*> loopExits;
     if (SparseRoutesOption())
         for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
@@ -834,9 +838,11 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
             for (const ICFGWTOComp* component : wto->getWTOComponents())
                 collectLoopExits(component, loopExits);
         }
+    const auto afterExits = splitAt();
     if (RelationalOptions::DepOrder())
         metaRoutes_ = std::make_unique<SparseObjGraph>(MetaRoutes{}, *icfg, *preAnalysis->getPointerAnalysis(),
                       *svfir, SparseRoutesOption(), loopExits);
+    const auto afterMeta = splitAt();
     // D-073 option 2 (Room #6675/#6677): under -ae-dep-order a base that only passes a call skips the call and its
     // return site, so neither copies it. It must stop where a callee may be external or recursive, or where a
     // capped call could weaken it (capHavoc's capWrites_/capWritesAll_). AE_DEP_PASS_CALLS=0 keeps v1.10's stops.
@@ -881,6 +887,7 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
                      *svfir, SparseRoutesOption(), std::move(loopExits));
     DepCallPass = nullptr;
+    const auto afterObj = splitAt();
     // D-076 (Reviewer #6901 R3): a capped call's havoc lands at its return site, so no base it may write or free may
     // pass that call on an option-2 route. Checked for every D-076 call.
     if (recTopOn())
@@ -916,6 +923,12 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
             }
         }
     aetime::routesEnd = aetime::Clock::now();
+    if (routesSplit)
+        std::fprintf(stderr, "AE_ROUTES_SPLIT total_s=%.3f svfg_build_s=%.3f loop_exits_s=%.3f meta_routes_s=%.3f "
+                     "obj_routes_s=%.3f rectop_check_s=%.3f\n", aetime::since(aetime::routesStart, aetime::routesEnd),
+                     aetime::since(aetime::routesStart, afterSvfg), aetime::since(afterSvfg, afterExits),
+                     aetime::since(afterExits, afterMeta), aetime::since(afterMeta, afterObj),
+                     aetime::since(afterObj, aetime::routesEnd));
     // AE_DET_STATIC_DUMP=<file> (diagnostic, DET.md §3): write the static id
     // maps; AE_DET_STATIC_EXIT=1 then stops before the analysis.
     if (const char* dumpFile = std::getenv("AE_DET_STATIC_DUMP"))
