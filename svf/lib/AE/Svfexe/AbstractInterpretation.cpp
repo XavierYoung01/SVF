@@ -1515,7 +1515,8 @@ bool AbstractInterpretation::recordBranchRefinement(
     if (initTrusted && value.isBottom() && incoming.numericalMayBeUninitialized(content) && loadIcfg)
         std::fprintf(stderr, "AE_INIT_TRUSTED_BOTTOM_REFINE node=%u at=%s\n", loadIcfg->getId(),
                      loadIcfg->getSourceLoc().c_str());
-    if (RelationalOptions::AbsentTop() && !initTrusted && incoming.numericalMayBeUninitialized(content))
+    if (RelationalOptions::AbsentTop() && !initTrusted && incoming.numericalMayBeUninitialized(content) &&
+            !environmentInitialized(*object))
     {
         // Skip only for a direct load of a must-written recursive local (Reviewer #4701).
         const SVFVar* pointer = nullptr;

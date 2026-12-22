@@ -172,6 +172,20 @@ bool effectiveTypeExcludes(const SVFType* access, const SVFType* declared)
     const int cell = effectiveClass(declared);
     return cell != 0 && cell != store;
 }
+
+/// Boss #7611: an aggregate cell (one cell for a struct or array at field-limit 0) that has pointer members.
+bool aggregateWithPointers(const SVFType* type)
+{
+    if (!type || (!type->isStructTy() && !type->isArrayTy()))
+        return false;
+    const auto* info = type->getTypeInfo();
+    if (!info)
+        return true;
+    for (const SVFType* member : info->getFlattenElementTypes())
+        if (member && member->isPointerTy())
+            return true;
+    return false;
+}
 } // namespace
 
 namespace inittrust
@@ -1214,6 +1228,14 @@ bool AbstractInterpretation::externalGlobalObject(const ObjVar& object) const
     return base && ExtAPI::getExtAPI()->isExternalGlobal(base->getId());
 }
 
+bool AbstractInterpretation::environmentInitialized(const ObjVar& object) const
+{
+    if (!i011::on())
+        return false;
+    const BaseObjVar* base = svfir->getBaseObject(object.getId());
+    return base && (base->isGlobalObj() || externalGlobalObject(object) || hostedArgvAllocation(&object));
+}
+
 bool AbstractInterpretation::observeExternalGlobalRead(const ObjVar& object, bool addressFacet,
         const ICFGNode* node)
 {
@@ -1416,7 +1438,7 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
     if (inittrust::payloadOnly() && reachable && interval.isBottom() && read.numericalMayBeUninitialized(content))
         inittrust::noteBottomRead(node, "cell-interval");
     if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() && reachable &&
-            read.numericalMayBeUninitialized(content))
+            read.numericalMayBeUninitialized(content) && !environmentInitialized(*var))
     {
         Interval joined = interval;
         joined.joinWith(unroutedInterval(boxMemoryCellType(*var)));
@@ -1486,7 +1508,7 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
                 valid.insert(location);
         return valid;
     }
-    if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() && reachable &&
+    if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() && reachable && !environmentInitialized(*var) &&
             (static_cast<unsigned>(read.addressInitialization().value(content)) &
              static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
     {
@@ -1726,7 +1748,14 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         }
         // I-011 T4: bytes that hold a number, read as a pointer, are inv (or null when zero); a cell with no payload
         // at all contributes only its u-term, added by the caller.
-        if (pointerResult && storedAddresses.isBottom() && !(i011::on() && contents.isBottom()))
+        // Boss #7611: a pointer read from an aggregate with pointer members reads a pointer member (effective types);
+        // mixed bytes enter that cell at the write (weakenMemoryCell), not here. Only at field-limit 0, where the
+        // aggregate cell is the whole object and every byte write reaches it. Above 0 a byte GEP (`q[1]` on a char
+        // pointer into a struct) is mapped to field 1, so the write misses the pointer member; the read keeps the mix.
+        const SVFType* readCellType = object ? accessCellType(*object, accessType, alignment) : nullptr;
+        const bool pointerMembers = i011::on() && pointerResult && Options::MaxFieldLimit() == 0 &&
+                                    aggregateWithPointers(readCellType);
+        if (pointerResult && storedAddresses.isBottom() && !(i011::on() && contents.isBottom()) && !pointerMembers)
         {
             addresses.joinWith(i011::on() ? AddressSet::rawOrNull() : AddressSet::top());
             udref::noteLoad(node->getId(), 'B');
@@ -1750,7 +1779,8 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         if (pointerResult && i011::on())
         {
             addresses.joinWith(storedAddresses);
-            addresses.joinWith(AddressSet::rawOrNull());
+            if (!pointerMembers)
+                addresses.joinWith(AddressSet::rawOrNull());
         }
         else
             addresses.joinWith(accessType && accessType->isPointerTy() ? AddressSet::top() : storedAddresses);
@@ -1878,13 +1908,14 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         if (hasSlot)
         {
             const SVF::Variable content = memoryVariable(*object, denseState);
-            const bool cellMayBeUninitialized = denseState.numericalMayBeUninitialized(content);
+            const bool cellMayBeUninitialized = denseState.numericalMayBeUninitialized(content) &&
+                                                !environmentInitialized(*object);
             numericalMayBeUninitialized |= cellMayBeUninitialized;
             // Decision B prototype (Reviewer #4574 part (b)): a cell that may be uninitialized on some path reads as
             // the type's full value, as the unrouted branch above does; the Box getter returns only the initialized
             // payload.
             if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() &&
-                    !(i011::on() && externalGlobalObject(*object)) &&
+                    !environmentInitialized(*object) &&
                     !recursiveLocalMustWritten(*object, pointer, node))
             {
                 const bool addressMayBeUninitialized =
@@ -2383,6 +2414,8 @@ void AbstractInterpretation::weakenMemoryCell(
          static_cast<unsigned>(InitializationState::Uninitialized)) != 0;
     AddressSet addresses = state.addressSet(content);
     addresses.joinWith(writtenAddresses);
+    if (kind == WeakenZero && !(type && !type->isPointerTy() && i011::on() && aggregateWithPointers(type)))
+        kind = WeakenProgram;
     if (type && type->isPointerTy())
     {
         // I-011 T2/T5: a program store's mixed bytes make the pointer inv (or null when the bytes are zero); the old and
@@ -2398,6 +2431,30 @@ void AbstractInterpretation::weakenMemoryCell(
             addresses.insert(Location::null());
         }
         udref::noteCell(object.getId(), udref::weakenCause);
+    }
+    else if (i011::on() && aggregateWithPointers(type))
+    {
+        // Boss #7611 / D-087: the cell holds pointer members. A store of a whole pointer or a wider integer lands in a
+        // member of its own class and mixes nothing; zero bytes are null pointers; other bytes mix (T2).
+        const int store = programStoreType_ ? effectiveClass(programStoreType_) : 0;
+        const bool ownClass = kind == WeakenProgram &&
+                              (store == 2 || (store == 1 && programStoreType_->getByteSize() > 1));
+        if (kind == WeakenBytes)
+            addresses = AddressSet::top();
+        else if (kind == WeakenZero)
+            addresses.insert(Location::null());
+        else if (kind == WeakenProgram)
+        {
+            if (!ownClass)
+                addresses.joinWith(AddressSet::rawOrNull());
+        }
+        else
+        {
+            addresses.joinWith(AddressSet::objectTop());
+            addresses.insert(Location::null());
+        }
+        if (!ownClass)
+            udref::noteCell(object.getId(), udref::weakenCause);
     }
     assignMemoryValue(state, content, width ? integerRange(width, width != 1) : Interval::top(), addresses);
     if (mayBeUninitialized)
@@ -2460,7 +2517,7 @@ void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFG
                 (!pointer && !SVFUtil::isa<SVFIntegerType>(type) &&
                  content.type().kind != NumericKind::IEEEFloat))
         {
-            weakenMemoryCell(*object, AddressSet::bottom(), node, WeakenProgram);
+            weakenMemoryCell(*object, AddressSet::bottom(), node, covered ? WeakenZero : WeakenProgram);
             continue;
         }
         const Interval interval = pointer ? Interval::bottom() : Interval::singleton(Rational(0));
