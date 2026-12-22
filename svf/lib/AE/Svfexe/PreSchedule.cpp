@@ -1010,6 +1010,7 @@ struct Frame
     // this frame last ran or was carried by a hit (a return site reads it only within that activation).
     std::uint64_t prevRun = 0;
     std::uint64_t ownerRun = 0;
+    std::uint64_t digestInput = 0; // AE_PRE_DIGEST_BY_INPUT (print-only): hash of the running activation's input
     std::vector<void*> prevTables;
     std::unique_ptr<std::atomic<std::uint64_t>[]> stamp, prevStamp;
     std::atomic<bool> busy{false}; // a live activation holds the frame (F2)
@@ -1385,6 +1386,18 @@ bool headValidLocked(const Frame* frame, NodeID head, std::uint64_t& memoRun)
 }
 } // namespace ovl
 } // namespace SVF
+
+bool AbstractInterpretation::detStrict()
+{
+    static const bool on = []
+    {
+        const bool set = std::getenv("AE_DET_STRICT") && std::string(std::getenv("AE_DET_STRICT")) == "1";
+        if (set)
+            std::fprintf(stderr, "AE_DET_STRICT on\n");
+        return set;
+    }();
+    return on;
+}
 
 bool AbstractInterpretation::ovlOn()
 {
@@ -5579,6 +5592,61 @@ std::string digestText(const ICFGNode* node, const std::vector<std::string>& lin
 }
 } // namespace
 
+namespace
+{
+std::string digestStateText(const AbstractInterpretation::State& state)
+{
+    std::vector<Variable> variables;
+    for (const Variable variable : state.numerical().supportVariables())
+        variables.push_back(variable);
+    for (const Variable variable : state.addresses().nonDefaultVariables())
+        variables.push_back(variable);
+    for (const Variable variable : state.numericalInitialization().nonDefaultVariables())
+        variables.push_back(variable);
+    for (const Variable variable : state.addressInitialization().nonDefaultVariables())
+        variables.push_back(variable);
+    std::sort(variables.begin(), variables.end());
+    variables.erase(std::unique(variables.begin(), variables.end()), variables.end());
+    std::string out = "S";
+    for (const Variable variable : variables)
+        out += std::string(variable.role() == Variable::Role::ObjectContent ? " o" : " v") +
+               std::to_string(variable.id()) + "{" + state.interval(variable).toString() + "|" +
+               state.addressSet(variable).toString() + "|" +
+               std::to_string(static_cast<int>(state.numericalInitialization().value(variable))) +
+               std::to_string(static_cast<int>(state.addressInitialization().value(variable))) + "}";
+    out += " L" + state.lifetimes().toString();
+    return out;
+}
+} // namespace
+
+void AbstractInterpretation::ovlDigestNoteInput(void* framePtr, const ExactProbe& probe) const
+{
+    static const bool byInput = std::getenv("AE_PRE_DIGEST_BY_INPUT") != nullptr;
+    if (!byInput || !framePtr)
+        return;
+    std::uint64_t hash = digestSeed;
+    for (const NodeID id : probe.key)
+        hash = digestFnv(hash, std::to_string(id));
+    hash = digestFnv(hash, digestStateText(probe.input.state));
+    std::string bits = "D";
+    for (const NodeID id : probe.input.definedValues)
+        bits += " " + std::to_string(id);
+    bits += " M";
+    for (const NodeID id : probe.input.memorySupport)
+        bits += " " + std::to_string(id);
+    hash = digestFnv(hash, bits);
+    for (const auto& [id, route] : probe.input.routes)
+    {
+        std::string support;
+        for (const NodeID s : route.support)
+            support += " " + std::to_string(s);
+        hash = digestFnv(hash, "R" + std::to_string(id) + support + " " + digestStateText(route.state));
+    }
+    for (const auto& [interval, addresses] : probe.formals)
+        hash = digestFnv(hash, "F" + interval.toString() + "|" + addresses.toString());
+    static_cast<ovl::Frame*>(framePtr)->digestInput = hash;
+}
+
 void AbstractInterpretation::ovlDigestActivation(const void* framePtr)
 {
     const auto* frame = static_cast<const ovl::Frame*>(framePtr);
@@ -5612,6 +5680,15 @@ void AbstractInterpretation::ovlDigestActivation(const void* framePtr)
     static const bool all = std::getenv("AE_PRE_DIGEST_ALL") != nullptr;
     if (all)
         context += "@" + std::to_string(ovlDigestCount_[context]++) + ">";
+    // AE_PRE_DIGEST_BY_INPUT=1 (print-only, Boss #7819): one record per call string and entry digest (the
+    // activation's input), so two runs compare the same activation wherever both ran it, whichever ran last.
+    static const bool byInput = std::getenv("AE_PRE_DIGEST_BY_INPUT") != nullptr;
+    if (byInput)
+    {
+        char text[24];
+        std::snprintf(text, sizeof text, "@%016llx>", (unsigned long long)frame->digestInput);
+        context += text;
+    }
     ovlDigest_[context] = std::move(nodes);
 }
 

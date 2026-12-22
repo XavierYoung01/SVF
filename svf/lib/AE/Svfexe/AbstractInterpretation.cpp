@@ -1915,6 +1915,8 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
         callContext().pop_back();
         return;
     }
+    if (exactProbe)
+        ovlDigestNoteInput(actScope.frame, *exactProbe); // print-only (AE_PRE_DIGEST_BY_INPUT)
 
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");
@@ -2443,6 +2445,10 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     // component's last run (invalidate-returns erases it); no call-string, definedValues or memorySupport equality.
     // actHitUsable comes last: it refuses hits that put-back cannot serve
     // under empty overlays, before any put-back or lastContexts write.
+    // AE_DET_STRICT (Boss #7819): identical inputs only. A hit on a strictly contained input puts back a result
+    // computed for a larger input, and whether the previous activation left one depends on whether the
+    // activation memo served it, which can depend on timing; an identical-input hit equals a recompute.
+    const bool identicalOnly = exactInput || detStrict();
     bool covered = !noMemo && !noMemoHeads.count(head->getId()) &&
             prior != nullptr &&
             (overlayHead ? ovlHitPossible(head)
@@ -2452,9 +2458,9 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
                     input->memorySupport == prior->memorySupport)) &&
             input->gepOffsetRevision == prior->gepOffsetRevision &&
             input->layoutGeneration == prior->layoutGeneration &&
-            (exactInput ? input->state.isIdenticalTo(prior->state) :
-                          input->state.isSubsetOf(prior->state) == CheckResult::True) &&
-            (exactInput ? prior->routes == input->routes :
+            (identicalOnly ? input->state.isIdenticalTo(prior->state) :
+                             input->state.isSubsetOf(prior->state) == CheckResult::True) &&
+            (identicalOnly ? prior->routes == input->routes :
              le ? prior->coversRoutesLe(*input) : prior->coversRoutes(*input)) &&
             !memoSharedCalleeMiss(comp, head) && actHitUsable(comp, head);
     // Rule (ii) after every other test, so it sees only hits the key allows;

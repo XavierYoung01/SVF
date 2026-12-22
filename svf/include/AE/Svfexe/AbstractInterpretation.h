@@ -1061,6 +1061,9 @@ protected:
     /// Parallel C overlays (AE_OVL=1 with C; Room #2090): each activation of
     /// a non-recursive, non-root function keeps its node tables in a frame.
     static bool ovlOn();
+    /// AE_DET_STRICT=1 (Boss #7819, the proof's determinism adjustment): the loop-skip guard ignores the global
+    /// function-entry counter, and the component memo serves identical inputs only.
+    static bool detStrict();
     /// The node belongs to a function whose activations use frames.
     static bool ovlHead(const ICFGNode* node);
     virtual void ovlEnableTables();
@@ -1108,6 +1111,8 @@ public:
         std::shared_ptr<void> inflight;
     };
     static bool exactMemoOn();
+    /// AE_PRE_DIGEST_BY_INPUT (print-only, Boss #7819): note the running activation's input in its frame.
+    void ovlDigestNoteInput(void* frame, const ExactProbe& probe) const;
     /// Before the callee's components run: true on a hit (exit put back, nothing to run). On a miss, probe holds
     /// the input to store after the run.
     bool exactMemoTry(const ICFGNode* entry, void* frame, std::optional<ExactProbe>& probe);

@@ -691,7 +691,10 @@ AbstractInterpretation::LoopPassStamp AbstractInterpretation::loopPassStamp() co
         stamp.steps = loopAddressGrowth_->steps;
         stamp.widened = loopAddressGrowth_->widened;
     }
-    stamp.entries = entryChanges_.load(std::memory_order_relaxed);
+    // AE_DET_STRICT (Boss #7819): every thread increments the entry counter, so above one thread other tasks'
+    // calls could refuse a skip that one thread takes. The guard's other inputs are constant during the phase or
+    // belong to this loop's task; without the counter it decides the same way at every thread count.
+    stamp.entries = detStrict() ? 0 : entryChanges_.load(std::memory_order_relaxed);
     return stamp;
 }
 
