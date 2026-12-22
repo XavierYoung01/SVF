@@ -1,5 +1,5 @@
 #!/bin/bash
-# D-086 (Boss #7598): paper configuration (v22 d1 flags, AE_D074=0, one thread), 600 s cap.
+# D-086 (Boss #7598): paper configuration (v22 d1 flags, AE_D074=0; THREADS=n sets AE_PRE_THREADS, default 1), 600 s cap.
 # Usage: run.sh <outdir/tag> <bc> <off|i011> <key: off|on|nodepth|check> [extra flag ...]
 #   key off: trunk's call-string key; on: AE_MEMO_INPUT_KEY=1; nodepth: the unsound control; check: on plus
 #   AE_EXACT_MEMO_CHECK (hits re-run and compared); memooff: AE_EXACT_MEMO=0.
@@ -19,8 +19,8 @@ case $key in
   *) echo "bad key $key"; exit 2 ;;
 esac
 ulimit -s 65520
-echo "$(date +%T) $tag start $flag $key extra=${extra[*]} bin=$(basename $BIN) load=$(sysctl -n vm.loadavg)" >> $(dirname $tag)/driver.log
-env "${CENV[@]}" AE_MEMO_RET_PHASE=0 AE_PRE_THREADS=1 AE_D074=0 "${ENV[@]}" \
+echo "$(date +%T) $tag start $flag $key t=${THREADS:-1} extra=${extra[*]} bin=$(basename $BIN) load=$(sysctl -n vm.loadavg)" >> $(dirname $tag)/driver.log
+env "${CENV[@]}" AE_MEMO_RET_PHASE=0 AE_PRE_THREADS=${THREADS:-1} AE_D074=0 "${ENV[@]}" \
   /usr/bin/time -l $BIN "${FLAGS[@]}" "${extra[@]}" -ae-query-ledger=$tag.tsv $bc > $tag.out 2> $tag.err &
 pid=$!; echo $pid > $tag.pid
 for i in $(seq 1 600); do kill -0 $pid 2>/dev/null || break; sleep 1; done

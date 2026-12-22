@@ -1,0 +1,4 @@
+udlfb /mnt/scratch/PAG/yjw/projects/parallel-dep-20261207/bench-select/bc/SVC/ldv-consumption/32_7a_cilled_linux-3.8-rc1-drivers--video--udlfb.ko-main.cil.out.bc inf
+barcode-0.96 /mnt/scratch/PAG/yjw/projects/parallel-dep-20261207/pre-inputs/barcode-0.96.bc inf
+e2ps-4.34 /mnt/scratch/PAG/yjw/projects/parallel-dep-20261207/pre-inputs/e2ps-4.34.bc inf
+panel /mnt/scratch/PAG/yjw/projects/parallel-dep-20261207/bench-select/bc/SVC/ldv-consumption/32_7a_cilled_linux-3.8-rc1-drivers--staging--panel--panel.ko-main.cil.out.bc inf
