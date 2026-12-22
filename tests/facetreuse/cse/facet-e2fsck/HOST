@@ -1,0 +1,10 @@
+gx08
+16
+CPU(s):                                  96
+Model name:                              AMD EPYC 9254 24-Core Processor
+Thread(s) per core:                      2
+Socket(s):                               2
+L3 cache:                                256 MiB (8 instances)
+               total        used        free      shared  buff/cache   available
+Mem:            1007          12         701           0         299         995
+Cpus_allowed_list:	0-7,48-55

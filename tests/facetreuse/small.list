@@ -1,0 +1,10 @@
+udlfb /mnt/scratch/PAG/yjw/projects/parallel-dep-20261207/bench-select/bc/SVC/ldv-consumption/32_7a_cilled_linux-3.8-rc1-drivers--video--udlfb.ko-main.cil.out.bc inf
+barcode-0.96 /mnt/scratch/PAG/yjw/projects/parallel-dep-20261207/pre-inputs/barcode-0.96.bc inf
+e2ps-4.34 /mnt/scratch/PAG/yjw/projects/parallel-dep-20261207/pre-inputs/e2ps-4.34.bc inf
+panel /mnt/scratch/PAG/yjw/projects/parallel-dep-20261207/bench-select/bc/SVC/ldv-consumption/32_7a_cilled_linux-3.8-rc1-drivers--staging--panel--panel.ko-main.cil.out.bc inf
+memo_sizes /mnt/scratch/PAG/yjw/projects/m3-harness-20261210/nolan-dvi2/tiny/memo_sizes.bc inf
+memo_sizes_nomalloc /mnt/scratch/PAG/yjw/projects/m3-harness-20261210/nolan-dvi2/tiny/memo_sizes_nomalloc.bc inf
+facet_merge /mnt/scratch/PAG/yjw/projects/m3-harness-20261210/nolan-dvi2/tiny/facet_merge.bc inf
+t2_nested /mnt/scratch/PAG/yjw/projects/m3-harness-20261210/nolan-dvi2/tiny/t2_nested.bc inf
+t3_ctx /mnt/scratch/PAG/yjw/projects/m3-harness-20261210/nolan-dvi2/tiny/t3_ctx.bc inf
+t4_loopcall /mnt/scratch/PAG/yjw/projects/m3-harness-20261210/nolan-dvi2/tiny/t4_loopcall.bc inf
