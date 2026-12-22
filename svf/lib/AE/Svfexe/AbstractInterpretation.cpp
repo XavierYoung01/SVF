@@ -2512,7 +2512,15 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
         const bool identical = input->state.isIdenticalTo(prior->state) && prior->routes == input->routes;
         ++counts.hits[overlayHead ? 1 : 0];
         if (!identical)
+        {
             ++counts.strict[overlayHead ? 1 : 0];
+            // AE_MEMO_SUBSET_COUNT=2: one line per strict hit, saying which part of the input is smaller.
+            if (std::string(std::getenv("AE_MEMO_SUBSET_COUNT")) == "2")
+                std::fprintf(stderr, "AE_MEMO_SUBSET_HIT head=%u fun=%s overlay=%d state_same=%d routes_same=%d "
+                             "routes=%zu exact_input=%d\n", head->getId(), head->getFun()->getName().c_str(),
+                             overlayHead ? 1 : 0, input->state.isIdenticalTo(prior->state) ? 1 : 0,
+                             prior->routes == input->routes ? 1 : 0, input->routes.size(), exactInput ? 1 : 0);
+        }
     }
     if (covered)
     {

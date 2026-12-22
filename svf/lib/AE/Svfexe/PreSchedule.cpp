@@ -5296,6 +5296,42 @@ void AbstractInterpretation::preparePreSchedule()
     }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    // AE_PRE_DAG_DUMP=<file> (print-only, Theorem P check, Boss #7758): every list's components, named by node id
+    // (a cycle by its head), and its DAG edges, so the precedence of two orders can be compared offline.
+    if (const char* dumpPath = std::getenv("AE_PRE_DAG_DUMP"))
+        if (std::FILE* out = std::fopen(dumpPath, "w"))
+        {
+            for (const auto& [owner, list] : preLists_)
+            {
+                (void)owner;
+                // An indirect-call list holds one task per target and no components (AE_PRE_INDIRECT).
+                if (list.comps.size() != list.dag.n)
+                {
+                    std::fprintf(out, "T %u", list.dag.n);
+                    for (const FunObjVar* f : list.targets)
+                        std::fprintf(out, " %s", f->getName().c_str());
+                    std::fprintf(out, "\n");
+                    for (std::uint32_t i = 0; i < list.dag.n; ++i)
+                        for (std::uint32_t j : list.dag.succ[i])
+                            std::fprintf(out, "E %u %u\n", i, j);
+                    continue;
+                }
+                std::fprintf(out, "L %u", list.dag.n);
+                for (std::uint32_t i = 0; i < list.dag.n; ++i)
+                {
+                    const ICFGWTOComp* c = list.comps[i];
+                    const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(c);
+                    std::fprintf(out, " %s%u", single ? "" : "c",
+                                 single ? single->getICFGNode()->getId()
+                                        : SVFUtil::cast<ICFGCycleWTO>(c)->head()->getICFGNode()->getId());
+                }
+                std::fprintf(out, "\n");
+                for (std::uint32_t i = 0; i < list.dag.n; ++i)
+                    for (std::uint32_t j : list.dag.succ[i])
+                        std::fprintf(out, "E %u %u\n", i, j);
+            }
+            std::fclose(out);
+        }
     // AE_PRE_SCHEDULE_HASH=1 (Boss #5610): one hash over every list's components, DAG edges, in-degrees and
     // field-set keys, the schedule the runtime reads. Lists are summed, so the order they were built in does not
     // matter; a list is named by its components' node ids.
