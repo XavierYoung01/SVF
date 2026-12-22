@@ -51,6 +51,7 @@
 #include "Graphs/PAG.h"
 #include "Util/SVFBugReport.h"
 #include "Util/WorkList.h"
+#include <algorithm>
 #include <map>
 #include <atomic>
 #include <memory>
@@ -1167,10 +1168,11 @@ protected:
         return capOn() || recTopOn();
     }
     /// D-076: the call has a callee with a body in a recursive SCC, and none in its caller's own SCC (built by
-    /// capPrepare, so read-only in the phase). Such a call is capped in every context.
+    /// capPrepare, so read-only in the phase). Such a call is capped in every context. A binary search on the
+    /// sorted ids: NodeBS::test moves a cursor inside the set, which concurrent workers raced on (TSan, Room #7893).
     bool recTopCall(const CallICFGNode* call) const
     {
-        return recTopOn() && recTopCalls_.test(call->getId());
+        return recTopOn() && std::binary_search(recTopCalls_.begin(), recTopCalls_.end(), call->getId());
     }
     /// This call, from the current activation, would create an activation deeper than k (or is a D-076 call).
     bool capCall(const CallICFGNode* call);
@@ -1198,7 +1200,8 @@ protected:
     Set<const FunObjVar*> capWritesAll_;
     /// D-076: the calls recTopCall caps; and per call with both body and external callees (Reviewer #6901 R2), the
     /// bases its external callees may write and whether they may write anything (a black-hole argument).
-    NodeBS recTopCalls_;
+    /// recTopCalls_ is sorted and holds each id once.
+    std::vector<NodeID> recTopCalls_;
     Map<NodeID, std::pair<NodeBS, bool>> capCallExtra_;
     NodeBS capProgramFrees_;
     std::mutex capTargetsMutex_;

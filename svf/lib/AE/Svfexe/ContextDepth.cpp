@@ -290,12 +290,14 @@ void AbstractInterpretation::capPrepare()
                 }
                 // A call inside the callee's own SCC only runs in a root recursive SCC, which iterates as before.
                 if (recursive && !ownScc)
-                    recTopCalls_.set(call->getId());
+                    recTopCalls_.push_back(call->getId());
             }
         }
         if (all)
             capWritesAll_.insert(fun);
     }
+    std::sort(recTopCalls_.begin(), recTopCalls_.end());
+    recTopCalls_.erase(std::unique(recTopCalls_.begin(), recTopCalls_.end()), recTopCalls_.end());
     for (const auto& [fun, frees] : capFrees_)
         capProgramFrees_ |= frees;
     // Close over callees (Andersen's call graph).
@@ -327,8 +329,8 @@ void AbstractInterpretation::capPrepare()
             mixed += extra != capCallExtra_.end();
             writeAll += any || (extra != capCallExtra_.end() && extra->second.second);
         }
-        std::fprintf(stderr, "AE_RECURSIVE_TOP calls=%u write_all_calls=%llu mixed_external_calls=%llu\n",
-                     recTopCalls_.count(), (unsigned long long)writeAll, (unsigned long long)mixed);
+        std::fprintf(stderr, "AE_RECURSIVE_TOP calls=%zu write_all_calls=%llu mixed_external_calls=%llu\n",
+                     recTopCalls_.size(), (unsigned long long)writeAll, (unsigned long long)mixed);
     }
     std::fprintf(stderr, "AE_CONTEXT_DEPTH k=%u functions=%zu write_all=%llu program_frees=%u\n", capDepth(),
                  capWrites_.size(), (unsigned long long)all, capProgramFrees_.count());
