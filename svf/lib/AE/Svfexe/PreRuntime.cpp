@@ -131,6 +131,20 @@ thread_local unsigned tlsIndex = 0;
 thread_local GraphRun* tlsGraph = nullptr; // the DAG whose task this thread is running (execute)
 thread_local int tlsWaitNest = 0;          // waitFor calls helping on this thread
 
+// AE_PRE_IDLE (print-only): where threads sleep. Own-DAG waits in run() (owner asleep while its DAG's tasks run
+// elsewhere), split by whether other DAGs had ready tasks at sleep start; free workers asleep on an empty queue.
+bool idleOn()
+{
+    static const bool on = std::getenv("AE_PRE_IDLE") != nullptr;
+    return on;
+}
+std::atomic<std::uint64_t> idleOwnNs{0}, idleOwnReadyNs{0}, idleOwnSleeps{0}, idleWorkerNs{0}, idleOwnForeignNs{0};
+std::uint64_t nsSince(std::chrono::steady_clock::time_point start)
+{
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
 void acquireShared()
 {
     if (tlsShared++ > 0)
@@ -328,6 +342,13 @@ void workerMain(unsigned index)
         Item item;
         {
             std::unique_lock<std::mutex> lock(r.mutex);
+            if (idleOn() && !r.stop.load() && r.ready.empty())
+            {
+                const auto start = std::chrono::steady_clock::now();
+                r.cv.wait(lock, [&] { return r.stop.load() || !r.ready.empty(); });
+                idleWorkerNs.fetch_add(nsSince(start), std::memory_order_relaxed);
+            }
+            else
             r.cv.wait(lock, [&] { return r.stop.load() || !r.ready.empty(); });
             if (r.ready.empty())
                 return;
@@ -435,7 +456,25 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
         {
             std::unique_lock<std::mutex> lock(r.mutex);
             if (!graph.done && graph.queued == 0)
+            {
+                if (idleOn())
+                {
+                    const bool othersReady = !r.ready.empty();
+                    const std::uint64_t pushesBefore = r.pushes.load(std::memory_order_relaxed);
+                    const auto start = std::chrono::steady_clock::now();
+                    graph.cv.wait(lock, [&] { return graph.done || graph.queued != 0; });
+                    const std::uint64_t ns = nsSince(start);
+                    // Other DAGs got tasks during the sleep (at most one push is this DAG's: the one that woke it).
+                    if (othersReady || r.pushes.load(std::memory_order_relaxed) - pushesBefore > 1)
+                        idleOwnForeignNs.fetch_add(ns, std::memory_order_relaxed);
+                    idleOwnNs.fetch_add(ns, std::memory_order_relaxed);
+                    idleOwnSleeps.fetch_add(1, std::memory_order_relaxed);
+                    if (othersReady)
+                        idleOwnReadyNs.fetch_add(ns, std::memory_order_relaxed);
+                }
+                else
                 graph.cv.wait(lock, [&] { return graph.done || graph.queued != 0; });
+            }
             if (graph.done)
                 break;
             item = popOwnLocked(&graph);
@@ -714,6 +753,11 @@ void printStats()
                  (unsigned long long)r.edges.load(), (unsigned long long)r.growths.load(),
                  (unsigned long long)r.gateSkips.load(), (unsigned long long)r.steals.load(), (unsigned long long)r.pushes.load(),
                  ownWait() ? 1 : 0);
+    if (idleOn())
+        std::fprintf(stderr, "AE_PRE_IDLE own_wait_slept_s=%.4f own_wait_slept_others_ready_s=%.4f own_wait_sleeps=%llu "
+                     "own_wait_slept_others_queued_s=%.4f worker_idle_s=%.4f (owner asleep in run() for its DAG; free workers asleep on an empty queue)\n",
+                     idleOwnNs.load() / 1e9, idleOwnReadyNs.load() / 1e9, (unsigned long long)idleOwnSleeps.load(),
+                     idleOwnForeignNs.load() / 1e9, idleWorkerNs.load() / 1e9);
     if (spanOn())
         std::fprintf(stderr, "AE_PRE_SPAN work=%.3f span=%.3f parallelism=%.2f c_v22_span=%.3f c_v22_parallelism=%.2f "
                      "c_full_span=%.3f c_full_parallelism=%.2f (root DAGs only; one thread)\n",
