@@ -1912,11 +1912,11 @@ void AbstractInterpretation::handleFunction(const ICFGNode* funEntry, const Call
     std::optional<ExactProbe> exactProbe;
     if (caller && actScope.frame && exactMemoOn() && exactMemoTry(funEntry, actScope.frame, exactProbe))
     {
+        ovlDigestNoteInput(actScope.frame, nullptr); // print-only (AE_PRE_DIGEST_BY_INPUT): a hit runs nothing
         callContext().pop_back();
         return;
     }
-    if (exactProbe)
-        ovlDigestNoteInput(actScope.frame, *exactProbe); // print-only (AE_PRE_DIGEST_BY_INPUT)
+    ovlDigestNoteInput(actScope.frame, exactProbe ? &*exactProbe : nullptr); // print-only (AE_PRE_DIGEST_BY_INPUT)
 
     auto it = preAnalysis->getFuncToWTO().find(fun);
     assert(it != preAnalysis->getFuncToWTO().end() && "Missing WTO for function");

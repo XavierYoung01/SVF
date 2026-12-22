@@ -2044,6 +2044,18 @@ void SVF::FullSparseAbstractInterpretation::actTake(const ICFGNode* node, ActTab
     }
 }
 
+void SVF::FullSparseAbstractInterpretation::actPeekSupport(const ICFGNode* node, ActTables& out) const
+{
+    const auto found = std::as_const(memoryDefinitionSupport_).find(node);
+    if (found != memoryDefinitionSupport_.end())
+        out.support.emplace(found->second);
+}
+
+void SVF::FullSparseAbstractInterpretation::actDropSupport(const ICFGNode* node)
+{
+    memoryDefinitionSupport_.erase(node);
+}
+
 void SVF::FullSparseAbstractInterpretation::actPut(const ICFGNode* node, ActTables& in)
 {
     Base::actPut(node, in);

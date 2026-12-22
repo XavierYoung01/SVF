@@ -1057,6 +1057,9 @@ protected:
     }
     static bool actEmptyOn();
     virtual void actTake(const ICFGNode* node, ActTables& out);
+    /// AE_DET_STRICT: copy the node's memory-definition support into out (no move), and drop it.
+    virtual void actPeekSupport(const ICFGNode*, ActTables&) const {}
+    virtual void actDropSupport(const ICFGNode*) {}
     virtual void actPut(const ICFGNode* node, ActTables& in);
     /// Parallel C overlays (AE_OVL=1 with C; Room #2090): each activation of
     /// a non-recursive, non-root function keeps its node tables in a frame.
@@ -1112,7 +1115,7 @@ public:
     };
     static bool exactMemoOn();
     /// AE_PRE_DIGEST_BY_INPUT (print-only, Boss #7819): note the running activation's input in its frame.
-    void ovlDigestNoteInput(void* frame, const ExactProbe& probe) const;
+    void ovlDigestNoteInput(void* frame, const ExactProbe* probe) const; ///< null: no input (a hit, or no probe)
     /// Before the callee's components run: true on a hit (exit put back, nothing to run). On a miss, probe holds
     /// the input to store after the run.
     bool exactMemoTry(const ICFGNode* entry, void* frame, std::optional<ExactProbe>& probe);

@@ -3494,9 +3494,15 @@ void AbstractInterpretation::actCoveredOverlay(const ICFGWTOComp* comp, const IC
                 const auto defined = definedValues_.find(node);
                 if (defined != definedValues_.end())
                     taken.defined.emplace(defined->second);
+                // AE_DET_STRICT (Boss #7819): the memo run's memory-definition support too, so the node ends with
+                // the memo run's tables, as a recompute from the identical input would leave them.
+                if (detStrict())
+                    actPeekSupport(node, taken);
             }
             if (!taken.state && !taken.defined)
                 continue;
+            if (detStrict() && !taken.support)
+                actDropSupport(node);
             if (ovl::producerAt(frame, node->getId()) != memoRun)
             {
                 ++act::memoMismatch;
@@ -5596,37 +5602,47 @@ namespace
 {
 std::string digestStateText(const AbstractInterpretation::State& state)
 {
-    std::vector<Variable> variables;
-    for (const Variable variable : state.numerical().supportVariables())
-        variables.push_back(variable);
-    for (const Variable variable : state.addresses().nonDefaultVariables())
-        variables.push_back(variable);
-    for (const Variable variable : state.numericalInitialization().nonDefaultVariables())
-        variables.push_back(variable);
-    for (const Variable variable : state.addressInitialization().nonDefaultVariables())
-        variables.push_back(variable);
-    std::sort(variables.begin(), variables.end());
-    variables.erase(std::unique(variables.begin(), variables.end()), variables.end());
+    // The node digests' canonical form (initialized variables only): equal states give equal text whatever
+    // entries their maps hold explicitly. Lifetimes are left out, so distinct inputs may share a hash (a
+    // collision shows as a difference, never as a false match).
+    if (state.isBottom())
+        return "S_bottom";
     std::string out = "S";
-    for (const Variable variable : variables)
+    for (const Variable variable : state.initializedVariables())
+    {
         out += std::string(variable.role() == Variable::Role::ObjectContent ? " o" : " v") +
                std::to_string(variable.id()) + "{" + state.interval(variable).toString() + "|" +
                state.addressSet(variable).toString() + "|" +
                std::to_string(static_cast<int>(state.numericalInitialization().value(variable))) +
                std::to_string(static_cast<int>(state.addressInitialization().value(variable))) + "}";
-    out += " L" + state.lifetimes().toString();
+    }
+    if (std::getenv("AE_PRE_DIGEST_INPUT_LIFETIMES"))
+        out += " L" + state.lifetimes().toString();
     return out;
 }
 } // namespace
 
-void AbstractInterpretation::ovlDigestNoteInput(void* framePtr, const ExactProbe& probe) const
+void AbstractInterpretation::ovlDigestNoteInput(void* framePtr, const ExactProbe* probePtr) const
 {
     static const bool byInput = std::getenv("AE_PRE_DIGEST_BY_INPUT") != nullptr;
     if (!byInput || !framePtr)
         return;
+    if (!probePtr)
+    {
+        static_cast<ovl::Frame*>(framePtr)->digestInput = 0; // unkeyed: left out of input-keyed comparisons
+        return;
+    }
+    const ExactProbe& probe = *probePtr;
     std::uint64_t hash = digestSeed;
-    for (const NodeID id : probe.key)
-        hash = digestFnv(hash, std::to_string(id));
+    // The key's unit index is assigned in a run-dependent order: hash the callee's name and the rest of the key.
+    const auto* frame = static_cast<const ovl::Frame*>(framePtr);
+    std::string funName = "?";
+    if (frame->fun >= 0 && static_cast<std::size_t>(frame->fun) < ovlFunNodes_.size() &&
+            !ovlFunNodes_[frame->fun].empty())
+        funName = ovlFunNodes_[frame->fun].front()->getFun()->getName();
+    hash = digestFnv(hash, funName);
+    for (std::size_t i = 1; i < probe.key.size(); ++i)
+        hash = digestFnv(hash, std::to_string(probe.key[i]));
     hash = digestFnv(hash, digestStateText(probe.input.state));
     std::string bits = "D";
     for (const NodeID id : probe.input.definedValues)
@@ -5645,6 +5661,31 @@ void AbstractInterpretation::ovlDigestNoteInput(void* framePtr, const ExactProbe
     for (const auto& [interval, addresses] : probe.formals)
         hash = digestFnv(hash, "F" + interval.toString() + "|" + addresses.toString());
     static_cast<ovl::Frame*>(framePtr)->digestInput = hash;
+    if (const char* textFile = std::getenv("AE_PRE_DIGEST_INPUT_TEXT"))
+    {
+        // Print-only: the text behind each input hash, to find parts that differ between runs.
+        static std::mutex textLock;
+        std::lock_guard<std::mutex> guard(textLock);
+        static FILE* out = std::fopen(textFile, "w");
+        if (out)
+        {
+            std::string text = funName + " ";
+            for (std::size_t i = 1; i < probe.key.size(); ++i)
+                text += std::to_string(probe.key[i]) + " ";
+            text += "| " + digestStateText(probe.input.state) + " | " + bits;
+            for (const auto& [id, route] : probe.input.routes)
+            {
+                text += " | R" + std::to_string(id);
+                for (const NodeID s : route.support)
+                    text += " " + std::to_string(s);
+                text += " " + digestStateText(route.state);
+            }
+            for (const auto& [interval, addresses] : probe.formals)
+                text += " | F" + interval.toString() + "|" + addresses.toString();
+            std::fprintf(out, "%016llx\t%s\n", static_cast<unsigned long long>(hash), text.c_str());
+            std::fflush(out);
+        }
+    }
 }
 
 void AbstractInterpretation::ovlDigestActivation(const void* framePtr)

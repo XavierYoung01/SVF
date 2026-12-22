@@ -170,6 +170,8 @@ protected:
     void preDigestNode(const ICFGNode* node, std::vector<std::string>& lines) const override;
     void ovlEnableTables() override;
     void actTake(const ICFGNode* node, ActTables& out) override;
+    void actPeekSupport(const ICFGNode* node, ActTables& out) const override;
+    void actDropSupport(const ICFGNode* node) override;
     void actPut(const ICFGNode* node, ActTables& in) override;
     std::optional<NodeBS> actCheckSupport(const ICFGNode* node) const override
     {
