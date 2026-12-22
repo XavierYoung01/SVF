@@ -24,6 +24,7 @@
 #include "AE/Core/AddressDomain.h"
 
 #include <cstdlib>
+#include <string>
 #include <cassert>
 #include <algorithm>
 #include <iterator>
@@ -227,6 +228,49 @@ bool operator==(const FiniteLocationSet& lhs, const FiniteLocationSet& rhs)
     });
 }
 
+bool AddressSet::offsetsOn()
+{
+    static const bool on = []
+    {
+        const char* value = std::getenv("AE_I011");
+        return value && std::string(value) == "1";
+    }();
+    return on;
+}
+
+AddressSet::AddressSet(bool allObjects, bool mayContainRawAddress)
+    : allObjects_(allObjects), mayContainRawAddress_(mayContainRawAddress)
+{
+    // An unknown or invalid pointer has no known offset.
+    if ((allObjects || mayContainRawAddress) && offsetsOn())
+    {
+        offLo_ = OffsetMinusInf;
+        offHi_ = OffsetPlusInf;
+    }
+}
+
+void AddressSet::setOffset(std::int64_t lower, std::int64_t upper)
+{
+    if (!offsetsOn())
+        return;
+    offLo_ = lower;
+    offHi_ = upper;
+}
+
+void AddressSet::addOffset(std::int64_t lower, std::int64_t upper)
+{
+    if (!offsetsOn())
+        return;
+    // Sound saturation: an infinite or overflowing lower bound is -inf, an upper bound +inf.
+    std::int64_t lo = 0, hi = 0;
+    if (offLo_ == OffsetMinusInf || lower == OffsetMinusInf || __builtin_add_overflow(offLo_, lower, &lo))
+        lo = OffsetMinusInf;
+    if (offHi_ == OffsetPlusInf || upper == OffsetPlusInf || __builtin_add_overflow(offHi_, upper, &hi))
+        hi = OffsetPlusInf;
+    offLo_ = lo;
+    offHi_ = hi;
+}
+
 AddressSet AddressSet::bottom()
 {
     return AddressSet(false, false);
@@ -382,6 +426,19 @@ void AddressSet::joinWith(const AddressSet& other)
 {
     if (other.isBottom())
         return;
+    if (offsetsOn())
+    {
+        if (isBottom())
+        {
+            offLo_ = other.offLo_;
+            offHi_ = other.offHi_;
+        }
+        else
+        {
+            offLo_ = std::min(offLo_, other.offLo_);
+            offHi_ = std::max(offHi_, other.offHi_);
+        }
+    }
     const bool includeNull = contains(Location::null()) ||
                              other.contains(Location::null());
     mayContainRawAddress_ =
@@ -410,8 +467,33 @@ void AddressSet::joinWith(const AddressSet& other)
     locations_.assign(std::move(joined));
 }
 
+void AddressSet::widenWith(const AddressSet& other)
+{
+    if (!offsetsOn() || other.isBottom() || isBottom())
+    {
+        joinWith(other);
+        return;
+    }
+    const std::int64_t lo = other.offLo_ < offLo_ ? OffsetMinusInf : offLo_;
+    const std::int64_t hi = other.offHi_ > offHi_ ? OffsetPlusInf : offHi_;
+    joinWith(other);
+    offLo_ = lo;
+    offHi_ = hi;
+}
+
 void AddressSet::meetWith(const AddressSet& other)
 {
+    if (offsetsOn())
+    {
+        // An empty intersection keeps this set's offset (the locations decide reachability).
+        const std::int64_t lo = std::max(offLo_, other.offLo_);
+        const std::int64_t hi = std::min(offHi_, other.offHi_);
+        if (lo <= hi)
+        {
+            offLo_ = lo;
+            offHi_ = hi;
+        }
+    }
     const bool raw = mayContainRawAddress_ &&
                      other.mayContainRawAddress_;
     const bool includeNull = contains(Location::null()) &&
@@ -475,6 +557,8 @@ bool AddressSet::isSubsetOf(const AddressSet& other) const
         return false;
     if (allObjects_ && !other.allObjects_)
         return false;
+    if (offsetsOn() && !isBottom() && (offLo_ < other.offLo_ || offHi_ > other.offHi_))
+        return false;
     for (Location location : locations_)
     {
         if (!location.isNull() && !other.contains(location))
@@ -485,6 +569,18 @@ bool AddressSet::isSubsetOf(const AddressSet& other) const
 
 std::string AddressSet::toString() const
 {
+    if (!offsetIsZero() && !isBottom())
+    {
+        const auto bound = [](std::int64_t value)
+        {
+            return value == OffsetMinusInf ? std::string("-inf") : value == OffsetPlusInf ? std::string("+inf")
+                   : std::to_string(value);
+        };
+        AddressSet plain = *this;
+        plain.offLo_ = 0;
+        plain.offHi_ = 0;
+        return plain.toString() + "@[" + bound(offLo_) + "," + bound(offHi_) + "]";
+    }
     if (isTop())
         return "top";
     if (isObjectTop())
@@ -741,7 +837,26 @@ void AddressDomain::meetDomain(const AbstractDomain& other)
 
 void AddressDomain::widenDomain(const AbstractDomain& next)
 {
-    joinDomain(next);
+    if (!AddressSet::offsetsOn())
+    {
+        joinDomain(next);
+        return;
+    }
+    const AddressDomain& address = requireAddress(next);
+    if (address.bottom_ || bottom_)
+    {
+        joinDomain(next);
+        return;
+    }
+    AddressDomain result = top(storage_);
+    for (Variable variable : nonDefaultVariables())
+    {
+        AddressSet widened = addressSet(variable);
+        widened.widenWith(address.addressSet(variable));
+        if (!widened.isTop())
+            result.assign(variable, std::move(widened));
+    }
+    *this = std::move(result);
 }
 
 void AddressDomain::narrowDomain(const AbstractDomain& next)

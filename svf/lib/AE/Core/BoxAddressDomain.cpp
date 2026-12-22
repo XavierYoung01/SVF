@@ -869,6 +869,8 @@ void BoxAddressDomain::combineInitialized(
         const AddressSet nextAddresses = other.addressSet(variable);
         if (intersect)
             addresses.meetWith(nextAddresses);
+        else if (operation == Combination::Widen)
+            addresses.widenWith(nextAddresses); // I-011 E8: an offset that grows goes to infinity
         else
             addresses.joinWith(nextAddresses);
         if (addresses.isBottom())

@@ -3163,6 +3163,18 @@ void AbstractInterpretation::handleSVFStatement(const SVFStmt* stmt)
     // entry if it actually exists.
 }
 
+namespace
+{
+/// A finite bound as an int64 offset; infinite or out-of-range bounds take the given infinity.
+std::int64_t offsetBound(const SVF::Bound& bound, std::int64_t infinity)
+{
+    std::int64_t value = 0;
+    if (!bound.isFinite() || !bound.value().tryToInt64(value))
+        return infinity;
+    return value;
+}
+} // namespace
+
 void AbstractInterpretation::updateStateOnGep(const GepStmt* gep)
 {
     const ICFGNode* node = gep->getICFGNode();
@@ -3181,6 +3193,24 @@ void AbstractInterpretation::updateStateOnGep(const GepStmt* gep)
             addresses.insert(Location::null());
         else
             addresses.joinWith(i011::on() ? AddressSet::rawTop() : AddressSet::top());
+    }
+    // I-011 E8 (C4): the result points base offset + GEP bytes into the same object. At -field-limit=0 every GEP
+    // result is its base object, so the whole byte offset goes into the facet; above it the field object holds it.
+    if (AddressSet::offsetsOn() && !addresses.isTop())
+    {
+        addresses.setOffsetFrom(bases);
+        if (Options::MaxFieldLimit() == 0)
+        {
+            // A GEP that SVF adds for an external model (e.g. memset's destination) has no source element type, so
+            // its byte offset is unknown.
+            const Interval bytes = gep->getAccessPath().gepSrcPointeeType() ? getGepByteOffset(gep, true)
+                                   : Interval::bottom();
+            if (bytes.isBottom())
+                addresses.addOffset(AddressSet::OffsetMinusInf, AddressSet::OffsetPlusInf);
+            else
+                addresses.addOffset(offsetBound(bytes.lower(), AddressSet::OffsetMinusInf),
+                                    offsetBound(bytes.upper(), AddressSet::OffsetPlusInf));
+        }
     }
     updateAddressSet(gep->getLHSVar(), addresses, node);
 }

@@ -235,14 +235,43 @@ public:
 
     void insert(Location location);
     void joinWith(const AddressSet& other);
+    /// Join; an offset bound that grows goes to infinity (I-011 E8: terminates p++ loops).
+    void widenWith(const AddressSet& other);
     void meetWith(const AddressSet& other);
     bool isSubsetOf(const AddressSet& other) const;
     std::string toString() const;
+
+    /// I-011 E8 (AE_I011=1): one byte-offset interval for the whole set, a sound coarsening of the per-target offsets
+    /// (b, I). Default [0,0]; objectTop, rawTop and top have [-inf,+inf]. With the flag off every offset stays [0,0].
+    static constexpr std::int64_t OffsetMinusInf = std::numeric_limits<std::int64_t>::min();
+    static constexpr std::int64_t OffsetPlusInf = std::numeric_limits<std::int64_t>::max();
+    static bool offsetsOn();
+    std::int64_t offsetLower() const
+    {
+        return offLo_;
+    }
+    std::int64_t offsetUpper() const
+    {
+        return offHi_;
+    }
+    bool offsetIsZero() const
+    {
+        return offLo_ == 0 && offHi_ == 0;
+    }
+    void setOffset(std::int64_t lower, std::int64_t upper);
+    /// Copy another set's offset (a set rebuilt from some of its locations keeps their offset).
+    void setOffsetFrom(const AddressSet& other)
+    {
+        setOffset(other.offLo_, other.offHi_);
+    }
+    /// Add a byte interval to the offset (saturating at the infinities).
+    void addOffset(std::int64_t lower, std::int64_t upper);
 
     friend bool operator==(const AddressSet& lhs, const AddressSet& rhs)
     {
         return lhs.allObjects_ == rhs.allObjects_ &&
                lhs.mayContainRawAddress_ == rhs.mayContainRawAddress_ &&
+               lhs.offLo_ == rhs.offLo_ && lhs.offHi_ == rhs.offHi_ &&
                lhs.locations_ == rhs.locations_;
     }
     friend bool operator!=(const AddressSet& lhs, const AddressSet& rhs)
@@ -254,14 +283,12 @@ private:
     friend class AddressDomain;
     void useStorage(AddressSetStorage storage);
 
-    AddressSet(bool allObjects, bool mayContainRawAddress)
-        : allObjects_(allObjects),
-          mayContainRawAddress_(mayContainRawAddress)
-    {
-    }
+    AddressSet(bool allObjects, bool mayContainRawAddress);
 
     bool allObjects_ = false;
     bool mayContainRawAddress_ = false;
+    std::int64_t offLo_ = 0;
+    std::int64_t offHi_ = 0;
     FiniteLocationSet locations_;
 };
 

@@ -231,6 +231,19 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                     }
                     // Calculate access offset and check for potential overflow
                     Interval accessOffset = accessOffsetForObject(*this, object, gepOffset);
+                    // I-011 E8: the base pointer may already point inside the object (p += 2 at -field-limit=0).
+                    const bool baseOffset = AddressSet::offsetsOn() && !objAddrs.offsetIsZero();
+                    if (baseOffset)
+                    {
+                        const auto bound = [](std::int64_t value)
+                        {
+                            return value == AddressSet::OffsetMinusInf ? Bound::minusInfinity() :
+                                   value == AddressSet::OffsetPlusInf ? Bound::plusInfinity() :
+                                   Bound::finite(Rational(value));
+                        };
+                        accessOffset = add(accessOffset, Interval(bound(objAddrs.offsetLower()),
+                                                                  bound(objAddrs.offsetUpper())));
+                    }
                     static const long traceNode = std::getenv("AE_SIZE_TRACE_NODE") ? std::atol(std::getenv("AE_SIZE_TRACE_NODE")) : -1;
                     if (traceNode >= 0 && (traceNode == 0 || static_cast<long>(node->getId()) == traceNode))
                         SVFUtil::errs() << "AE_SIZE_TRACE node=" << node->getId() << " gep=" << gep->getEdgeID()
@@ -266,7 +279,7 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                                 !ae.hostedArgvIndexBelowArgc(gep, allocation, node, false);
                         }
                     }
-                    else if (outOfBounds && !badStart && allocation && SVFUtil::isa<BaseObjVar>(object))
+                    else if (outOfBounds && !badStart && !baseOffset && allocation && SVFUtil::isa<BaseObjVar>(object))
                         outOfBounds = !ae.relationalOffsetBelowSize(gep, allocation, node);
                     if (outOfBounds)
                     {
