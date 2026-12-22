@@ -2031,6 +2031,191 @@ AbstractInterpretation::ActTaskScope::~ActTaskScope()
     ovl::forced = static_cast<ovl::Frame*>(saved.forced);
 }
 
+namespace
+{
+namespace wpo
+{
+/// AE_WPO_A (c′): the bits each loop head stored for its carried edges, per activation frame (null: no overlay).
+/// Sharded; a head writes its own edges' bits before its body runs, the body's first nodes read them.
+struct Shard
+{
+    std::mutex mutex;
+    std::map<std::pair<const void*, const IntraCFGEdge*>, char> bits;
+};
+std::array<Shard, 64> shards;
+Shard& shardOf(const void* frame, const IntraCFGEdge* edge)
+{
+    const std::size_t h = std::hash<const void*>()(frame) * 31 + std::hash<const void*>()(edge);
+    return shards[h % shards.size()];
+}
+std::atomic<std::uint64_t> steps{0}, stored{0}, lookups{0}, missing{0};
+} // namespace wpo
+} // namespace
+namespace SVF
+{
+std::atomic<std::uint64_t> wpoBitsKeptGoing{0}; // AE_WPO_A: passes run only because a carried bit changed
+}
+namespace
+{
+namespace wpo
+{
+struct Stats
+{
+    ~Stats()
+    {
+        const char* on = std::getenv("AE_WPO_A");
+        if (on && std::string(on) != "0")
+            std::fprintf(stderr, "AE_WPO_A head_steps=%llu bits_stored=%llu lookups=%llu missing=%llu "
+                         "bits_kept_going=%llu\n",
+                         (unsigned long long)steps.load(), (unsigned long long)stored.load(),
+                         (unsigned long long)lookups.load(), (unsigned long long)missing.load(),
+                         (unsigned long long)SVF::wpoBitsKeptGoing.load());
+    }
+} stats;
+} // namespace wpo
+} // namespace
+
+bool AbstractInterpretation::wpoA()
+{
+    static const bool on = []
+    {
+        const char* value = std::getenv("AE_WPO_A");
+        return value && std::string(value) != "0";
+    }();
+    return on;
+}
+
+const void* AbstractInterpretation::wpoFrame(const ICFGNode* node) const
+{
+    return ovl::on ? ovl::resolve(node->getId()) : nullptr;
+}
+
+void AbstractInterpretation::wpoPrepare()
+{
+    wpoBackEdges_.clear();
+    wpoCarried_.clear();
+    if (!wpoA() || !depCtl_)
+        return;
+    std::uint64_t edges = 0, readers = 0, noCommon = 0;
+    for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+    {
+        (void)fun;
+        std::unordered_map<const ICFGNode*, std::uint32_t> pos;
+        std::unordered_map<const ICFGNode*, std::vector<const ICFGCycleWTO*>> chain;
+        std::vector<const ICFGNode*> linear;
+        std::vector<const ICFGCycleWTO*> stack;
+        std::function<void(const ICFGWTOComp*)> walk = [&](const ICFGWTOComp* comp)
+        {
+            if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
+            {
+                const ICFGNode* node = single->getICFGNode();
+                pos.emplace(node, static_cast<std::uint32_t>(linear.size()));
+                linear.push_back(node);
+                chain[node] = stack;
+                return;
+            }
+            const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(comp);
+            stack.push_back(cycle);
+            const ICFGNode* head = cycle->head()->getICFGNode();
+            pos.emplace(head, static_cast<std::uint32_t>(linear.size()));
+            linear.push_back(head);
+            chain[head] = stack;
+            for (const ICFGWTOComp* child : cycle->getWTOComponents())
+                walk(child);
+            stack.pop_back();
+        };
+        for (const ICFGWTOComp* comp : wto->getWTOComponents())
+            walk(comp);
+        for (const ICFGNode* v : linear)
+        {
+            if (!depControlled(v) || depCtl_->entryOf(v))
+                continue;
+            const DepControl::Parents* parents = depCtl_->parents(v);
+            if (!parents)
+                continue;
+            const auto& vLoops = chain[v];
+            bool any = false;
+            for (const IntraCFGEdge* edge : parents->edges)
+            {
+                const ICFGNode* branch = edge->getSrcNode();
+                const auto pb = pos.find(branch);
+                if (pb == pos.end() || pb->second <= pos.at(v))
+                    continue;
+                const auto& bLoops = chain[branch];
+                const ICFGCycleWTO* common = nullptr;
+                for (std::size_t i = 0; i < vLoops.size() && i < bLoops.size() && vLoops[i] == bLoops[i]; ++i)
+                    common = vLoops[i];
+                if (!common)
+                {
+                    ++noCommon;
+                    continue;
+                }
+                const ICFGNode* head = common->head()->getICFGNode();
+                if (head == v)
+                    continue; // into the head: W5 allows it
+                wpoBackEdges_[v].emplace_back(edge, head);
+                wpoCarried_[head].push_back(edge);
+                ++edges;
+                any = true;
+            }
+            readers += any;
+        }
+    }
+    SVFUtil::errs() << "AE_WPO_A carried_edges=" << edges << " readers=" << readers << " heads="
+                    << wpoCarried_.size() << " no_common_loop=" << noCommon << '\n';
+}
+
+bool AbstractInterpretation::wpoBit(const IntraCFGEdge* edge, const ICFGNode* head)
+{
+    ++wpo::lookups;
+    const void* frame = wpoFrame(head);
+    {
+        wpo::Shard& shard = wpo::shardOf(frame, edge);
+        std::lock_guard<std::mutex> guard(shard.mutex);
+        const auto found = shard.bits.find({frame, edge});
+        if (found != shard.bits.end())
+            return found->second != 0;
+    }
+    ++wpo::missing;
+    return depEdgeLive(edge);
+}
+
+std::vector<char> AbstractInterpretation::wpoHeadStep(const ICFGNode* head)
+{
+    std::vector<char> bits;
+    const auto carried = wpoCarried_.find(head);
+    if (carried == wpoCarried_.end())
+        return bits;
+    ++wpo::steps;
+    const void* frame = wpoFrame(head);
+    bits.reserve(carried->second.size());
+    for (const IntraCFGEdge* edge : carried->second)
+        bits.push_back(depEdgeLive(edge) ? 1 : 0);
+    for (std::size_t i = 0; i < bits.size(); ++i)
+    {
+        const IntraCFGEdge* edge = carried->second[i];
+        wpo::Shard& shard = wpo::shardOf(frame, edge);
+        std::lock_guard<std::mutex> guard(shard.mutex);
+        shard.bits[{frame, edge}] = bits[i];
+    }
+    wpo::stored += bits.size();
+    return bits;
+}
+
+void AbstractInterpretation::wpoHeadDone(const ICFGNode* head)
+{
+    const auto carried = wpoCarried_.find(head);
+    if (carried == wpoCarried_.end())
+        return;
+    const void* frame = wpoFrame(head);
+    for (const IntraCFGEdge* edge : carried->second)
+    {
+        wpo::Shard& shard = wpo::shardOf(frame, edge);
+        std::lock_guard<std::mutex> guard(shard.mutex);
+        shard.bits.erase({frame, edge});
+    }
+}
+
 void AbstractInterpretation::ovlShadowRan(const ICFGNode* head)
 {
     // Diagnostic bookkeeping, one thread only: behind AE_OVL_SHADOW under C so
@@ -3668,14 +3853,27 @@ void AbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS& reads, No
         {
             if (parents->fromEntry)
                 reads.set(icfg->getFunEntryICFGNode(node->getFun())->getId());
+            const auto back = wpoBackEdges_.find(node);
             for (const IntraCFGEdge* edge : parents->edges)
-                reads.set(edge->getSrcNode()->getId());
+            {
+                const ICFGNode* carrier = nullptr;
+                if (back != wpoBackEdges_.end())
+                    for (const auto& [carried, head] : back->second)
+                        if (carried == edge)
+                            carrier = head;
+                // AE_WPO_A (c′): a later branch's edge is read from the loop head that evaluates it each pass.
+                reads.set(carrier ? carrier->getId() : edge->getSrcNode()->getId());
+            }
         }
     }
     else
         for (const ICFGEdge* edge : node->getInEdges())
             if (!callerOnly || !SVFUtil::isa<CallCFGEdge>(edge))
                 reads.set(edge->getSrcNode()->getId());
+    // AE_WPO_A (c′): a loop head evaluates the edges its body's first nodes read from it: their branch states.
+    if (const auto carried = wpoCarried_.find(node); carried != wpoCarried_.end())
+        for (const IntraCFGEdge* edge : carried->second)
+            reads.set(edge->getSrcNode()->getId());
     // A phi tests each incoming node's state (reached, branch feasible: updateStateOnPhi). Under v1.10 those nodes
     // are in-edge sources or before them; the dependence order names them (step_other_function at t1, 21 Dec).
     if (depCtl_ && !preDugMode_)
@@ -3830,6 +4028,7 @@ void AbstractInterpretation::preparePreSchedule()
     precomputeRecursiveMustWritten();
     const auto& funcToWTO = preAnalysis->getFuncToWTO();
     preparePreCycles();
+    wpoPrepare();
 
     // Nodes per function and the local sets of every node.
     Map<const FunObjVar*, std::vector<const ICFGNode*>> funNodes;
@@ -3891,7 +4090,7 @@ void AbstractInterpretation::preparePreSchedule()
         const char* kindName[Kinds] = {"control", "phi", "scalar", "route", "other", "control_operand",
                                        "edge_condition"};
         std::uint64_t backward[Kinds] = {}, intoHead = 0, reads = 0, loops = 0, controlSameAsHead = 0,
-                      irreducibleLoops = 0, printed = 0;
+                      irreducibleLoops = 0, printed = 0, phiSnapshot = 0;
         const std::uint64_t printLimit = std::getenv("AE_WPO_CHECK_PRINT")
                                          ? std::strtoull(std::getenv("AE_WPO_CHECK_PRINT"), nullptr, 10) : 20;
         std::vector<std::pair<NodeID, const FunObjVar*>> funOrder;
@@ -4013,6 +4212,14 @@ void AbstractInterpretation::preparePreSchedule()
                     if (kind == Other)
                         if (const int why = preReadKind(v, u))
                             kind = why == 2 && phi ? Phi : why;
+                    // AE_WPO_A (a): a phi's read of a value defined later in its loop is a loop-carried scalar; the
+                    // head's snapshot gathers, widens and scatters it, and the phi reads it before its definition
+                    // runs again in the pass (the DAG's write-after-read edge). Listed apart, not a violation.
+                    if (kind == Phi && wpoA())
+                    {
+                        ++phiSnapshot;
+                        continue;
+                    }
                     ++backward[kind];
                     // Innermost loop holding both: is v's block control-equivalent to its head (same CD parents)?
                     const ICFGCycleWTO* common = nullptr;
@@ -4056,7 +4263,7 @@ void AbstractInterpretation::preparePreSchedule()
         SVFUtil::errs() << "AE_WPO_CHECK recursive_funs_skipped=" << recursiveSkipped << " loops=" << loops
                         << " side_entry_loops=" << irreducibleLoops
                         << " reads_in_loops=" << reads << " backward_into_head=" << intoHead
-                        << " w5_violations=" << total;
+                        << " w5_violations=" << total << " phi_via_snapshot=" << phiSnapshot;
         for (int kind = 0; kind < Kinds; ++kind)
             SVFUtil::errs() << ' ' << kindName[kind] << '=' << backward[kind];
         SVFUtil::errs() << " control_same_as_head=" << controlSameAsHead << '\n';

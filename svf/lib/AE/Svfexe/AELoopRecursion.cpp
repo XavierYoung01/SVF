@@ -51,6 +51,8 @@
 
 namespace SVF
 {
+extern std::atomic<std::uint64_t> wpoBitsKeptGoing; // PreSchedule.cpp (AE_WPO_A)
+
 namespace dug
 {
 bool on();
@@ -717,6 +719,21 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
     // AE_PRE_LOOPSPAN (diagnostic, Boss #7670): this run's work, its passes' spans and critical paths.
     loopspan::Scope loopSpan(pre::loopSpanOn() && pre::inPhase() ? cycle : nullptr);
 
+    // AE_WPO_A (c′): this head's carried edge bits, evaluated after its merge in every pass; the previous pass's,
+    // for the stop test; dropped when the loop run ends.
+    std::vector<char> wpoBits, wpoPrevBits;
+    bool wpoHaveBits = false;
+    struct WpoDone
+    {
+        AbstractInterpretation* self;
+        const ICFGNode* head;
+        ~WpoDone()
+        {
+            if (wpoA())
+                self->wpoHeadDone(head);
+        }
+    } wpoDone{this, cycle_head};
+
     bool increasing = true;
     bool widenOnReplay = false;
     const u32_t widenDelay = Options::WidenDelay();
@@ -853,6 +870,15 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
         // AE_READ_CHECK: the iteration's snapshots and comparisons read for
         // the head (ReadCheck.h); the body's transfers below read for their nodes.
         std::optional<readcheck::HeadScope> atHead(std::in_place, cycle_head);
+        // AE_WPO_A (c′): the head evaluates the CD edges its body reads from it, on the previous pass's states.
+        bool wpoChanged = false;
+        if (wpoA())
+        {
+            wpoBits = wpoHeadStep(cycle_head);
+            wpoChanged = wpoHaveBits && wpoBits != wpoPrevBits;
+            wpoPrevBits = wpoBits;
+            wpoHaveBits = true;
+        }
         if (skippedInput)
         {
             // The pass the skip drops has just run; compare its merged head C'
@@ -1010,7 +1036,11 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             std::unique_ptr<SVF::AbstractDomain> merged;
             if (skipRepeat || skipCheck)
                 merged = cloneCycleHeadState(cycle);
-            if (widenCycleState(*previous, *current, cycle))
+            // AE_WPO_A (c′): a carried edge that changed keeps the loop going.
+            const bool widenStable = widenCycleState(*previous, *current, cycle);
+            if (widenStable && wpoChanged)
+                ++wpoBitsKeptGoing;
+            if (widenStable && !wpoChanged)
             {
                 increasing = false;
                 // The previous body pass ran with the same widened head.
@@ -1081,7 +1111,9 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                 widenOnReplay = current->isSubsetOf(*previous) != CheckResult::True;
             const bool stable = widenOnReplay ? widenCycleState(*previous, *current, cycle)
                                              : narrowCycleState(*previous, *current, cycle);
-            if (stable)
+            if (stable && wpoChanged)
+                ++wpoBitsKeptGoing;
+            if (stable && !wpoChanged)
             {
                 if (std::getenv("AE_LOOP_PROFILE"))
                     SVFUtil::outs() << "AE_LOOP_PROFILE head=" << cycle_head->getId()

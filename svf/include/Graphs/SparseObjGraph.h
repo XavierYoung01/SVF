@@ -31,6 +31,10 @@ extern bool DepLifetimeSizeRoutes;
 /// content graph is built. Returns false if no base may pass this call; otherwise adds to `keep` the bases that
 /// must still stop there (a capped call's write set). Empty (the default): every base stops at calls, as in v1.10.
 extern std::function<bool(const CallICFGNode*, NodeBS& keep)> DepCallPass;
+/// AE_WPO_A (D-0xx, owner 2026-12-23, Boss #7780 option A (b)): the WTO loop heads. While set, every loop head is a
+/// stop for every base (as a call is), so a route that goes around a loop stops at its head and no node in the loop
+/// reads a later node's memory except through the head. Set before the graphs are built, cleared after.
+extern const Set<const ICFGNode*>* LoopHeadStops;
 
 /// The free-model functions (AbsExtAPI's sse_free); one list for the AE model and the route build.
 const std::vector<std::string>& freeModelFunctions();

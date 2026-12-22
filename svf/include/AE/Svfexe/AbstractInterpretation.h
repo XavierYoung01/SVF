@@ -442,6 +442,23 @@ protected:
     /// node is reached if a CD parent edge is live or the block post-dominates the entry block and the function
     /// entry has a state. Only for nodes DepControl knows (depControlled).
     bool depReached(const ICFGNode* node);
+    /// AE_WPO_A=1 (owner 2026-12-23, Boss #7780, option A of #7775): the schedule is a weak partial order (W5).
+    /// (a) the head's transfer is the loop snapshot (unchanged code); (b) every loop head is a memory-route stop
+    /// (SparseObjGraph LoopHeadStops); (c′) a block's first node that tests a CD parent edge whose branch comes later
+    /// in its loop reads that edge's liveness from the innermost loop head holding both: the head evaluates the edge
+    /// at the start of each pass (wpoHeadStep), and the loop is stable only if those bits did not change.
+    static bool wpoA();
+    /// (c′) reader first node -> (edge, carrying head); head -> edges it evaluates. Filled by wpoPrepare.
+    std::unordered_map<const ICFGNode*, std::vector<std::pair<const IntraCFGEdge*, const ICFGNode*>>> wpoBackEdges_;
+    std::unordered_map<const ICFGNode*, std::vector<const IntraCFGEdge*>> wpoCarried_;
+    void wpoPrepare();
+    /// The carrying head's bit for edge in the current activation (evaluated now, counted, if none is stored).
+    bool wpoBit(const IntraCFGEdge* edge, const ICFGNode* head);
+    /// Evaluate and store the bits of head's carried edges for this activation; returns them for the stop test.
+    std::vector<char> wpoHeadStep(const ICFGNode* head);
+    void wpoHeadDone(const ICFGNode* head);
+    /// The activation frame holding node's state (null outside overlays): the key of the stored bits.
+    const void* wpoFrame(const ICFGNode* node) const;
     bool depControlled(const ICFGNode* node) const
     {
         return depCtl_ && !SVFUtil::isa<FunEntryICFGNode>(node) && node->getFun() &&

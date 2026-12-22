@@ -34,6 +34,7 @@ std::string labelText(const PAG& pag, const NodeBS& bases)
 
 bool SVF::DepLifetimeSizeRoutes = false;
 std::function<bool(const SVF::CallICFGNode*, SVF::NodeBS&)> SVF::DepCallPass;
+const SVF::Set<const SVF::ICFGNode*>* SVF::LoopHeadStops = nullptr;
 DepRouteCounts SVF::depRouteCounts;
 
 const std::vector<std::string>& SVF::freeModelFunctions()
@@ -809,18 +810,20 @@ void SparseObjGraph::connectSegment(
         NodeBS travelling = std::move(step.travelling);
         if (!current || current->getFun() != fun)
             continue;
-        const bool boundary = isControlBoundary(current) &&
-                              !(step.throughCall && SVFUtil::isa<RetICFGNode>(current));
+        // AE_WPO_A (b): a loop head stops every base, like a call; no base passes it as a branch or a call.
+        const bool loopHead = LoopHeadStops && LoopHeadStops->count(current);
+        const bool boundary = loopHead || (isControlBoundary(current) &&
+                                           !(step.throughCall && SVFUtil::isa<RetICFGNode>(current)));
         // A loop's exit test stays a stop: a base passing it would carry a
         // definition from the end of the loop's last iteration past the loop,
         // where v2.2 reads the exit branch's state from that iteration's start.
-        const bool passable = boundary && passBranches && !step.passedEdge &&
+        const bool passable = boundary && !loopHead && passBranches && !step.passedEdge &&
                               isBranch(current) && !loopExits.count(current) &&
                               !SVFUtil::isa<CallICFGNode>(current) &&
                               !SVFUtil::isa<RetICFGNode>(current);
         // D-073 option 2: a base that only passes a call (no event at the call or its return site, not returned by
         // any callee, not in a capped call's write set) goes on past the return site without stopping.
-        if (boundary && !meta && DepCallPass)
+        if (boundary && !loopHead && !meta && DepCallPass)
             if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(current))
             {
                 auto cached = callPass.find(call);

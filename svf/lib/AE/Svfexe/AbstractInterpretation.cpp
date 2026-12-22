@@ -2492,6 +2492,28 @@ bool AbstractInterpretation::isInputCoveredByPreIteration(const ICFGWTOComp* com
     }
     if (counterMisses)
         memoHeadProbe(head->getId(), covered, counterOnly);
+    // AE_MEMO_SUBSET_COUNT (print-only, Boss #7758 Lemma M): component hits whose input is contained in the prior
+    // input without being identical to it (they put back a run made from a larger input), inside activations
+    // (overlay heads) and outside them.
+    static const bool subsetCount = std::getenv("AE_MEMO_SUBSET_COUNT") != nullptr;
+    if (subsetCount && covered)
+    {
+        static struct SubsetCounts
+        {
+            std::atomic<std::uint64_t> hits[2]{}, strict[2]{};
+            ~SubsetCounts()
+            {
+                std::fprintf(stderr, "AE_MEMO_SUBSET_COUNT overlay_hits=%llu overlay_strict=%llu root_hits=%llu "
+                             "root_strict=%llu\n", (unsigned long long)hits[1].load(),
+                             (unsigned long long)strict[1].load(), (unsigned long long)hits[0].load(),
+                             (unsigned long long)strict[0].load());
+            }
+        } counts;
+        const bool identical = input->state.isIdenticalTo(prior->state) && prior->routes == input->routes;
+        ++counts.hits[overlayHead ? 1 : 0];
+        if (!identical)
+            ++counts.strict[overlayHead ? 1 : 0];
+    }
     if (covered)
     {
         // Verification keeps the fresh output. Associate it with the input
@@ -2853,9 +2875,18 @@ bool AbstractInterpretation::depReached(const ICFGNode* node)
         return false;
     if (parents->fromEntry && hasAbsState(icfg->getFunEntryICFGNode(node->getFun())))
         return true;
+    // AE_WPO_A (c′): an edge whose branch comes later in a loop is read from the bit its loop head stored.
+    const auto back = wpoBackEdges_.find(node);
     for (const IntraCFGEdge* edge : parents->edges)
-        if (depEdgeLive(edge))
+    {
+        const ICFGNode* carrier = nullptr;
+        if (back != wpoBackEdges_.end())
+            for (const auto& [carried, head] : back->second)
+                if (carried == edge)
+                    carrier = head;
+        if (carrier ? wpoBit(edge, carrier) : depEdgeLive(edge))
             return true;
+    }
     return false;
 }
 

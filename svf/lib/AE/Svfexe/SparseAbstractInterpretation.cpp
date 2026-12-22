@@ -495,9 +495,24 @@ void SemiSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
     // isArmLive), reading each condition's operands as a branch in-edge's test does.
     if (depControlled(node))
         if (const DepControl::Parents* parents = depCtl_->parents(node))
+        {
+            const auto back = wpoBackEdges_.find(node);
             for (const IntraCFGEdge* edge : parents->edges)
-                forEachBranchEdgeRead(edge, readHooks(), ScalarRead::EdgeCondition,
-                                      [&](const SVFVar* operand, ScalarRead, const ICFGNode*) { add(operand, false); });
+            {
+                // AE_WPO_A (c′): a later branch's edge is evaluated by its loop head, which reads these operands.
+                bool carried = false;
+                if (back != wpoBackEdges_.end())
+                    for (const auto& item : back->second)
+                        carried |= item.first == edge;
+                if (!carried)
+                    forEachBranchEdgeRead(edge, readHooks(), ScalarRead::EdgeCondition,
+                                          [&](const SVFVar* operand, ScalarRead, const ICFGNode*) { add(operand, false); });
+            }
+        }
+    if (const auto carried = wpoCarried_.find(node); carried != wpoCarried_.end())
+        for (const IntraCFGEdge* edge : carried->second)
+            forEachBranchEdgeRead(edge, readHooks(), ScalarRead::EdgeCondition,
+                                  [&](const SVFVar* operand, ScalarRead, const ICFGNode*) { add(operand, false); });
     for (const SVFStmt* statement : node->getSVFStmts())
         add(statement->getDstNode(), !SVFUtil::isa<StoreStmt>(statement));
     if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
@@ -846,6 +861,17 @@ void collectLoopExits(const ICFGWTOComp* component, Set<const ICFGNode*>& exits)
     for (const ICFGWTOComp* inner : cycle->getWTOComponents())
         collectLoopExits(inner, exits);
 }
+
+/// AE_WPO_A (b): the head of every WTO cycle, nested cycles included.
+void collectLoopHeads(const ICFGWTOComp* component, Set<const ICFGNode*>& heads)
+{
+    const auto* cycle = SVFUtil::dyn_cast<ICFGCycleWTO>(component);
+    if (!cycle)
+        return;
+    heads.insert(cycle->head()->getICFGNode());
+    for (const ICFGWTOComp* inner : cycle->getWTOComponents())
+        collectLoopHeads(inner, heads);
+}
 } // namespace
 
 FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
@@ -868,6 +894,18 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     std::thread metaWorker;
     double prefillSeconds = 0, metaSeconds = 0, joinWaitSeconds = 0;
     Set<const ICFGNode*> loopExits;
+    // AE_WPO_A (b): every loop head is a route stop for every base, in both graphs (set until both are built).
+    Set<const ICFGNode*> loopHeads;
+    if (wpoA() && SparseRoutesOption())
+    {
+        for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+        {
+            (void)fun;
+            for (const ICFGWTOComp* component : wto->getWTOComponents())
+                collectLoopHeads(component, loopHeads);
+        }
+        LoopHeadStops = &loopHeads;
+    }
     const auto collectExits = [&]
     {
         if (SparseRoutesOption())
@@ -969,6 +1007,9 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
         std::fprintf(stderr, "AE_ROUTES_META_THREAD prefill_s=%.3f meta_s=%.3f join_wait_s=%.3f\n", prefillSeconds,
                      metaSeconds, joinWaitSeconds);
     }
+    LoopHeadStops = nullptr;
+    if (!loopHeads.empty())
+        std::fprintf(stderr, "AE_WPO_A route_stop_heads=%zu\n", loopHeads.size());
     const auto afterObj = splitAt();
     // D-076 (Reviewer #6901 R3): a capped call's havoc lands at its return site, so no base it may write or free may
     // pass that call on an option-2 route. Checked for every D-076 call.
