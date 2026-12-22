@@ -17,3 +17,53 @@ Predictions for CSE, key on + wait on, AE_PRE_IDLE=1, one repeat:
 - AE_PRE_IDLE costs under 2% of phase (i1 vs k1, i2 vs k2).
 - So the cause is not item 1's (serial indirect targets). It is the same family as item 2: a thread parked in a wait
   that may not take other DAGs' tasks. A spare worker per parked thread would cover both waits.
+
+### Item 3 outcome (CSE memokey-idle-ps, job 102373, gx08, binary ae-76ca6843, one repeat; all ledgers equal k1)
+
+Share of phase_s the owner thread slept in own-DAG waits at T2 (own_wait_slept_s / phase_s), and in-flight sleep:
+
+| program | flag | own-DAG wait at T2 | in-flight sleep at T2 | T2 phase vs T1 |
+|---|---|---|---|---|
+| panel | off / i011 | 98% / 98% | 0 / 0 | 0.51 vs 0.50 / 0.44 vs 0.42 |
+| e2fsck | off | 96% (225 sleeps) | 0 | 73.4 vs 73.7 |
+| udlfb | off / i011 | 2% / 100% | 0.49 s / 0 | 1.97 vs 2.71 / 4.99 vs 4.80 |
+| barcode | off / i011 | 1% / 5% | 3.55 s (90%) / 2.58 s (89%) | 3.95 vs 3.77 / 2.90 vs 2.82 |
+| e2ps | off / i011 | 54% / 33% | 0 / 0 | 0.67 vs 0.71 / 0.41 vs 0.45 |
+
+- Confirmed for panel and e2fsck: the owner sleeps through the phase while the one worker runs the long root task;
+  worker_idle_s is under 2% of phase. udlfb I011 shows the race: k2 (no counters) 3.77 s, i2 4.99 s; which thread
+  takes the long task decides whether T2 gains.
+- Missed for barcode: its idle second thread is the in-flight wait (90% of phase), item 2's case, not own-DAG waits.
+- Missed for udlfb off (2%, as predicted) vs I011 (100%): same race as above.
+- The cause is not item 1's. Both waits park a thread that may not take other DAGs' tasks; a spare worker while a
+  thread is parked (item 2) covers both. AE_PRE_IDLE cost: i1 vs k1 within 1% on the four small programs; e2fsck
+  i1 73.7 vs k1 71.9 (another job of ours shared the node from about 22:29).
+
+## Item 1: indirect-call targets as sibling tasks (AE_PRE_INDIRECT=1; written 22:45, before the first tiny run)
+
+Code (uncommitted at the time of writing): prepare builds one list per multi-target indirect call, target j's sets
+being its part of the call's sets (an overlay callee's trimmed sets plus the site's entry reads, else its closure);
+handleFunCall runs the list with each task installing the call's activation, call string and the target's keys.
+
+Tiny cases (tiny/ind_*.c, mem2reg), key on + wait on, flags off and AE_I011=1; t1 flag off is the reference;
+t1, t2 and t8 with AE_PRE_INDIRECT=1 and AE_PRE_STRESS=100 (10 runs each at t2/t8); t8 old key once:
+- ind_disjoint: 1 list, 3 targets, 0 edges. ind_overlap: 1 list, 3 targets, 0 edges (writes to g sit in overlay
+  frames). ind_rec: 1 list, 3 targets, 1 edge (fr before fs: fs reaches fr's shared slots), longest 2.
+- AE_PRE_INDIRECT_RUNS calls >= 1 in every run with the flag; every ledger identical to the t1 flag-off reference.
+- No hang, no AE_OVL abort ("frame ... reached with another call string") and no strict abort.
+
+Programs (Mac first, counts only; then CSE times):
+- barcode: Barcode_Encode's calls 6806/6868 (24 targets) become lists with few edges; T1/T8 rises from 1.13-1.15
+  towards 2-3 (not the full 4.3: the encoders share helpers with shared slots or field-set keys, and the other
+  limits stay). e2fsck: e2fsck_run's call 7699 (6 pass functions) has edges between passes that share recursive or
+  root functions; T1/T8 1.39 -> 1.5-1.7. panel: +0-10%. udlfb, e2ps: unchanged (no multi-target call on the path).
+- Ledgers identical with the flag on and off, at every thread count, under both flags.
+
+### Item 1 tiny outcome (Mac, binary ae-memokey-ps11 = working tree after 1075d388)
+
+- ind_disjoint: 1 list, 3 targets, 0 edges; ind_overlap: 1 list, 3 targets, 0 edges. As predicted.
+  46 ledgers each (t1 ref, t1, 10 x t2, 10 x t8, t8 old key; both flags), all identical to the reference; runs=1.
+- ind_rec missed: no list. Under the paper flags (-ae-recursive-top=on, D-076) a call that may reach a recursive
+  callee outside its own SCC is capped as a whole and runs no target, so recursion never runs inside a target list.
+  Rerun with -ae-recursive-top=off (run-rectop.sh): 1 list, 3 targets, 1 edge (fr before fs), longest 2, as
+  predicted; 46 ledgers identical.

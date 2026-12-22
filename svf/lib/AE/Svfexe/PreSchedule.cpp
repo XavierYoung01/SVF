@@ -3743,6 +3743,16 @@ void AbstractInterpretation::preAddAllocationSizeReads(const ICFGNode* node, Nod
             pointer(argument);
 }
 
+bool AbstractInterpretation::preIndirectOn()
+{
+    static const bool on = []
+    {
+        const char* value = std::getenv("AE_PRE_INDIRECT");
+        return value && value[0] == '1';
+    }();
+    return on;
+}
+
 const AbstractInterpretation::PreList& AbstractInterpretation::preList(const void* owner) const
 {
     const auto found = preLists_.find(owner);
@@ -4787,6 +4797,97 @@ void AbstractInterpretation::preparePreSchedule()
             frames.pop_back();
             finishList(done.owner, done.comps, done.all, done.whole);
         }
+    }
+    // AE_PRE_INDIRECT (Boss #7697 item 1): one list per multi-target indirect call, keyed by the call node. Target
+    // j's sets are its part of the call component's sets (addNodeSets' callee part: an overlay callee's trimmed sets
+    // plus this site's entry reads, else its whole closure); conflicting targets keep handleFunCall's order. The
+    // call node's own sets stay with the call component, which runs this list inside its task.
+    if (preIndirectOn())
+    {
+        std::uint64_t indirectLists = 0, indirectTargets = 0, indirectEdges = 0, indirectSerial = 0;
+        static const bool sortById = std::getenv("AE_DET_SORT_CALLEES") != nullptr;
+        for (const auto& [node, found] : callees)
+        {
+            const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node);
+            if (!call || call->getCalledFunction() || found.size() < 2)
+                continue;
+            std::vector<const FunObjVar*> order = found;
+            if (sortById)
+                std::sort(order.begin(), order.end(),
+                          [](const FunObjVar* a, const FunObjVar* b) { return a->getId() < b->getId(); });
+            const std::uint32_t n = static_cast<std::uint32_t>(order.size());
+            std::vector<Sets> all(n);
+            for (std::uint32_t j = 0; j < n; ++j)
+            {
+                const Sets* other = nullptr;
+                if (const auto trimmed = ovlTrimmed.find(order[j]); trimmed != ovlTrimmed.end())
+                {
+                    other = &trimmed->second;
+                    preEntrySiteReads(icfg->getFunEntryICFGNode(order[j]), node, all[j].reads);
+                }
+                else if (const auto whole = closure.find(order[j]); whole != closure.end())
+                    other = &whole->second;
+                if (!other)
+                    continue;
+                all[j].reads |= other->reads;
+                all[j].writes |= other->writes;
+                all[j].adds |= other->adds;
+            }
+            PreList& list = preLists_[call];
+            list.targets = order;
+            list.dag.n = n;
+            list.dag.succ.assign(n, {});
+            list.dag.indeg.assign(n, 0);
+            list.dag.edges = 0;
+            const auto preds = conflictPreds(all);
+            for (std::uint32_t j = 0; j < n; ++j)
+            {
+                for (std::uint32_t i : preds[j])
+                {
+                    list.dag.succ[i].push_back(j);
+                    ++list.dag.indeg[j];
+                }
+                list.dag.edges += preds[j].size();
+            }
+            list.keyReads.assign(n, {});
+            list.keyAdds.assign(n, {});
+            for (std::uint32_t j = 0; j < n; ++j)
+            {
+                for (NodeID key : all[j].reads)
+                    if (key >= keyOffset)
+                        list.keyReads[j].set(key);
+                list.keyAdds[j] = all[j].adds;
+            }
+            if (pre::accessOn)
+            {
+                list.reads.assign(n, {});
+                list.writes.assign(n, {});
+                for (std::uint32_t j = 0; j < n; ++j)
+                {
+                    list.reads[j] = all[j].reads;
+                    list.writes[j] = all[j].writes;
+                }
+            }
+            std::vector<std::uint32_t> level(n, 1);
+            std::uint32_t longest = 1;
+            for (std::uint32_t i = 0; i < n; ++i)
+                for (std::uint32_t j : list.dag.succ[i])
+                {
+                    level[j] = std::max(level[j], level[i] + 1);
+                    longest = std::max(longest, level[j]);
+                }
+            ++indirectLists;
+            indirectTargets += n;
+            indirectEdges += list.dag.edges;
+            indirectSerial += longest == n;
+            if (std::getenv("AE_PRE_INDIRECT_LIST"))
+                std::fprintf(stderr, "AE_PRE_INDIRECT_LIST call=%u fun=%s targets=%u edges=%llu longest=%u\n",
+                             call->getId(), call->getFun()->getName().c_str(), n,
+                             (unsigned long long)list.dag.edges, longest);
+        }
+        std::fprintf(stderr, "AE_PRE_INDIRECT lists=%llu targets=%llu edges=%llu fully_serial=%llu\n",
+                     (unsigned long long)indirectLists, (unsigned long long)indirectTargets,
+                     (unsigned long long)indirectEdges, (unsigned long long)indirectSerial);
     }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

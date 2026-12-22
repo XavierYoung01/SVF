@@ -949,7 +949,12 @@ protected:
         std::vector<NodeBS> keyReads, keyAdds;
         // AE_PRE_ACCESS_CHECK: each component's whole read and write sets.
         std::vector<NodeBS> reads, writes;
+        // AE_PRE_INDIRECT (Boss #7697 item 1): a list keyed by a multi-target indirect call holds one task per
+        // target (comps stays empty); the DAG orders targets whose callee sets conflict.
+        std::vector<const FunObjVar*> targets;
     };
+    /// AE_PRE_INDIRECT=1: run the targets of a multi-target indirect call as sibling tasks (Boss #7697 item 1).
+    static bool preIndirectOn();
     struct AccessScope
     {
         bool pushed = false;

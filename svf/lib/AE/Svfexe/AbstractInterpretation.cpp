@@ -77,6 +77,12 @@ bool detSortCallees()
     static const bool on = std::getenv("AE_DET_SORT_CALLEES") != nullptr;
     return on;
 }
+// AE_PRE_INDIRECT (Boss #7697 item 1): indirect calls whose targets ran as one target list.
+std::atomic<std::uint64_t>& indirectRuns()
+{
+    static std::atomic<std::uint64_t> runs{0};
+    return runs;
+}
 } // namespace
 namespace
 {
@@ -956,6 +962,8 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     {
         pre::endPhase();
         pre::printStats();
+        if (preIndirectOn())
+            std::fprintf(stderr, "AE_PRE_INDIRECT_RUNS calls=%llu\n", (unsigned long long)indirectRuns().load());
         loopspan::report();
         preReportKeys();
     }
@@ -3016,6 +3024,36 @@ void AbstractInterpretation::handleFunCall(const CallICFGNode *callNode)
                 std::fprintf(trace, " %s", callee->getName().c_str());
             std::fprintf(trace, "\n");
         }
+        // AE_PRE_INDIRECT (Boss #7697 item 1): the targets run as sibling tasks of the call's target list. Each task
+        // starts from the same call-site state in its own activation (frames are keyed by call and callee); targets
+        // whose callee sets conflict keep this order. The exits are joined at the return site, in its in-edge order,
+        // as before.
+        if (preIndirectOn() && pre::inPhase())
+            if (const auto found = preLists_.find(callNode); found != preLists_.end() && found->second.dag.n > 1)
+            {
+                const PreList& list = found->second;
+                const ComponentContext base = callContext();
+                const ActTask actTask = actTaskCapture();
+                indirectRuns().fetch_add(1, std::memory_order_relaxed);
+                pre::run(list.dag, [&](std::uint32_t index)
+                {
+                    const FunObjVar* callee = list.targets[index];
+                    if (isRecursiveFun(callee) && isRecursiveCallSite(callNode, callee))
+                        return;
+                    ActTaskScope task(actTask);
+                    ContextScope scope(base);
+                    KeyScope keys(list.keyReads[index], list.keyAdds[index]);
+                    const bool access = pre::accessOn && index < list.reads.size();
+                    if (access)
+                        pre::accessPush(&list.reads[index], &list.writes[index], callNode->getId());
+                    pre::KindScope kindScope(1);
+                    handleFunction(icfg->getFunEntryICFGNode(callee), callNode);
+                    if (access)
+                        pre::accessPop();
+                });
+                resumeCall();
+                return;
+            }
         // AE_PRE_LOOPSPAN (diagnostic, Boss #7670): an indirect call runs its targets one after another; record
         // each target's span (its body DAG's span plus the time outside it) to bound what running them at once saves.
         const bool targetSpans = pre::loopSpanOn() && pre::inPhase() && callees.size() > 1;
