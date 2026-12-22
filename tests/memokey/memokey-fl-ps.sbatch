@@ -28,7 +28,7 @@
 # Usage: sbatch --chdir=<m3-harness dir> --export=ALL,HASH=<hash>[,REPEATS=..][,FLAGS=..] memokey-ps.sbatch <list> <run>
 set -u
 list=$1; run=$PWD/runs/$2; reps=${REPEATS:-"1 2 3"}; first=${reps%% *}; flags=(${FLAGS:-off i011})
-bin=$PWD/ae-${HASH:?HASH unset}; [ -x "$bin" ] || { echo "no binary $bin"; exit 2; }
+bin=$PWD/${BINPREFIX:-ae}-${HASH:?HASH unset}; [ -x "$bin" ] || { echo "no binary $bin"; exit 2; } # BINPREFIX=ae-tsan: the TSan build
 P=/mnt/scratch/PAG/yjw/projects/parallel-dep-20261207; extapi=$P/pre-inputs/extapi.bc
 mkdir -p "$run"; cp "$list" "$run/LIST"; cp "$0" "$run/SCRIPT" 2>/dev/null
 { hostname; nproc; lscpu | grep -E "Model name|^CPU\(s\)|Socket|Thread|L3|MHz"; free -g | head -2
