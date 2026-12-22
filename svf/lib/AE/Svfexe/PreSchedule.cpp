@@ -1455,6 +1455,7 @@ struct InFlight
 {
     const AbstractInterpretation::ExactProbe* probe; // the owner's probe; read only while listed (under mutex)
     std::vector<NodeID> context;                     // the owner's call string, its own call included
+    std::uint64_t act = 0;                           // the owner's activation id (0: activations not tracked)
     std::atomic<bool> done{false};
 };
 std::map<std::vector<NodeID>, std::vector<std::shared_ptr<InFlight>>> inflight; // under mutex
@@ -1687,9 +1688,16 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
                             running = record;
                             break;
                         }
-                if (running && running->context.size() < context.size() &&
-                        std::equal(running->context.begin(), running->context.end(), context.begin()))
-                    ++exact::flSkipAncestor; // the run is an ancestor of this one: waiting would wait for itself
+                // The run is an ancestor of this one when its activation is on this activation's stack (the probe
+                // runs after this activation's id is pushed). The call-string prefix test it replaces also took a
+                // sibling target of the same indirect call for an ancestor (tiny/ind_sib.c, barcode b8).
+                const bool ancestor = running &&
+                                      (running->act && !act::stack.empty()
+                                       ? std::find(act::stack.begin(), act::stack.end(), running->act) != act::stack.end()
+                                       : running->context.size() < context.size() &&
+                                       std::equal(running->context.begin(), running->context.end(), context.begin()));
+                if (ancestor)
+                    ++exact::flSkipAncestor; // waiting would wait for itself
                 else if (running)
                     waitOn = running;
                 else
@@ -1697,6 +1705,7 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
                     auto record = std::make_shared<exact::InFlight>();
                     record->probe = &*probe;
                     record->context = std::move(context);
+                    record->act = act::stack.empty() ? 0 : act::stack.back();
                     exact::inflight[key].push_back(record);
                     auto hold = std::make_shared<exact::InFlightHold>();
                     hold->record = std::move(record);

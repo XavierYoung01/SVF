@@ -124,3 +124,29 @@ Predictions:
 - meta_s on the small programs is 0.003-0.09 s, and their routes_s is only 0.03-0.26 s, so item 4 matters only on
   e2fsck. Mac e2fsck (load 5-10): routes_s 5.59 -> 4.47 s, with the value-flow and content builds slower while the
   meta thread runs (1.30 -> 1.67 s and 2.41 -> 2.80 s).
+
+## Barcode b8 extra visits (written 23:22, before the reproducer runs)
+
+CSE memokey-sx-ps-b: only barcode, and only with indirect targets as tasks, shows `skip_ancestor` > 0 (5-13 per
+repeat), with misses 194 -> 198-201 (off), 327 -> 330-332 (i011), and visits 1.16-1.29x T1 at b8. Cause read from
+the code: the in-flight test calls a running run an ancestor when its call string is a prefix of the caller's.
+Sibling targets of one indirect call all have the indirect call's string, so a target W calling a sibling target
+H with H's input sees H as its ancestor and re-runs it. Fix: the in-flight record keeps the owner's activation id
+(already pushed when the probe runs); ancestor = that id is on the caller's activation stack.
+
+Predictions, tiny/ind_sib.c (targets H and W, W calls H with the same input), 20 stress runs per thread count:
+- ps14 (prefix test): some t2/t8 runs show skip_ancestor=1 and one more miss than t1; ledgers equal.
+- fixed binary: skip_ancestor=0 in every run, misses equal to t1 in every run; ledgers equal.
+- barcode b8 (Mac counts): skip_ancestor 0, misses 194 / 327, visits within 1.05x T1.
+
+### Outcome (Mac, ps14 = prefix test, ps15 = activation test)
+- ind_sib, 20 stress runs per thread count and flag: ps14 re-ran H in 79 of 80 runs (misses 3 against 2 at t1,
+  skip_ancestor=1); ps15 waited in all 80 (misses 2, skip_ancestor=0, wait_hits=1). Ledgers equal throughout.
+- Regress with every new flag on (key, wait, spare, indirect, routes thread): 1,548 ledgers byte-identical to m6sx
+  and to m6sxi011.
+- barcode b8, 5 runs per flag: misses 194 / 327 as at t1, skip_ancestor 0, ledgers equal. Visits 1.06-1.08x T1
+  (before: 1.16-1.29x), so the prediction "within 1.05x" missed. The rest comes with +67 hits and +62 body runs
+  (dags 905 against 828, of which 15 are the target lists) at the same misses: callers' loops run more passes.
+  Not traced; a guess is the parked stale-exit difference (a hit's stored exit can carry a few more top cells than
+  a fresh run's, so the order of hits and fresh runs can change a caller's loop passes without moving a row).
+- panel b8: misses 297 / 371 as at t1, skip_ancestor 0, visits 1.03-1.04x.
