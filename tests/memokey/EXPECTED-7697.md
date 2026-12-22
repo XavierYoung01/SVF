@@ -95,7 +95,7 @@ Predictions for CSE (key on + wait on; p = spare, x = indirect, b = both):
   threads still park; what changes is that their slots are used.
 - Ledgers identical across all arms.
 
-## Item 4: lifetime/size routes on a second thread (AE_ROUTES_META_THREAD=1; written 23:05, before any code)
+## Item 4: lifetime/size routes on a second thread (AE_ROUTES_META_THREAD=1; written 22:52, before any code)
 
 Plan: compute the loop exits first (they read only the WTO), then build the lifetime/size (meta) route graph on a
 second thread while the main thread builds memory SSA, the value-flow graph and the content routes; join before
@@ -115,3 +115,12 @@ Predictions:
   setup), so the join waits close to 0.
 - Small programs: routes_s falls by 20-35% (their meta share is not measured yet; guess 25-40%).
 - Phase time and visits unchanged (setup only).
+
+### Item 4 checks (Mac, ps14 = working tree after cb08b433; ledgers only, Mac times are hints)
+- Regress with AE_ROUTES_META_THREAD=1 on top of key, wait, spare and indirect: 1,548 ledgers byte-identical to
+  m6sx, and to m6sxi011 with AE_I011=1.
+- Five programs, flag off and AE_I011=1, at 1 and 8 threads: every ledger identical to the run without the flag.
+- prefill_s 0.000-0.003; join_wait_s 0.000 everywhere (the main thread is always the longer side, as predicted).
+- meta_s on the small programs is 0.003-0.09 s, and their routes_s is only 0.03-0.26 s, so item 4 matters only on
+  e2fsck. Mac e2fsck (load 5-10): routes_s 5.59 -> 4.47 s, with the value-flow and content builds slower while the
+  meta thread runs (1.30 -> 1.67 s and 2.41 -> 2.80 s).

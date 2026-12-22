@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <iterator>
+#include <thread>
 #include <optional>
 #include <set>
 #include <utility>
@@ -824,22 +825,65 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
     aetime::routesStart = aetime::Clock::now();
     // -ae-dep-order item 3 (D-072): frees, variable-size allocations and their reads become route events.
     DepLifetimeSizeRoutes = RelationalOptions::DepOrder();
-    SVFGBuilder builder(true);
-    builder.buildFullSVFG(preAnalysis->getPointerAnalysis());
     // AE_ROUTES_SPLIT (print-only, Boss #7644/#7670): where route setup spends its time.
     const bool routesSplit = std::getenv("AE_ROUTES_SPLIT") != nullptr;
     const auto splitAt = [] { return aetime::Clock::now(); };
-    const auto afterSvfg = splitAt();
+    // AE_ROUTES_META_THREAD=1 (Boss #7697 item 4): the lifetime/size route graph reads only points-to, the call
+    // graph and the ICFG, so it is built on a second thread while this one builds memory SSA, the value-flow graph
+    // and the content routes. Same inputs, same graph: only the setup time changes.
+    static const bool metaThread = []
+    {
+        const char* value = std::getenv("AE_ROUTES_META_THREAD");
+        return value && value[0] == '1';
+    }();
+    const bool metaAside = metaThread && RelationalOptions::DepOrder();
+    std::thread metaWorker;
+    double prefillSeconds = 0, metaSeconds = 0, joinWaitSeconds = 0;
     Set<const ICFGNode*> loopExits;
-    if (SparseRoutesOption())
-        for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+    const auto collectExits = [&]
+    {
+        if (SparseRoutesOption())
+            for (const auto& [fun, wto] : preAnalysis->getFuncToWTO())
+            {
+                (void)fun;
+                for (const ICFGWTOComp* component : wto->getWTOComponents())
+                    collectLoopExits(component, loopExits);
+            }
+    };
+    if (metaAside)
+    {
+        // The loop exits read only the WTO, so they can come first.
+        collectExits();
+        // getPts inserts a missing key (ptsMap[var]); touch every SVFIR node once here, so that afterwards both
+        // threads only find existing keys. AE_ROUTES_META_PREFILL=0 skips it (the TSan control).
+        static const bool prefill = []
         {
-            (void)fun;
-            for (const ICFGWTOComp* component : wto->getWTOComponents())
-                collectLoopExits(component, loopExits);
+            const char* value = std::getenv("AE_ROUTES_META_PREFILL");
+            return !value || value[0] != '0';
+        }();
+        const auto prefillStart = splitAt();
+        if (prefill)
+        {
+            auto* pta = preAnalysis->getPointerAnalysis();
+            for (auto it = svfir->begin(); it != svfir->end(); ++it)
+                (void)pta->getPts(it->first);
         }
+        prefillSeconds = aetime::since(prefillStart, splitAt());
+        metaWorker = std::thread([this, &loopExits, &metaSeconds]
+        {
+            const auto start = aetime::Clock::now();
+            metaRoutes_ = std::make_unique<SparseObjGraph>(MetaRoutes{}, *icfg, *preAnalysis->getPointerAnalysis(),
+                          *svfir, SparseRoutesOption(), loopExits);
+            metaSeconds = aetime::since(start, aetime::Clock::now());
+        });
+    }
+    SVFGBuilder builder(true);
+    builder.buildFullSVFG(preAnalysis->getPointerAnalysis());
+    const auto afterSvfg = splitAt();
+    if (!metaAside)
+        collectExits();
     const auto afterExits = splitAt();
-    if (RelationalOptions::DepOrder())
+    if (RelationalOptions::DepOrder() && !metaAside)
         metaRoutes_ = std::make_unique<SparseObjGraph>(MetaRoutes{}, *icfg, *preAnalysis->getPointerAnalysis(),
                       *svfir, SparseRoutesOption(), loopExits);
     const auto afterMeta = splitAt();
@@ -883,10 +927,20 @@ FullSparseAbstractInterpretation::FullSparseAbstractInterpretation()
             return true;
         };
     }
+    // The meta thread reads loopExits, so the content graph takes a copy while it runs.
     objRoutes_ = std::make_unique<SparseObjGraph>(
                      *builder.getSVFG(), *icfg, *preAnalysis->getPointerAnalysis(),
-                     *svfir, SparseRoutesOption(), std::move(loopExits));
+                     *svfir, SparseRoutesOption(),
+                     metaAside ? Set<const ICFGNode*>(loopExits) : std::move(loopExits));
     DepCallPass = nullptr;
+    if (metaWorker.joinable())
+    {
+        const auto joinStart = splitAt();
+        metaWorker.join();
+        joinWaitSeconds = aetime::since(joinStart, splitAt());
+        std::fprintf(stderr, "AE_ROUTES_META_THREAD prefill_s=%.3f meta_s=%.3f join_wait_s=%.3f\n", prefillSeconds,
+                     metaSeconds, joinWaitSeconds);
+    }
     const auto afterObj = splitAt();
     // D-076 (Reviewer #6901 R3): a capped call's havoc lands at its return site, so no base it may write or free may
     // pass that call on an option-2 route. Checked for every D-076 call.
