@@ -94,3 +94,24 @@ Predictions for CSE (key on + wait on; p = spare, x = indirect, b = both):
 - running_avg at T8 rises by 1-3 threads with p; parked shares (own-DAG, in-flight) about unchanged, because
   threads still park; what changes is that their slots are used.
 - Ledgers identical across all arms.
+
+## Item 4: lifetime/size routes on a second thread (AE_ROUTES_META_THREAD=1; written 23:05, before any code)
+
+Plan: compute the loop exits first (they read only the WTO), then build the lifetime/size (meta) route graph on a
+second thread while the main thread builds memory SSA, the value-flow graph and the content routes; join before
+the D-076 check. The meta graph reads points-to, the call graph and its SCCs, ICFG statements and edges. All are
+plain lookups except `getPts`, which does `ptsMap[var]` and inserts a key on a miss (both the persistent and the
+mutable points-to tables). So before the thread starts, the main thread touches `getPts` once for every SVFIR
+node (`prefill`); after that both threads only find existing keys. The value-flow build appends value-flow nodes
+to ICFG nodes, a field the meta graph never reads. `DepCallPass` is set while the meta thread runs; the meta graph
+tests `!meta` before reading it.
+
+Predictions:
+- Ledgers identical to the flag off in every regress mode and on all five programs, flag off and AE_I011=1.
+- TSan (CSE, four small programs and e2fsck): no report with prefill. With prefill off (control,
+  AE_ROUTES_META_PREFILL=0) TSan reports the `ptsMap` insert race, unless every key happens to exist already.
+- e2fsck routes_s on CSE 10.2 -> 6.6-7.6 s (meta graph 36% of setup on the Mac; contention for memory costs a
+  few percent; prefill under 0.2 s). The main thread is the longer side (value-flow + content routes, 64% of
+  setup), so the join waits close to 0.
+- Small programs: routes_s falls by 20-35% (their meta share is not measured yet; guess 25-40%).
+- Phase time and visits unchanged (setup only).
