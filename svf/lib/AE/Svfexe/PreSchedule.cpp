@@ -1422,6 +1422,7 @@ struct Entry
 {
     AbstractInterpretation::ExactProbe probe; // key and entry input of the stored run
     std::vector<void*> exit;                  // copies of the exit's tables (owned)
+    std::vector<NodeID> context;              // the stored run's call string (AE_MEMO_INPUT_KEY: counts only)
     Entry(AbstractInterpretation::ExactProbe&& stored, std::vector<void*>&& slots)
         : probe(std::move(stored)), exit(std::move(slots)) {}
     Entry(const Entry&) = delete;
@@ -1433,12 +1434,38 @@ struct Entry
 };
 std::mutex mutex;
 std::map<std::vector<NodeID>, std::shared_ptr<Entry>> memo;
+/// D-086 (owner, Boss #7598), AE_MEMO_INPUT_KEY=1: the key drops the call string. It is the callee unit, plus the
+/// activation's depth when k is finite (calls below depth k are capped, so the same input at two depths can give
+/// two exits: 21 e2fsck runs in PS #7578). Every stored input of a key is kept; a probe hits any identical one.
+std::map<std::vector<NodeID>, std::vector<std::shared_ptr<Entry>>> inputMemo;
 std::atomic<std::uint64_t> hits{0}, misses{0}, stored{0}, unreachable{0}, exitSlots{0}, noExit{0};
+std::atomic<std::uint64_t> crossHits{0}; // AE_MEMO_INPUT_KEY: hits whose stored run had another call string
 std::atomic<std::uint64_t> checked{0}, checkDiffs{0}; // AE_EXACT_MEMO_CHECK: hits re-run and compared
 std::atomic<std::uint64_t> checkDiffTable[8];           // per table (0 trace, 1 defined, 2 memo-contexts, 3 support)
+std::atomic<std::uint64_t> checkContextOnly{0}; // input key: only the exit's memo-contexts slot (the call string) differs
 bool checkMode()
 {
     static const bool on = std::getenv("AE_EXACT_MEMO_CHECK") != nullptr;
+    return on;
+}
+bool inputKey()
+{
+    static const bool on = []
+    {
+        const char* value = std::getenv("AE_MEMO_INPUT_KEY");
+        return value && std::string(value) != "0";
+    }();
+    return on;
+}
+/// AE_MEMO_INPUT_KEY=nodepth leaves the depth out under a finite k. Unsound (tests/memokey/tiny/depth.c turns a
+/// May into Safe with it); it exists only to show that the depth case bites.
+bool inputKeyNoDepth()
+{
+    static const bool on = []
+    {
+        const char* value = std::getenv("AE_MEMO_INPUT_KEY");
+        return value && std::string(value) == "nodepth";
+    }();
     return on;
 }
 } // namespace exact
@@ -1536,19 +1563,45 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
     for (const auto& detector : detectors)
         if (const auto* overflow = SVFUtil::dyn_cast<BufOverflowDetector>(detector.get()))
             input->gepOffsetRevision = overflow->gepOffsetRevision();
-    std::vector<NodeID> key = ovl::contextIds(callContext());
-    key.push_back(static_cast<NodeID>(frame->fun));
-    std::shared_ptr<exact::Entry> found;
+    const auto same = [&](const exact::Entry& entry)
     {
+        return entry.probe.formals == formals && ComponentInputEqual()(entry.probe.input, *input);
+    };
+    std::vector<NodeID> key;
+    std::shared_ptr<exact::Entry> found;
+    if (exact::inputKey())
+    {
+        // D-086: the callee unit and, with a finite k, the depth (handleFunction has pushed this activation's call,
+        // so callContext().size() is the depth capCall compares with k).
+        key.push_back(static_cast<NodeID>(frame->fun));
+        if (capOn() && !exact::inputKeyNoDepth())
+            key.push_back(static_cast<NodeID>(callContext().size()));
+        std::lock_guard<std::mutex> guard(exact::mutex);
+        const auto it = exact::inputMemo.find(key);
+        if (it != exact::inputMemo.end())
+            for (const auto& entry : it->second)
+                if (same(*entry))
+                {
+                    found = entry;
+                    break;
+                }
+    }
+    else
+    {
+        key = ovl::contextIds(callContext());
+        key.push_back(static_cast<NodeID>(frame->fun));
         std::lock_guard<std::mutex> guard(exact::mutex);
         const auto it = exact::memo.find(key);
-        if (it != exact::memo.end())
+        if (it != exact::memo.end() && same(*it->second))
             found = it->second;
     }
-    if (found && found->probe.formals == formals && ComponentInputEqual()(found->probe.input, *input))
+    if (found)
     {
         // Hit: the callee's run is a function of this input, its call string and the generation; put its exit back
         // as written by this activation (return sites read it through the call's record) and run nothing inside.
+        // Under AE_MEMO_INPUT_KEY the call string is not needed (D-086): nothing in the body reads it except the
+        // depth cap (in the key) and the memo-contexts table, which only non-overlay heads read (componentCovered);
+        // a callee exit is an overlay node, so its memo-contexts slot keeps the stored run's call string unread.
         if (exact::checkMode())
         {
             // Check mode: run the body anyway and compare its exit with the stored one when it is stored.
@@ -1561,6 +1614,8 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
         if (!act::stack.empty())
             frame->producer[exitLocal] = act::stack.back();
         ++exact::hits;
+        if (exact::inputKey() && found->context != ovl::contextIds(callContext()))
+            ++exact::crossHits;
         return true;
     }
     ++exact::misses;
@@ -1572,25 +1627,41 @@ void AbstractInterpretation::exactMemoStore(const ICFGNode* entry, void* framePt
 {
     auto* frame = static_cast<ovl::Frame*>(framePtr);
     auto stored = std::make_shared<exact::Entry>(std::move(probe), ovl::saveSlots(frame, ovl::exitLocal[frame->fun]));
+    stored->context = ovl::contextIds(callContext());
     for (void* slot : stored->exit)
         exact::exitSlots += slot != nullptr;
-    if (stored->probe.checkAgainst)
+    const bool rerun = stored->probe.checkAgainst != nullptr;
+    if (rerun)
     {
         const auto* before = static_cast<const exact::Entry*>(stored->probe.checkAgainst.get());
-        const std::uint32_t bits = ovl::differingSlots(before->exit, stored->exit);
+        std::uint32_t bits = ovl::differingSlots(before->exit, stored->exit);
+        // Input key: a stored run from another call string wrote that call string into the exit's memo-contexts
+        // slot (table 2), which no overlay node reads; count it apart from real differences.
+        if (exact::inputKey() && before->context != stored->context && (bits & 4u))
+        {
+            bits &= ~4u;
+            ++exact::checkContextOnly;
+        }
         for (int table = 0; table < 8; ++table)
             if (bits >> table & 1u)
             {
                 ++exact::checkDiffTable[table];
                 if (exact::checkDiffs++ < 10)
                     std::fprintf(stderr, "AE_EXACT_MEMO_CHECK diff fun=%s table=%d depth=%zu stored=%s rerun=%s\n",
-                                 entry->getFun()->getName().c_str(), table, stored->probe.key.size() - 1,
+                                 entry->getFun()->getName().c_str(), table, stored->context.size(),
                                  before->exit[table] ? "set" : "empty", stored->exit[table] ? "set" : "empty");
             }
         stored->probe.checkAgainst.reset();
     }
     std::lock_guard<std::mutex> guard(exact::mutex);
-    exact::memo.insert_or_assign(stored->probe.key, stored);
+    if (exact::inputKey())
+    {
+        // A check-mode rerun keeps the first stored run (its input is already there).
+        if (!rerun)
+            exact::inputMemo[stored->probe.key].push_back(stored);
+    }
+    else
+        exact::memo.insert_or_assign(stored->probe.key, stored);
     ++exact::stored;
 }
 
@@ -1611,6 +1682,19 @@ void AbstractInterpretation::ovlReport()
             std::fprintf(stderr, "AE_EXACT_MEMO_CHECK by_table trace=%llu defined=%llu memo_contexts=%llu support=%llu\n",
                          (unsigned long long)exact::checkDiffTable[0].load(), (unsigned long long)exact::checkDiffTable[1].load(),
                          (unsigned long long)exact::checkDiffTable[2].load(), (unsigned long long)exact::checkDiffTable[3].load());
+        if (exact::inputKey())
+        {
+            std::size_t inputs = 0, widest = 0;
+            for (const auto& [key, entries] : exact::inputMemo)
+            {
+                inputs += entries.size();
+                widest = std::max(widest, entries.size());
+            }
+            std::fprintf(stderr, "AE_MEMO_INPUT_KEY depth_in_key=%d keys=%zu inputs=%zu widest=%zu cross_hits=%llu "
+                         "check_context_only=%llu\n", capOn() && !exact::inputKeyNoDepth() ? 1 : 0,
+                         exact::inputMemo.size(), inputs, widest,
+                         (unsigned long long)exact::crossHits.load(), (unsigned long long)exact::checkContextOnly.load());
+        }
     }
     if (!ovl::on)
         return;
