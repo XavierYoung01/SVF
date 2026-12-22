@@ -185,3 +185,18 @@ stale-exit difference and not order-dependent side tables. It comes from running
 same time; the growth is again inside the encoders and their helpers (width_of_partial, Barcode_a_or_b).
 Not traced further (time box). A guess to check: shared tables that grow during a loop (the global GEP-offset
 table; growths=6 at t1 and b8 alike, but at b8 a sibling's loop can be mid-pass when one grows, and re-runs).
+
+## Boss #7735 item 1: why the spare worker slows panel (written 00:05, before the CSE probe)
+
+CSE 102407: panel at T8, flag off, spare on against off: same visits, phase 0.312 -> 0.326 s, user 0.75 -> 0.94 s,
+sys 0.13 -> 0.25 s, parks 525 -> 1147, in-flight waits 33 -> 69, steals 2093 -> 4251, 18 spares started. Mac hint
+(ps17, AE_PRE_LOCKPROF): waits for the queue mutex 619 -> 2601, blocked 0.004 -> 0.066 thread-seconds; memo mutex
+and thread starts small. Probe: panel and udlfb (where the spare helps), k1 k8 p8 and the same with AE_PRE_LOCKPROF
+(kl8, pl8), five repeats, both flags.
+Predictions:
+- panel: queue-mutex blocked time with the spare is many times that without (5-20x) and of the order of the
+  slowdown summed over threads; memo mutex and thread starts stay under 10% of it. The extra sys time is the
+  futex traffic of those waits and of the parks.
+- udlfb: the same rise in queue waits, but its phase is longer (1.4-1.6 s at T8), so it is a smaller share and
+  the extra running threads still win.
+- The profile itself costs under 3% of phase (kl8 against k8).

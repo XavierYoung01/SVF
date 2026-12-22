@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <vector>
 
 namespace SVF
@@ -72,6 +73,10 @@ struct WaitResult
     double waited = 0;        // seconds from the call to done()
 };
 WaitResult waitFor(const std::function<bool()>& done);
+/// AE_PRE_LOCKPROF=1 (print-only, Boss #7735): locks `m` and, when it was held by another thread, counts the wait
+/// and its seconds under `kind` (0: the runtime's queue mutex, 1: the exact memo's mutex). Reacquisitions inside
+/// condition-variable waits are not counted.
+void profLock(std::mutex& m, int kind);
 /// After a condition some waitFor tests may have become true.
 void wake();
 

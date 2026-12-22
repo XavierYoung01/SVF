@@ -54,6 +54,7 @@ one() { # one <name> <rep> <flag> <arm>
   case $tag in *x*|*b*) envs+=(AE_PRE_INDIRECT=1) ;; esac
   case $tag in *p*|*b*) envs+=(AE_PRE_SPARE=1) ;; esac
   case $tag in r*) envs+=(AE_ROUTES_META_THREAD=1) ;; esac
+  case $tag in *l*) envs+=(AE_PRE_LOCKPROF=1) ;; esac
   envs+=("AE_PRE_THREADS=$th")
   local kf=(); [ "${kk[$name]}" != inf ] && kf=("-ae-context-depth=${kk[$name]}")
   local jobs; jobs=$(squeue -h -w "$(hostname -s)" -o '%u:%i:%C' | tr '\n' ' ')
@@ -80,6 +81,7 @@ for rep in $reps; do
       fl="$fl $(grep -o 'own_wait_slept_s=[0-9.]* own_wait_slept_others_ready_s=[0-9.]* own_wait_sleeps=[0-9]* own_wait_slept_others_queued_s=[0-9.]* worker_idle_s=[0-9.]*' "$out.err" | head -1)"
       fl="$fl $(grep -o 'peak_threads=[0-9]* peak_running=[0-9]* running_avg=[0-9.]* pool_wall_s=[0-9.]* spares=[0-9]* parks=[0-9]* slot_waits=[0-9]* slot_wait_s=[0-9.]*' "$out.err" | head -1)"
       fl="$fl $(grep -o 'AE_PRE_INDIRECT_RUNS calls=[0-9]*' "$out.err" | head -1 | sed 's/AE_PRE_INDIRECT_RUNS calls/indirect_calls/')"
+      fl="$fl $(grep -o 'queue_blocked=[0-9]* queue_blocked_s=[0-9.]* memo_blocked=[0-9]* memo_blocked_s=[0-9.]* spawn_s=[0-9.]*' "$out.err" | head -1)"
       fl="$fl $(grep -o ' routes_s=[0-9.]*' "$out.err" | head -1) $(grep -o 'prefill_s=[0-9.]* meta_s=[0-9.]* join_wait_s=[0-9.]*' "$out.err" | head -1)"
       echo "$name r$rep $f $a $(cat "$out.rc") $(tail -1 "$out.time") $ph ${st#AE_EXACT_MEMO } $nv $fl vs-k1=$(compare "$run/$name.r$rep.$f.k1.tsv" "$out.tsv")" >> "$run/summary.txt"
     done

@@ -1659,7 +1659,8 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
         std::shared_ptr<exact::InFlight> waitOn;
         if (!flActive || recursive)
         {
-            std::lock_guard<std::mutex> guard(exact::mutex);
+            pre::profLock(exact::mutex, 1);
+            std::lock_guard<std::mutex> guard(exact::mutex, std::adopt_lock);
             found = scanStored();
         }
         else
@@ -1667,7 +1668,8 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
             std::vector<NodeID> context = ovl::contextIds(callContext());
             // The probe is built before the scan so that the scan and this run's registration are one step.
             probe = ExactProbe{key, std::move(*input), std::move(formals)};
-            std::lock_guard<std::mutex> guard(exact::mutex);
+            pre::profLock(exact::mutex, 1);
+            std::lock_guard<std::mutex> guard(exact::mutex, std::adopt_lock);
             const auto it = exact::inputMemo.find(key);
             if (it != exact::inputMemo.end())
                 for (const auto& entry : it->second)
@@ -1726,7 +1728,8 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
             exact::flWaitedNs += static_cast<std::uint64_t>(waited.waited * 1e9);
             exact::flIdleWaits += waited.sleeps > 0;
             exact::flNestCapped += waited.nestCapped;
-            std::lock_guard<std::mutex> guard(exact::mutex);
+            pre::profLock(exact::mutex, 1);
+            std::lock_guard<std::mutex> guard(exact::mutex, std::adopt_lock);
             const auto it = exact::inputMemo.find(key);
             if (it != exact::inputMemo.end())
                 for (const auto& entry : it->second)
@@ -1760,7 +1763,8 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
     {
         key = ovl::contextIds(callContext());
         key.push_back(static_cast<NodeID>(frame->fun));
-        std::lock_guard<std::mutex> guard(exact::mutex);
+        pre::profLock(exact::mutex, 1);
+        std::lock_guard<std::mutex> guard(exact::mutex, std::adopt_lock);
         const auto it = exact::memo.find(key);
         if (it != exact::memo.end() && same(*it->second))
             found = it->second;
@@ -1853,7 +1857,8 @@ void AbstractInterpretation::exactMemoStore(const ICFGNode* entry, void* framePt
         std::vector<void*> slots = ovl::saveSlots(frame, ovl::exitLocal[frame->fun]);
         std::vector<NodeID> context = ovl::contextIds(callContext());
         {
-            std::lock_guard<std::mutex> guard(exact::mutex);
+            pre::profLock(exact::mutex, 1);
+            std::lock_guard<std::mutex> guard(exact::mutex, std::adopt_lock);
             exact::unlistLocked(record, hold->key);
             auto stored = std::make_shared<exact::Entry>(std::move(probe), std::move(slots));
             stored->context = std::move(context);
@@ -1904,7 +1909,8 @@ void AbstractInterpretation::exactMemoStore(const ICFGNode* entry, void* framePt
             }
         stored->probe.checkAgainst.reset();
     }
-    std::lock_guard<std::mutex> guard(exact::mutex);
+    pre::profLock(exact::mutex, 1);
+    std::lock_guard<std::mutex> guard(exact::mutex, std::adopt_lock);
     if (exact::inputKey())
     {
         // A check-mode rerun keeps the first stored run (its input is already there).

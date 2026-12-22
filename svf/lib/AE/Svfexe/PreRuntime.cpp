@@ -161,6 +161,20 @@ std::uint64_t nsSince(std::chrono::steady_clock::time_point start)
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
 }
 
+// AE_PRE_LOCKPROF=1 (print-only, Boss #7735): waits for the queue and memo mutexes, and thread starts.
+bool lockProfOn()
+{
+    static const bool on = [] {
+        const char* value = std::getenv("AE_PRE_LOCKPROF");
+        return value && value[0] == '1';
+    }();
+    return on;
+}
+namespace lockProf
+{
+std::atomic<std::uint64_t> blocked[2] = {{0}, {0}}, blockedNs[2] = {{0}, {0}}, spawnNs{0};
+}
+
 bool spareOn()
 {
     static const bool on = [] {
@@ -211,7 +225,11 @@ void spawnLocked(Runtime& r)
     r.spawned.store(index, std::memory_order_seq_cst);
     ++r.spares;
     ++r.idleWorkers; // counted as waiting for work until it runs, so one park starts one spare
+    const auto spawnStart = lockProfOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     r.workers.emplace_back(workerMain, index);
+    if (lockProfOn())
+        lockProf::spawnNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - spawnStart).count());
 }
 // The calling thread parks: its slot goes to a free worker or a new spare.
 void parkLocked(Runtime& r)
@@ -276,7 +294,8 @@ void push(GraphRun* graph, std::uint32_t index)
     {
         // The DAG is alive here: this item is one of its unfinished tasks, so
         // its waiter can't have returned.
-        std::lock_guard<std::mutex> lock(r.mutex);
+        profLock(r.mutex, 0);
+        std::lock_guard<std::mutex> lock(r.mutex, std::adopt_lock);
         r.ready.push_back(Item{graph, index});
         ++graph->queued;
         graph->cv.notify_one(); // the DAG's own waiter, if asleep
@@ -288,7 +307,8 @@ void push(GraphRun* graph, std::uint32_t index)
         return;
     }
     {
-        std::lock_guard<std::mutex> lock(r.mutex);
+        profLock(r.mutex, 0);
+        std::lock_guard<std::mutex> lock(r.mutex, std::adopt_lock);
         r.ready.push_back(Item{graph, index});
     }
     r.pushes.fetch_add(1, std::memory_order_relaxed);
@@ -327,7 +347,8 @@ std::minstd_rand& shuffleRandom()
 bool tryPop(Item& item)
 {
     Runtime& r = rt();
-    std::lock_guard<std::mutex> lock(r.mutex);
+    profLock(r.mutex, 0);
+    std::lock_guard<std::mutex> lock(r.mutex, std::adopt_lock);
     if (r.ready.empty())
         return false;
     if (shuffleSeed())
@@ -416,7 +437,8 @@ void execute(GraphRun* graph, std::uint32_t index)
         {
             if (graph->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
             {
-                std::lock_guard<std::mutex> lock(r.mutex);
+                profLock(r.mutex, 0);
+                std::lock_guard<std::mutex> lock(r.mutex, std::adopt_lock);
                 if (ownWait())
                 {
                     // The waiter returns only after seeing done under the
@@ -450,7 +472,8 @@ void workerMain(unsigned index)
     {
         Item item;
         {
-            std::unique_lock<std::mutex> lock(r.mutex);
+            profLock(r.mutex, 0);
+            std::unique_lock<std::mutex> lock(r.mutex, std::adopt_lock);
             if (!spare)
                 ++r.idleWorkers;
             spare = false;
@@ -477,7 +500,8 @@ void workerMain(unsigned index)
         execute(item.graph, item.index);
         if (countOn())
         {
-            std::lock_guard<std::mutex> lock(r.mutex);
+            profLock(r.mutex, 0);
+            std::lock_guard<std::mutex> lock(r.mutex, std::adopt_lock);
             addRunningLocked(r, -1);
             if (r.slotWaiters > 0)
                 r.slotCv.notify_one();
@@ -506,7 +530,8 @@ void beginPhase()
     r.flags.reset(new Runtime::Flag[r.flagCount]);
     tlsIndex = 0;
     {
-        std::lock_guard<std::mutex> lock(r.mutex);
+        profLock(r.mutex, 0);
+        std::lock_guard<std::mutex> lock(r.mutex, std::adopt_lock);
         r.running = 1; // the calling thread runs the root
         r.peakRunning = 1;
         r.phaseStart = r.runningSince = steadyNow();
@@ -527,7 +552,8 @@ void endPhase()
     releaseShared();
     std::vector<std::thread> workers;
     {
-        std::lock_guard<std::mutex> lock(r.mutex);
+        profLock(r.mutex, 0);
+        std::lock_guard<std::mutex> lock(r.mutex, std::adopt_lock);
         r.stop = true;
         r.cv.notify_all();
         r.slotCv.notify_all();
@@ -590,7 +616,8 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
     {
         Item item;
         {
-            std::unique_lock<std::mutex> lock(r.mutex);
+            profLock(r.mutex, 0);
+            std::unique_lock<std::mutex> lock(r.mutex, std::adopt_lock);
             if (!graph.done && graph.queued == 0)
             {
                 parkLocked(r);
@@ -635,7 +662,8 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
             execute(item.graph, item.index);
             continue;
         }
-        std::unique_lock<std::mutex> lock(r.mutex);
+        profLock(r.mutex, 0);
+        std::unique_lock<std::mutex> lock(r.mutex, std::adopt_lock);
         r.cv.wait(lock, [&] {
             return !r.ready.empty() || graph.remaining.load(std::memory_order_acquire) == 0;
         });
@@ -780,7 +808,8 @@ WaitResult waitFor(const std::function<bool()>& done)
         Item item;
         bool got = false;
         {
-            std::unique_lock<std::mutex> lock(r.mutex);
+            profLock(r.mutex, 0);
+            std::unique_lock<std::mutex> lock(r.mutex, std::adopt_lock);
             bool parked = false; // AE_PRE_SPARE: this wait gave up its running slot
             for (;;)
             {
@@ -829,7 +858,8 @@ WaitResult waitFor(const std::function<bool()>& done)
 void wake()
 {
     Runtime& r = rt();
-    std::lock_guard<std::mutex> lock(r.mutex);
+    profLock(r.mutex, 0);
+    std::lock_guard<std::mutex> lock(r.mutex, std::adopt_lock);
     if (r.waiters > 0)
         r.waitCv.notify_all();
 }
@@ -901,9 +931,29 @@ bool inExclusive()
     return tlsExclusive > 0;
 }
 
+void profLock(std::mutex& m, int kind)
+{
+    if (!lockProfOn() || m.try_lock())
+    {
+        if (!lockProfOn())
+            m.lock();
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    m.lock();
+    ++lockProf::blocked[kind];
+    lockProf::blockedNs[kind] += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - start).count());
+}
+
 void printStats()
 {
     Runtime& r = rt();
+    if (lockProfOn())
+        std::fprintf(stderr, "AE_PRE_LOCKPROF queue_blocked=%llu queue_blocked_s=%.4f memo_blocked=%llu memo_blocked_s=%.4f "
+                     "spawn_s=%.4f\n", (unsigned long long)lockProf::blocked[0].load(), lockProf::blockedNs[0].load() / 1e9,
+                     (unsigned long long)lockProf::blocked[1].load(), lockProf::blockedNs[1].load() / 1e9,
+                     lockProf::spawnNs.load() / 1e9);
     std::fprintf(stderr, "AE_PRE_STATS threads=%u tasks=%llu dags=%llu edges=%llu growths=%llu gate_skips=%llu steals=%llu pushes=%llu wait_own=%d\n",
                  r.threads, (unsigned long long)r.tasks.load(), (unsigned long long)r.dags.load(),
                  (unsigned long long)r.edges.load(), (unsigned long long)r.growths.load(),
