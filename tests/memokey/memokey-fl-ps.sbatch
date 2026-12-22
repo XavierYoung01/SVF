@@ -18,6 +18,8 @@
 #   k1 k2 k4 k8   input key on and the in-flight wait on (AE_MEMO_INPUT_KEY=1 AE_MEMO_INFLIGHT=1), AE_PRE_THREADS=n
 #   n8            input key on, wait off, 8 threads (this morning's k8)
 #   o1            input key off (trunk's call-string key), one thread (this morning's engine)
+#   s1            key on, one thread, AE_PRE_SPAN=1 AE_PRE_LOOPSPAN=1 (Boss #7670; repeat 1 only, a diagnostic)
+# ARMS (default "k1 k2 k4 k8 n8 o1") are rotated per repeat; EXTRA (default "s1") runs once, in the first repeat.
 # Every ledger is compared by key (kind, id, site, outcome) with k1 of the same flag and repeat, and k1 with repeat 1's.
 # Usage: sbatch --chdir=<m3-harness dir> --export=ALL,HASH=<hash>[,REPEATS=..][,FLAGS=..] memokey-ps.sbatch <list> <run>
 set -u
@@ -40,8 +42,8 @@ echo "env ${base_env[*]} [AE_I011=1] [AE_MEMO_INPUT_KEY=1 [AE_MEMO_INFLIGHT=1]] 
 one() { # one <name> <rep> <flag> <arm>
   local name=$1 rep=$2 f=$3 a=$4 out=$run/$1.r$2.$3.$4 envs=("${base_env[@]}")
   [ "$f" = i011 ] && envs+=(AE_I011=1)
-  case $a in k*|n*) envs+=(AE_MEMO_INPUT_KEY=1) ;; esac
-  case $a in k*) envs+=(AE_MEMO_INFLIGHT=1) ;; esac
+  case $a in k*|n*|s*) envs+=(AE_MEMO_INPUT_KEY=1) ;; esac
+  case $a in k*) envs+=(AE_MEMO_INFLIGHT=1) ;; s*) envs+=(AE_PRE_SPAN=1 AE_PRE_LOOPSPAN=1) ;; esac
   envs+=("AE_PRE_THREADS=${a:1}")
   local kf=(); [ "${kk[$name]}" != inf ] && kf=("-ae-context-depth=${kk[$name]}")
   local jobs; jobs=$(squeue -h -w "$(hostname -s)" -o '%u:%i:%C' | tr '\n' ' ')
@@ -54,15 +56,17 @@ one() { # one <name> <rep> <flag> <arm>
 key() { awk -F'\t' 'NR>1{print $3"\t"$5"\t"$6"\t"$4}' "$1" | sort; }
 compare() { [ -s "$1" ] && [ -s "$2" ] || { echo missing; return; }
   local n; n=$(diff <(key "$1") <(key "$2") | grep -c '^[<>]'); [ "$n" = 0 ] && echo equal || echo "DIFFER($n)"; }
-arms=(k1 k2 k4 k8 n8 o1)
+arms=(${ARMS:-k1 k2 k4 k8 n8 o1}); extra=(${EXTRA-s1})
 for rep in $reps; do
   s=$(( (rep - 1) * 2 % ${#arms[@]} )); order=("${arms[@]:$s}" "${arms[@]:0:$s}")
   for name in "${names[@]}"; do for f in "${flags[@]}"; do
     for a in "${order[@]}"; do one "$name" "$rep" "$f" "$a"; done
-    for a in "${arms[@]}"; do out=$run/$name.r$rep.$f.$a
+    [ "$rep" = "$first" ] && for a in ${extra[@]+"${extra[@]}"}; do one "$name" "$rep" "$f" "$a"; done
+    for a in "${arms[@]}" $([ "$rep" = "$first" ] && echo ${extra[@]+"${extra[@]}"}); do out=$run/$name.r$rep.$f.$a
       ph=$(grep -o 'phase_s=[0-9.]*' "$out.err" | head -1); st=$(grep -o 'AE_EXACT_MEMO hits=[0-9]* misses=[0-9]*' "$out.err" | head -1)
       nv=$(grep -o 'node_visits=[0-9]*' "$out.err" | head -1)
       fl=$(grep -o 'waits=[0-9]* wait_hits=[0-9]* wait_no_entry=[0-9]* helped_tasks=[0-9]* idle_waits=[0-9]*' "$out.err" | head -1)
+      fl="$fl $(grep -o 'slept_s=[0-9.]* waited_s=[0-9.]*' "$out.err" | head -1)"
       echo "$name r$rep $f $a $(cat "$out.rc") $(tail -1 "$out.time") $ph ${st#AE_EXACT_MEMO } $nv $fl vs-k1=$(compare "$run/$name.r$rep.$f.k1.tsv" "$out.tsv")" >> "$run/summary.txt"
     done
     [ "$rep" != "$first" ] && echo "$name r$rep $f k1 vs-r$first=$(compare "$run/$name.r$first.$f.k1.tsv" "$run/$name.r$rep.$f.k1.tsv")" >> "$run/summary.txt"
