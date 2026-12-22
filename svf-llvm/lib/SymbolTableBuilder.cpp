@@ -923,7 +923,10 @@ void SymbolTableBuilder::initTypeInfo(ObjTypeInfo* typeinfo, const Value* val,
     // If ByteSize == 0, this typeinfo has 1) zero byte 2) non-const byte size
     // If ByteSize>MaxFieldLimit, set MaxFieldLimit to the byteSize;
     const auto* global = SVFUtil::dyn_cast<llvm::GlobalVariable>(val);
-    if (!global || !global->getMetadata("svf.libc.ctype.table"))
+    // I-011 hole B (PS #7497/#7499): the clamp to -field-limit made every object's byte size 0 at the paper's flags,
+    // so no static object had a known size and every bounds check on one was May. AE_I011=1 keeps the true size.
+    static const bool keepSize = [] { const char* e = std::getenv("AE_I011"); return e && std::string(e) == "1"; }();
+    if ((!global || !global->getMetadata("svf.libc.ctype.table")) && !keepSize)
         byteSize = std::min(byteSize, Options::MaxFieldLimit());
     typeinfo->setByteSizeOfObj(byteSize);
 }

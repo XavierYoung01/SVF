@@ -376,7 +376,9 @@ SVF::Interval AbstractInterpretation::getGepByteOffset(const GepStmt* gep, bool 
 {
     const ICFGNode* node = gep->getICFGNode();
     const bool unclamped = RelationalOptions::UnclampedDetectorOffsets();
-    if (gep->isConstantOffset())
+    // I-011 hole B (C4): accumulateConstantByteOffset() clamps to -field-limit (0 at the paper's flags), so p[8] was
+    // checked at byte 0. With AE_I011=1 a constant GEP takes the loop below, which keeps the exact byte offset.
+    if (gep->isConstantOffset() && !(i011::on() && unclamped))
         return SVF::Interval::singleton(SVF::Rational(
                                             static_cast<s64_t>(gep->accumulateConstantByteOffset())));
 

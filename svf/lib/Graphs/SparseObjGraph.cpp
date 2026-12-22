@@ -53,10 +53,17 @@ bool SVF::isFreeModelCall(const CallICFGNode* call, PointerAnalysis& pta)
 {
     if (call->arg_size() < 1)
         return false;
+    // I-011 hole A: with AE_I011=1, realloc frees its first argument too (AbsExtAPI), so its targets need the free's
+    // lifetime routes (with true object sizes a constant-size block is otherwise in no lifetime route).
+    static const bool model = [] { const char* e = std::getenv("AE_I011"); return e && std::string(e) == "1"; }();
     const auto isFree = [](const FunObjVar* fun)
     {
         const auto& names = freeModelFunctions();
-        return fun && std::find(names.begin(), names.end(), fun->getName()) != names.end();
+        if (!fun)
+            return false;
+        if (model && (fun->getName() == "realloc" || fun->getName() == "reallocf" || fun->getName() == "reallocarray"))
+            return true;
+        return std::find(names.begin(), names.end(), fun->getName()) != names.end();
     };
     if (isFree(call->getCalledFunction()))
         return true;

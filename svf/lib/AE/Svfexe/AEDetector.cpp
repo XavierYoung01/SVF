@@ -237,7 +237,9 @@ void BufOverflowDetector::detect(const ICFGNode* node)
                                         << " obj=" << objId << " base=" << svfir->getBaseObject(objId)->getId()
                                         << " basename=" << svfir->getBaseObject(objId)->getName()
                                         << " allocnode=" << (allocation ? static_cast<long>(allocation->getICFGNode()->getId()) : -1L)
-                                        << " size=[" << lower << "," << size << "] off=" << accessOffset.toString() << '\n';
+                                        << " size=[" << lower << "," << size << "] off=" << accessOffset.toString()
+                                        << " gepOff=" << gepOffset.toString() << " const=" << gep->isConstantOffset()
+                                        << " pairs=" << gep->getOffsetVarAndGepTypePairVec().size() << '\n';
                     if (std::getenv("AE_RELATIONAL_SIZE_DEBUG") && upperAtLeast(accessOffset, lower))
                         SVFUtil::errs() << "AE_SIZE_CAND gep=" << gep->getEdgeID() << " node=" << node->getId()
                                         << " alloc=" << (allocation ? 1 : 0) << " base=" << SVFUtil::isa<BaseObjVar>(object)
