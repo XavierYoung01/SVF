@@ -1456,8 +1456,9 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     if (i011::on() && externalGlobalObject(*var))
     {
         AddressSet valid = anyOrNull();
-        for (Location location : contents.locations())
-            valid.insert(location);
+        if (!contents.hasUnknownObject())
+            for (Location location : contents.locations())
+                valid.insert(location);
         return valid;
     }
     if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() && reachable &&
@@ -1759,6 +1760,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         for (SVF::Location location : pointees.locations())
             valid.insert(location);
         none = valid.isBottom();
+        valid.setOffsetFrom(pointees);
         return valid;
     };
     bool noValidTarget = false;
