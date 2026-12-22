@@ -40,6 +40,8 @@
 #include <utility>
 
 #include <algorithm>
+#include <cstdlib>
+#include <string>
 #include <cstdint>
 #include <vector>
 
@@ -443,6 +445,32 @@ void Andersen::initialize()
 
     /// Initialize worklist
     processAllAddr();
+
+    // I-011 (AE_I011=1, Boss #7537 item 2, E6): an int->ptr value is `any`: a valid pointer to any exposed object.
+    // Give each INTTOPTR result every data base object, so MemSSA's defs/uses (and the sparse routes built from them)
+    // of a store or load through it cover every object (Theorem 3 D1). Function objects are not included (claim
+    // boundary: a call through an int->ptr value is not modelled).
+    static const bool i011 = [] { const char* e = std::getenv("AE_I011"); return e && std::string(e) == "1"; }();
+    if (i011)
+    {
+        std::vector<NodeID> exposed;
+        for (auto it = pag->begin(), eit = pag->end(); it != eit; ++it)
+            if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(it->second))
+                if (!base->isFunction() && !pag->isNullOrBlkObj(base->getId()))
+                    exposed.push_back(base->getId());
+        for (const SVFStmt* stmt : pag->getSVFStmtSet(SVFStmt::Copy))
+        {
+            const auto* copy = SVFUtil::cast<CopyStmt>(stmt);
+            if (copy->getCopyKind() != CopyStmt::INTTOPTR)
+                continue;
+            const NodeID dst = sccRepNode(copy->getLHSVarID());
+            bool changed = false;
+            for (NodeID obj : exposed)
+                changed |= addPts(dst, obj);
+            if (changed)
+                pushIntoWorklist(dst);
+        }
+    }
 }
 
 /*!
