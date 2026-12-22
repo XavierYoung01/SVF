@@ -76,6 +76,29 @@ NodeBS SVF::depPtsBases(const PAG& pag, PointerAnalysis& pta, NodeID var)
     return bases;
 }
 
+namespace
+{
+/// I-011 hole A (AE_I011=1): what a free-model call may free. A free of a pointer whose Andersen set is empty, holds
+/// the black hole, or holds an unmodelled external's result (dummy object) may free any heap block (AbsExtAPI
+/// freeAnyHeap); otherwise the bases it may point to.
+NodeBS freeBases(const PAG& pag, PointerAnalysis& pta, const CallICFGNode* call)
+{
+    static const bool model = [] { const char* e = std::getenv("AE_I011"); return e && std::string(e) == "1"; }();
+    const NodeID var = call->getArgument(0)->getId();
+    const PointsTo& pts = pta.getPts(var);
+    PAG& ir = const_cast<PAG&>(pag);
+    if (!model || !(pts.empty() || pta.containBlackHoleNode(pts) ||
+                    std::any_of(pts.begin(), pts.end(), [&](NodeID id) { return SVFUtil::isa<DummyObjVar>(ir.getGNode(id)); })))
+        return depPtsBases(pag, pta, var);
+    NodeBS bases;
+    for (auto it = ir.begin(); it != ir.end(); ++it)
+        if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(it->second))
+            if (pta.isHeapMemObj(base->getId()) && !pag.isNullOrBlkObj(base->getId()))
+                bases.set(base->getId());
+    return bases;
+}
+} // namespace
+
 NodeBS SVF::depLifetimeSizeBases(const PAG& pag, PointerAnalysis& pta)
 {
     NodeBS bases;
@@ -90,7 +113,7 @@ NodeBS SVF::depLifetimeSizeBases(const PAG& pag, PointerAnalysis& pta)
     // F: what a free-model call may free.
     for (const CallICFGNode* call : ir.getCallSiteSet())
         if (isFreeModelCall(call, pta))
-            bases |= depPtsBases(pag, pta, call->getArgument(0)->getId());
+            bases |= freeBases(pag, pta, call);
     return bases;
 }
 
@@ -307,7 +330,7 @@ SparseObjGraph::SparseObjGraph(MetaRoutes, ICFG& graph, PointerAnalysis& pointer
         if (!call)
             continue;
         if (isFreeModelCall(call, pta))
-            note(call, depPtsBases(pag, pta, call->getArgument(0)->getId()), &depRouteCounts.e1, true, true);
+            note(call, freeBases(pag, pta, call), &depRouteCounts.e1, true, true);
         bool external = false;
         for (const FunObjVar* callee : callees(call))
             external |= SVFUtil::isExtCall(callee);

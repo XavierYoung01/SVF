@@ -402,9 +402,23 @@ void AbsExtAPI::initExtFunMap()
         const SVF::AddressSet ptrVal =
             ae->getAddressSet(callNode->getArgument(0), callNode);
         if (ptrVal.hasUnknownObject())
-            return;
-        for (SVF::Location location : ptrVal)
         {
+            // I-011 hole A (regress free_unknown): `any` may be any live heap block, so every heap base the argument
+            // may point to (Andersen) may be freed; with a black hole in that set, every heap base. Before, nothing.
+            if (i011::on())
+                freeAnyHeap(callNode, callNode->getArgument(0));
+            return;
+        }
+        for (SVF::Location location : ptrVal.locations())
+        {
+            // I-011 hole A: an unmodelled external's pointer result (SVF's dummy object) may be any valid pointer, so
+            // freeing it may free any heap block.
+            const ObjVar* object = location.isNull() ? nullptr : ae->objectAt(location);
+            if (i011::on() && object && SVFUtil::isa<DummyObjVar>(object))
+            {
+                freeAnyHeap(callNode, nullptr);
+                continue;
+            }
             if (!location.isNull())
                 ae->markFreedMemory(location, callNode);
         }
@@ -415,6 +429,11 @@ void AbsExtAPI::initExtFunMap()
     {
         func_map[name] = sse_free;
     }
+    // I-011 hole A (regress realloc_frees): realloc(p, n) ends p's block whether or not it moves it (C11 7.22.3.5: the
+    // old object is deallocated), so p's targets are freed as free(p) frees them. Its result is the new heap object.
+    if (i011::on())
+        for (const char* name : {"realloc", "reallocf", "reallocarray"})
+            func_map[name] = sse_free;
 };
 
 void AbsExtAPI::collectCheckPoint()
@@ -595,6 +614,34 @@ AbsExtAPI::ExtAPIType AbsExtAPI::classifyMemoryTransfer(const FunObjVar* fun)
             extType = STRCAT;
     }
     return extType;
+}
+
+void AbsExtAPI::freeAnyHeap(const CallICFGNode* call, const SVFVar* argument)
+{
+    auto* pta = ae->preAnalysis->getPointerAnalysis();
+    static const PointsTo none;
+    const PointsTo& pts = argument ? pta->getPts(argument->getId()) : none;
+    const bool everyHeap = pts.empty() || pta->containBlackHoleNode(pts) ||
+                           std::any_of(pts.begin(), pts.end(), [&](NodeID id)
+    {
+        return SVFUtil::isa<DummyObjVar>(svfir->getGNode(id));
+    });
+    NodeBS bases;
+    if (everyHeap)
+    {
+        for (auto it = svfir->begin(); it != svfir->end(); ++it)
+            if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(it->second))
+                if (pta->isHeapMemObj(base->getId()) && !svfir->isNullOrBlkObj(base->getId()))
+                    bases.set(base->getId());
+    }
+    else
+        for (NodeID id : pts)
+            if (!svfir->isNullOrBlkObj(id) && pta->isHeapMemObj(id))
+                bases.set(svfir->getBaseObject(id)->getId());
+    // A null argument (no points-to) to freeAnyHeap means "the call may free any heap block".
+    for (NodeID id : bases)
+        if (const auto* base = svfir->getObjVar(id))
+            ae->markFreedMemory(ae->locationOf(base), call);
 }
 
 void AbsExtAPI::handleExtAPI(const CallICFGNode* call)

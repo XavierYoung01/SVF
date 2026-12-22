@@ -172,6 +172,9 @@ private:
     Interval getStrncatLength(const CallICFGNode* call);
     void handleStringCopy(const CallICFGNode* call, const Interval& length,
                           const Interval& start);
+    /// I-011 hole A: a free of `any` may free every heap base the argument may point to (Andersen), or every heap
+    /// base when that set holds the black hole, an external result (dummy object), or no argument is given.
+    void freeAnyHeap(const CallICFGNode* call, const SVFVar* argument);
 
 protected:
     AbstractInterpretation*
