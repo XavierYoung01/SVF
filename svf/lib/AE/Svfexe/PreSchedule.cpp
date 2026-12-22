@@ -3881,6 +3881,189 @@ void AbstractInterpretation::preparePreSchedule()
         }
     }
 
+    // AE_WPO_CHECK (print-only, Boss #7760/#7764): condition W5 of a weak partial order over each function's WTO.
+    // A declared read of node u by node v, both in loops of the same function, with u after v in the WTO's order,
+    // satisfies W5 only if v heads a loop containing u. Counted by kind; a call's read of its own return site is the
+    // storage its copy joins into and is skipped. AE_WPO_CHECK=exit stops after the count.
+    if (const char* wpoCheck = std::getenv("AE_WPO_CHECK"))
+    {
+        enum { Control, Phi, Scalar, Route, Other, ControlOperand, EdgeCondition, Kinds };
+        const char* kindName[Kinds] = {"control", "phi", "scalar", "route", "other", "control_operand",
+                                       "edge_condition"};
+        std::uint64_t backward[Kinds] = {}, intoHead = 0, reads = 0, loops = 0, controlSameAsHead = 0,
+                      irreducibleLoops = 0, printed = 0;
+        const std::uint64_t printLimit = std::getenv("AE_WPO_CHECK_PRINT")
+                                         ? std::strtoull(std::getenv("AE_WPO_CHECK_PRINT"), nullptr, 10) : 20;
+        std::vector<std::pair<NodeID, const FunObjVar*>> funOrder;
+        for (const auto& [fun, wto] : funcToWTO)
+            funOrder.emplace_back(icfg->getFunEntryICFGNode(fun)->getId(), fun);
+        std::sort(funOrder.begin(), funOrder.end());
+        std::uint64_t recursiveSkipped = 0;
+        for (const auto& [entryId, fun] : funOrder)
+        {
+            const ICFGWTO* wto = funcToWTO.at(fun);
+            // D-076: functions in recursive call cycles are never analysed (their calls are capped).
+            bool recursive = wto->scc.size() != 1;
+            for (const FunObjVar* member : wto->scc)
+                recursive |= isRecursiveFun(member);
+            if (recursive)
+            {
+                ++recursiveSkipped;
+                continue;
+            }
+            std::unordered_map<const ICFGNode*, std::uint32_t> pos;
+            std::unordered_map<const ICFGNode*, std::vector<const ICFGCycleWTO*>> chain; // enclosing loops
+            std::unordered_map<const ICFGNode*, const ICFGCycleWTO*> headOf;
+            std::vector<const ICFGNode*> linear;
+            std::vector<const ICFGCycleWTO*> stack;
+            std::function<void(const ICFGWTOComp*)> walk = [&](const ICFGWTOComp* comp)
+            {
+                if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(comp))
+                {
+                    const ICFGNode* node = single->getICFGNode();
+                    pos.emplace(node, static_cast<std::uint32_t>(linear.size()));
+                    linear.push_back(node);
+                    chain[node] = stack;
+                    return;
+                }
+                const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(comp);
+                ++loops;
+                stack.push_back(cycle);
+                const ICFGNode* head = cycle->head()->getICFGNode();
+                pos.emplace(head, static_cast<std::uint32_t>(linear.size()));
+                linear.push_back(head);
+                chain[head] = stack;
+                headOf[head] = cycle;
+                // A loop is entered only through its head if no member other than the head has a predecessor
+                // outside the loop (the members are those walked below).
+                for (const ICFGWTOComp* child : cycle->getWTOComponents())
+                    walk(child);
+                stack.pop_back();
+            };
+            for (const ICFGWTOComp* comp : wto->getWTOComponents())
+                walk(comp);
+            for (const auto& [head, cycle] : headOf)
+            {
+                bool sideEntry = false;
+                for (const auto& [node, loopsOf] : chain)
+                {
+                    if (node == head || std::find(loopsOf.begin(), loopsOf.end(), cycle) == loopsOf.end())
+                        continue;
+                    for (const ICFGEdge* edge : node->getInEdges())
+                    {
+                        const auto from = chain.find(edge->getSrcNode());
+                        if (SVFUtil::isa<IntraCFGEdge>(edge) && from != chain.end() &&
+                                std::find(from->second.begin(), from->second.end(), cycle) == from->second.end())
+                            sideEntry = true;
+                    }
+                }
+                irreducibleLoops += sideEntry;
+            }
+            const ICFGNode* funEntry = icfg->getFunEntryICFGNode(fun);
+            for (const ICFGNode* v : linear)
+            {
+                const auto& vLoops = chain[v];
+                if (vLoops.empty())
+                    continue;
+                const std::uint32_t pv = pos.at(v);
+                for (NodeID k : nodeSets[v].reads)
+                {
+                    if (k >= keyOffset || k == v->getId() || !icfg->hasICFGNode(k))
+                        continue;
+                    const ICFGNode* u = icfg->getICFGNode(k);
+                    const auto pu = pos.find(u);
+                    if (pu == pos.end())
+                        continue;
+                    ++reads;
+                    if (pu->second <= pv)
+                        continue;
+                    if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(v); call && call->getRetICFGNode() == u)
+                        continue;
+                    const auto& uLoops = chain[u];
+                    if (const auto h = headOf.find(v); h != headOf.end() &&
+                            std::find(uLoops.begin(), uLoops.end(), h->second) != uLoops.end())
+                    {
+                        ++intoHead;
+                        continue;
+                    }
+                    int kind = Other;
+                    if (depControlled(v))
+                    {
+                        const ICFGNode* first = depCtl_->entryOf(v);
+                        if (first == u)
+                            kind = Control;
+                        else if (const DepControl::Parents* parents = first ? nullptr : depCtl_->parents(v))
+                        {
+                            if (parents->fromEntry && u == funEntry)
+                                kind = Control;
+                            for (const IntraCFGEdge* edge : parents->edges)
+                                if (edge->getSrcNode() == u)
+                                    kind = Control;
+                        }
+                    }
+                    bool phi = false;
+                    for (const SVFStmt* statement : v->getSVFStmts())
+                        if (const auto* p = SVFUtil::dyn_cast<PhiStmt>(statement))
+                        {
+                            phi = true;
+                            for (u32_t i = 0; i < p->getOpVarNum(); ++i)
+                                if (p->getOpICFGNode(i) == u && kind == Other)
+                                    kind = Phi;
+                        }
+                    if (kind == Other)
+                        if (const int why = preReadKind(v, u))
+                            kind = why == 2 && phi ? Phi : why;
+                    ++backward[kind];
+                    // Innermost loop holding both: is v's block control-equivalent to its head (same CD parents)?
+                    const ICFGCycleWTO* common = nullptr;
+                    for (std::size_t i = 0; i < vLoops.size() && i < uLoops.size() && vLoops[i] == uLoops[i]; ++i)
+                        common = vLoops[i];
+                    bool sameAsHead = false;
+                    if (kind == Control && common)
+                    {
+                        const ICFGNode* head = common->head()->getICFGNode();
+                        const ICFGNode* vFirst = depCtl_->entryOf(v) ? depCtl_->entryOf(v) : v;
+                        const ICFGNode* hFirst = depCtl_->entryOf(head) ? depCtl_->entryOf(head) : head;
+                        const DepControl::Parents* a = depCtl_->parents(vFirst);
+                        const DepControl::Parents* b = depCtl_->parents(hFirst);
+                        if (a && b && a->fromEntry == b->fromEntry)
+                        {
+                            std::vector<const IntraCFGEdge*> x = a->edges, y = b->edges;
+                            const auto byIds = [](const IntraCFGEdge* l, const IntraCFGEdge* r)
+                            {
+                                return std::make_pair(l->getSrcID(), l->getDstID()) <
+                                       std::make_pair(r->getSrcID(), r->getDstID());
+                            };
+                            std::sort(x.begin(), x.end(), byIds);
+                            std::sort(y.begin(), y.end(), byIds);
+                            sameAsHead = x == y;
+                        }
+                        controlSameAsHead += sameAsHead;
+                    }
+                    if (printed++ < printLimit)
+                        SVFUtil::errs() << "AE_WPO_CHECK back fun=" << fun->getName() << " kind=" << kindName[kind]
+                                        << " reader=" << v->getId() << " source=" << u->getId() << " head="
+                                        << (common ? (int)common->head()->getICFGNode()->getId() : -1)
+                                        << (kind == Control ? (sameAsHead ? " cd_same_as_head" : " cd_differs") : "")
+                                        << " | " << v->toString().substr(0, 70) << " <- "
+                                        << u->toString().substr(0, 70) << '\n';
+                }
+            }
+        }
+        std::uint64_t total = 0;
+        for (std::uint64_t n : backward)
+            total += n;
+        SVFUtil::errs() << "AE_WPO_CHECK recursive_funs_skipped=" << recursiveSkipped << " loops=" << loops
+                        << " side_entry_loops=" << irreducibleLoops
+                        << " reads_in_loops=" << reads << " backward_into_head=" << intoHead
+                        << " w5_violations=" << total;
+        for (int kind = 0; kind < Kinds; ++kind)
+            SVFUtil::errs() << ' ' << kindName[kind] << '=' << backward[kind];
+        SVFUtil::errs() << " control_same_as_head=" << controlSameAsHead << '\n';
+        if (std::string(wpoCheck) == "exit")
+            std::exit(0);
+    }
+
     // Function closures: a function's nodes' sets and those of every
     // function it may activate.
     Map<const FunObjVar*, Sets> closure;

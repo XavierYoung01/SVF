@@ -88,6 +88,7 @@ protected:
     void collectComponentScalarInputs(const ICFGNode*, State&, const ICFGNode* readAt = nullptr) override;
     void scatterCycleValues(const State&, const ICFGNode*);
     bool preSelfDependent(const ICFGNode* node) const override;
+    int preReadKind(const ICFGNode* node, const ICFGNode* source) const override;
     void d074Refresh() override;
     const ICFGNode* d074DefSite(const ValVar* var) const override
     {
@@ -158,6 +159,7 @@ protected:
     void preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site, NodeBS& reads) override;
     void routeBranchEdges(const ICFGNode* node, std::vector<const IntraCFGEdge*>& edges) const override;
     bool preSelfDependent(const ICFGNode* node) const override;
+    int preReadKind(const ICFGNode* node, const ICFGNode* source) const override;
     void preReserve(std::size_t slots) override
     {
         Base::preReserve(slots);

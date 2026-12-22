@@ -1320,6 +1320,13 @@ protected:
     {
         return false;
     }
+    /// AE_WPO_CHECK (print-only, Boss #7760): why `node` reads `source`'s slot: 2 a scalar operand's definition,
+    /// 3 a memory route (contents, lifetimes, sizes), a branch it passed or that branch's condition, 5 a control
+    /// parent's condition operand, 6 an in-edge's condition (merge feasibility), 0 none of these.
+    virtual int preReadKind(const ICFGNode*, const ICFGNode*) const
+    {
+        return 0;
+    }
     /// D-074: where a value is stored (sparse: its mapped definition node).
     virtual const ICFGNode* d074DefSite(const ValVar* var) const
     {

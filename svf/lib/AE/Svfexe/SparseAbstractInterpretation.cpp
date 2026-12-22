@@ -377,6 +377,33 @@ bool SemiSparseAbstractInterpretation::preSelfDependent(const ICFGNode* node) co
     return false;
 }
 
+int SemiSparseAbstractInterpretation::preReadKind(const ICFGNode* node, const ICFGNode* source) const
+{
+    // AE_WPO_CHECK (print-only): a scalar operand defined at `source`, or a control parent's condition operand.
+    int kind = 0;
+    const auto at = [&](const SVFVar* operand)
+    {
+        const auto* var = operand ? SVFUtil::dyn_cast<ValVar>(operand) : nullptr;
+        return var && (getICFGNode(var) == source || var->getICFGNode() == source);
+    };
+    // A route's branch conditions (J1) count as the route; an in-edge's condition (merge feasibility) apart.
+    forEachScalarRead(*icfg, node, readHooks(), [&](const SVFVar* operand, ScalarRead why, const ICFGNode*)
+    {
+        if (!kind && at(operand))
+            kind = why == ScalarRead::RouteCondition ? 3 : why == ScalarRead::EdgeCondition ? 6 : 2;
+    });
+    if (!kind && depControlled(node))
+        if (const DepControl::Parents* parents = depCtl_->parents(node))
+            for (const IntraCFGEdge* edge : parents->edges)
+                forEachBranchEdgeRead(edge, readHooks(), ScalarRead::EdgeCondition,
+                                      [&](const SVFVar* operand, ScalarRead, const ICFGNode*)
+            {
+                if (!kind && at(operand))
+                    kind = 5;
+            });
+    return kind;
+}
+
 const std::vector<const ValVar*>* SemiSparseAbstractInterpretation::cycleHeadValVars(const ICFGNode* node)
 {
     std::call_once(cycleHeadOnce_, [&] { fillCycleHeadValVars(); });
@@ -1196,6 +1223,26 @@ void FullSparseAbstractInterpretation::preNodeSets(const ICFGNode* node, NodeBS&
                         reads.set(passed->getSrcNode()->getId());
                     }
             }
+}
+
+int FullSparseAbstractInterpretation::preReadKind(const ICFGNode* node, const ICFGNode* source) const
+{
+    // AE_WPO_CHECK (print-only): a route from `source` (contents, lifetimes, sizes) or a branch a route passed.
+    for (const SparseObjGraph* routes : {objRoutes_.get(), metaRoutes_.get()})
+        if (routes)
+            for (const auto* edge : routes->getInputs(node))
+            {
+                if (edge->getSrcNode()->getICFGNode() == source)
+                    return 3;
+                if (const auto* arrivals = routes->getArrivals(edge))
+                    for (const auto& [passed, bases] : arrivals->passed)
+                    {
+                        (void)bases;
+                        if (passed->getSrcNode() == source)
+                            return 3;
+                    }
+            }
+    return Base::preReadKind(node, source);
 }
 
 void FullSparseAbstractInterpretation::preEntrySiteReads(const ICFGNode* entry, const ICFGNode* site,
