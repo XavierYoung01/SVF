@@ -1446,6 +1446,66 @@ std::atomic<std::uint64_t> checkContextOnly{0}; // input key: only the exit's me
 // Input key, print-only (Boss #7621): a miss whose input another activation stored while this one ran (the two ran
 // concurrently, so neither hit). dupStoresSameContext: the other run had the same call string.
 std::atomic<std::uint64_t> dupStores{0}, dupStoresSameContext{0};
+/// AE_MEMO_INFLIGHT=1 with AE_MEMO_INPUT_KEY (Boss #7644), at 2+ threads: a miss registers its input as running; a
+/// concurrent activation with an identical input waits for that run's store and then hits, instead of running the
+/// body again. An activation never waits for a run on its own call string's prefix (an ancestor: the same input
+/// recursing into itself), nor for a recursive callee. While it waits its thread runs ready tasks of its own DAG
+/// (pre::waitFor).
+struct InFlight
+{
+    const AbstractInterpretation::ExactProbe* probe; // the owner's probe; read only while listed (under mutex)
+    std::vector<NodeID> context;                     // the owner's call string, its own call included
+    std::atomic<bool> done{false};
+};
+std::map<std::vector<NodeID>, std::vector<std::shared_ptr<InFlight>>> inflight; // under mutex
+std::atomic<std::uint64_t> flRegistered{0}, flWaits{0}, flWaitHits{0}, flWaitNoEntry{0}, flHelped{0}, flIdleWaits{0},
+    flSleeps{0}, flNestCapped{0}, flSkipAncestor{0}, flSkipRecursive{0}, flReleasedUnstored{0};
+bool inflightOn()
+{
+    static const bool on = []
+    {
+        const char* value = std::getenv("AE_MEMO_INFLIGHT");
+        return value && std::string(value) != "0";
+    }();
+    return on;
+}
+/// Unlist a record (caller holds mutex). True when it was listed.
+bool unlistLocked(const std::shared_ptr<InFlight>& record, const std::vector<NodeID>& key)
+{
+    const auto it = inflight.find(key);
+    if (it == inflight.end())
+        return false;
+    auto& records = it->second;
+    const auto at = std::find(records.begin(), records.end(), record);
+    if (at == records.end())
+        return false;
+    records.erase(at);
+    if (records.empty())
+        inflight.erase(it);
+    return true;
+}
+/// The release handle kept in ExactProbe::inflight: destroying it without a store unlists the record and wakes
+/// its waiters (they find no entry and run the body themselves).
+struct InFlightHold
+{
+    std::shared_ptr<InFlight> record;
+    std::vector<NodeID> key;
+    ~InFlightHold();
+};
+InFlightHold::~InFlightHold()
+{
+    if (!record)
+        return; // released by exactMemoStore
+    bool listed;
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        listed = unlistLocked(record, key);
+    }
+    if (listed)
+        ++flReleasedUnstored;
+    record->done.store(true, std::memory_order_release);
+    pre::wake();
+}
 bool checkMode()
 {
     static const bool on = std::getenv("AE_EXACT_MEMO_CHECK") != nullptr;
@@ -1579,15 +1639,108 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
         key.push_back(static_cast<NodeID>(frame->fun));
         if (capOn() && !exact::inputKeyNoDepth())
             key.push_back(static_cast<NodeID>(callContext().size()));
-        std::lock_guard<std::mutex> guard(exact::mutex);
-        const auto it = exact::inputMemo.find(key);
-        if (it != exact::inputMemo.end())
-            for (const auto& entry : it->second)
-                if (same(*entry))
+        // AE_MEMO_INFLIGHT (Boss #7644): only where activations run concurrently; not in check mode (every hit re-runs).
+        const bool flActive = exact::inflightOn() && pre::inPhase() && pre::threads() > 1 && !exact::checkMode();
+        const bool recursive = flActive && isRecursiveFun(fun);
+        if (recursive)
+            ++exact::flSkipRecursive;
+        const auto scanStored = [&]
+        {
+            const auto it = exact::inputMemo.find(key);
+            if (it != exact::inputMemo.end())
+                for (const auto& entry : it->second)
+                    if (same(*entry))
+                        return entry;
+            return std::shared_ptr<exact::Entry>();
+        };
+        std::shared_ptr<exact::InFlight> waitOn;
+        if (!flActive || recursive)
+        {
+            std::lock_guard<std::mutex> guard(exact::mutex);
+            found = scanStored();
+        }
+        else
+        {
+            std::vector<NodeID> context = ovl::contextIds(callContext());
+            // The probe is built before the scan so that the scan and this run's registration are one step.
+            probe = ExactProbe{key, std::move(*input), std::move(formals)};
+            std::lock_guard<std::mutex> guard(exact::mutex);
+            const auto it = exact::inputMemo.find(key);
+            if (it != exact::inputMemo.end())
+                for (const auto& entry : it->second)
+                    if (entry->probe.formals == probe->formals && ComponentInputEqual()(entry->probe.input, probe->input))
+                    {
+                        found = entry;
+                        break;
+                    }
+            if (!found)
+            {
+                std::shared_ptr<exact::InFlight> running;
+                const auto fl = exact::inflight.find(key);
+                if (fl != exact::inflight.end())
+                    for (const auto& record : fl->second)
+                        if (record->probe->formals == probe->formals &&
+                                ComponentInputEqual()(record->probe->input, probe->input))
+                        {
+                            running = record;
+                            break;
+                        }
+                if (running && running->context.size() < context.size() &&
+                        std::equal(running->context.begin(), running->context.end(), context.begin()))
+                    ++exact::flSkipAncestor; // the run is an ancestor of this one: waiting would wait for itself
+                else if (running)
+                    waitOn = running;
+                else
                 {
-                    found = entry;
-                    break;
+                    auto record = std::make_shared<exact::InFlight>();
+                    record->probe = &*probe;
+                    record->context = std::move(context);
+                    exact::inflight[key].push_back(record);
+                    auto hold = std::make_shared<exact::InFlightHold>();
+                    hold->record = std::move(record);
+                    hold->key = key;
+                    probe->inflight = std::move(hold);
+                    ++exact::flRegistered;
                 }
+            }
+        }
+        if (waitOn)
+        {
+            ++exact::flWaits;
+            const pre::WaitResult waited = pre::waitFor([&] { return waitOn->done.load(std::memory_order_acquire); });
+            exact::flHelped += waited.helped;
+            exact::flSleeps += waited.sleeps;
+            exact::flIdleWaits += waited.sleeps > 0;
+            exact::flNestCapped += waited.nestCapped;
+            std::lock_guard<std::mutex> guard(exact::mutex);
+            const auto it = exact::inputMemo.find(key);
+            if (it != exact::inputMemo.end())
+                for (const auto& entry : it->second)
+                    if (entry->probe.formals == probe->formals && ComponentInputEqual()(entry->probe.input, probe->input))
+                    {
+                        found = entry;
+                        break;
+                    }
+            ++(found ? exact::flWaitHits : exact::flWaitNoEntry);
+        }
+        if (probe)
+        {
+            // In-flight path: the probe already holds the input.
+            if (found)
+            {
+                probe.reset(); // a hit stores nothing (flActive excludes check mode)
+                const std::uint32_t exitLocal = ovl::exitLocal[frame->fun];
+                ovl::restoreSlots(frame, exitLocal, found->exit);
+                if (!act::stack.empty())
+                    frame->producer[exitLocal] = act::stack.back();
+                ++exact::hits;
+                if (found->context != ovl::contextIds(callContext()))
+                    ++exact::crossHits;
+                return true;
+            }
+            ++exact::misses;
+            return false;
+        }
     }
     else
     {
@@ -1677,6 +1830,37 @@ void exactCheckVars(const char* fun, const void* storedSlot, const void* rerunSl
 void AbstractInterpretation::exactMemoStore(const ICFGNode* entry, void* framePtr, ExactProbe&& probe)
 {
     auto* frame = static_cast<ovl::Frame*>(framePtr);
+    if (probe.inflight)
+    {
+        // AE_MEMO_INFLIGHT: this run is listed as running. Unlist it and publish its entry in one step (the record
+        // points at the probe, which moves into the entry), then wake its waiters: they find the entry and hit.
+        auto hold = std::static_pointer_cast<exact::InFlightHold>(std::move(probe.inflight));
+        std::shared_ptr<exact::InFlight> record = std::move(hold->record); // disarms the hold's release
+        std::vector<void*> slots = ovl::saveSlots(frame, ovl::exitLocal[frame->fun]);
+        std::vector<NodeID> context = ovl::contextIds(callContext());
+        {
+            std::lock_guard<std::mutex> guard(exact::mutex);
+            exact::unlistLocked(record, hold->key);
+            auto stored = std::make_shared<exact::Entry>(std::move(probe), std::move(slots));
+            stored->context = std::move(context);
+            for (void* slot : stored->exit)
+                exact::exitSlots += slot != nullptr;
+            auto& entries = exact::inputMemo[stored->probe.key];
+            for (const auto& entry : entries)
+                if (entry->probe.formals == stored->probe.formals &&
+                        ComponentInputEqual()(entry->probe.input, stored->probe.input))
+                {
+                    ++exact::dupStores;
+                    exact::dupStoresSameContext += entry->context == stored->context;
+                    break;
+                }
+            entries.push_back(std::move(stored));
+            ++exact::stored;
+        }
+        record->done.store(true, std::memory_order_release);
+        pre::wake();
+        return;
+    }
     auto stored = std::make_shared<exact::Entry>(std::move(probe), ovl::saveSlots(frame, ovl::exitLocal[frame->fun]));
     stored->context = ovl::contextIds(callContext());
     for (void* slot : stored->exit)
@@ -1759,6 +1943,16 @@ void AbstractInterpretation::ovlReport()
                          capOn() && !exact::inputKeyNoDepth() ? 1 : 0, exact::inputMemo.size(), inputs, widest,
                          (unsigned long long)exact::crossHits.load(), (unsigned long long)exact::checkContextOnly.load(),
                          (unsigned long long)exact::dupStores.load(), (unsigned long long)exact::dupStoresSameContext.load());
+            if (exact::inflightOn())
+                std::fprintf(stderr, "AE_MEMO_INFLIGHT registered=%llu waits=%llu wait_hits=%llu wait_no_entry=%llu "
+                             "helped_tasks=%llu idle_waits=%llu sleeps=%llu nest_capped=%llu skip_ancestor=%llu "
+                             "skip_recursive=%llu released_unstored=%llu listed_at_end=%zu\n",
+                             (unsigned long long)exact::flRegistered.load(), (unsigned long long)exact::flWaits.load(),
+                             (unsigned long long)exact::flWaitHits.load(), (unsigned long long)exact::flWaitNoEntry.load(),
+                             (unsigned long long)exact::flHelped.load(), (unsigned long long)exact::flIdleWaits.load(),
+                             (unsigned long long)exact::flSleeps.load(), (unsigned long long)exact::flNestCapped.load(),
+                             (unsigned long long)exact::flSkipAncestor.load(), (unsigned long long)exact::flSkipRecursive.load(),
+                             (unsigned long long)exact::flReleasedUnstored.load(), exact::inflight.size());
         }
     }
     if (!ovl::on)

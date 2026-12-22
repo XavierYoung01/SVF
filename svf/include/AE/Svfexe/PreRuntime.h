@@ -58,6 +58,20 @@ void endPhase();
 /// Returns when all have finished; the calling thread runs tasks meanwhile.
 void run(const Dag& dag, const std::function<void(std::uint32_t)>& body);
 
+/// In-flight memo wait (Boss #7644): called inside a task, returns once done() holds. Meanwhile the thread runs
+/// ready tasks of the DAG whose task it is in (as a thread waiting in run() runs its own DAG's tasks), and sleeps
+/// only when none is ready, until the next push or wake(). Its shared engine holds are released while it waits.
+/// At most AE_INFLIGHT_NEST (default 4) such waits help on one thread at a time; deeper ones only sleep.
+struct WaitResult
+{
+    std::uint64_t helped = 0; // tasks run while waiting
+    std::uint64_t sleeps = 0; // times it found nothing to run and slept
+    bool nestCapped = false;  // too deep: it did not help
+};
+WaitResult waitFor(const std::function<bool()>& done);
+/// After a condition some waitFor tests may have become true.
+void wake();
+
 /// Engine growth: run fn with every other task stopped at a task boundary.
 /// Outside the phase fn runs directly.
 void exclusive(const std::function<void()>& fn);

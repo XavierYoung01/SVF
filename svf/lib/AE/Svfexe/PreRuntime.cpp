@@ -102,6 +102,9 @@ struct Runtime
     std::mutex growthMutex;
     std::atomic<int> growthPending{0};
     std::atomic<std::uint64_t> tasks{0}, dags{0}, edges{0}, growths{0}, gateSkips{0}, steals{0}, pushes{0};
+    // In-flight memo waits (waitFor): threads asleep in one, woken by every push and by wake().
+    std::condition_variable waitCv;
+    int waiters = 0; // under mutex
 
     Runtime()
     {
@@ -119,6 +122,8 @@ Runtime& rt()
 thread_local int tlsShared = 0;
 thread_local int tlsExclusive = 0;
 thread_local unsigned tlsIndex = 0;
+thread_local GraphRun* tlsGraph = nullptr; // the DAG whose task this thread is running (execute)
+thread_local int tlsWaitNest = 0;          // waitFor calls helping on this thread
 
 void acquireShared()
 {
@@ -156,6 +161,8 @@ void push(GraphRun* graph, std::uint32_t index)
         ++graph->queued;
         graph->cv.notify_one(); // the DAG's own waiter, if asleep
         r.cv.notify_one();      // a free worker (only workers sleep on r.cv)
+        if (r.waiters > 0)
+            r.waitCv.notify_all(); // in-flight waiters helping this DAG
         r.pushes.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -221,6 +228,12 @@ bool tryPop(Item& item)
 void execute(GraphRun* graph, std::uint32_t index)
 {
     Runtime& r = rt();
+    struct GraphScope
+    {
+        GraphRun* saved;
+        explicit GraphScope(GraphRun* graph) : saved(tlsGraph) { tlsGraph = graph; }
+        ~GraphScope() { tlsGraph = saved; }
+    } graphScope(graph);
     for (;;)
     {
         // AE_PRE_STRESS=<max µs>: a random delay before each task (E6).
@@ -506,6 +519,66 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
     }
     for (int i = 0; i < held; ++i)
         acquireShared();
+}
+
+WaitResult waitFor(const std::function<bool()>& done)
+{
+    WaitResult result;
+    Runtime& r = rt();
+    // The DAG whose task this thread is in: its ready tasks are what a free worker or this DAG's own waiter would
+    // run next, and running one here nests it exactly as own-DAG waiting in run() does.
+    GraphRun* own = tlsGraph;
+    static const int nestCap = std::getenv("AE_INFLIGHT_NEST") ? std::max(0, std::atoi(std::getenv("AE_INFLIGHT_NEST"))) : 4;
+    const bool help = own && ownWait() && tlsWaitNest < nestCap;
+    result.nestCapped = own && ownWait() && !help;
+    // As in run(): no shared hold while waiting, so a growth never waits for this thread.
+    const int held = tlsShared;
+    for (int i = 0; i < held; ++i)
+        releaseShared();
+    if (help)
+        ++tlsWaitNest;
+    for (;;)
+    {
+        Item item;
+        bool got = false;
+        {
+            std::unique_lock<std::mutex> lock(r.mutex);
+            for (;;)
+            {
+                if (done())
+                    break;
+                if (help && own->queued > 0)
+                {
+                    item = popOwnLocked(own);
+                    got = true;
+                    break;
+                }
+                // done() and the queue are tested under the mutex; wake() and push() notify under it, so no
+                // release or push between the test and the sleep is missed.
+                ++result.sleeps;
+                ++r.waiters;
+                r.waitCv.wait(lock);
+                --r.waiters;
+            }
+        }
+        if (!got)
+            break;
+        execute(item.graph, item.index);
+        ++result.helped;
+    }
+    if (help)
+        --tlsWaitNest;
+    for (int i = 0; i < held; ++i)
+        acquireShared();
+    return result;
+}
+
+void wake()
+{
+    Runtime& r = rt();
+    std::lock_guard<std::mutex> lock(r.mutex);
+    if (r.waiters > 0)
+        r.waitCv.notify_all();
 }
 
 void exclusive(const std::function<void()>& fn)

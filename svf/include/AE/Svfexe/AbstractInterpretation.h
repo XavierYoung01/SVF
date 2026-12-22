@@ -1081,6 +1081,9 @@ public:
         // The formals' CallPE values: the sparse engine reads the actuals at the call site, outside the entry merge.
         std::vector<std::pair<SVF::Interval, SVF::AddressSet>> formals;
         std::shared_ptr<const void> checkAgainst; // AE_EXACT_MEMO_CHECK: the entry this run must reproduce
+        // AE_MEMO_INFLIGHT (Boss #7644): this run's in-flight record; destroying it releases the record. Declared last,
+        // so it is destroyed first, while the input it points to is still alive.
+        std::shared_ptr<void> inflight;
     };
     static bool exactMemoOn();
     /// Before the callee's components run: true on a hit (exit put back, nothing to run). On a miss, probe holds
