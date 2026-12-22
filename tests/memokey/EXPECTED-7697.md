@@ -67,3 +67,30 @@ Programs (Mac first, counts only; then CSE times):
   callee outside its own SCC is capped as a whole and runs no target, so recursion never runs inside a target list.
   Rerun with -ae-recursive-top=off (run-rectop.sh): 1 list, 3 targets, 1 edge (fr before fs), longest 2, as
   predicted; 46 ledgers identical.
+
+### Item 1 program outcome (Mac, ps11, ledgers and counts only)
+
+All ledgers identical to the t1 reference with the flag at t1 and t8, flag off and AE_I011=1 (barcode, panel, udlfb,
+e2ps; e2fsck pending). Lists: barcode 6 (93 targets, 0 edges; Barcode_Encode 6806/6868 with 24 targets each), panel
+25 (75 targets, 0 edges), udlfb and e2ps 0. Edges were 0 everywhere, against my guess of "few".
+
+## Item 2: spare worker while a thread is parked (AE_PRE_SPARE=1; written 22:46, before any timing)
+
+Rule (Boss #7714): at most n threads run at once; a spare starts only to take a parked thread's slot, while tasks
+are queued and no worker waits for work; a woken parked thread takes a slot back first. New print-only line
+AE_PRE_SPARE: peak_threads, peak_running, running_avg (running threads integrated over the phase), spares, parks,
+slot waits.
+
+Checks done before timing (Mac, ps12): 6 tiny cases (fl_sib/nest/rec/root, ind_disjoint/overlap) x 2 flags x 31
+runs: 372 runs rc=0, no hang, every ledger identical to t1; peak_running <= n in every run. Regress with
+AE_PRE_SPARE=1 AE_PRE_INDIRECT=1 (key on, wait on): 1,548 ledgers byte-identical to m5fl, and to m5fli011 with
+AE_I011=1.
+
+Predictions for CSE (key on + wait on; p = spare, x = indirect, b = both):
+- peak_running <= n in every run; peak_threads n + 1 to n + 30.
+- T2: panel and e2fsck T1/T2 from 0.99 to 1.3-1.6; barcode 0.96 to 1.1-1.3; udlfb off unchanged (1.47).
+- T8: udlfb T1/T8 1.72 -> 2.2-2.8 (its in-flight sleep was 33-45% of thread time); panel 1.63 -> 1.8-2.2;
+  barcode 1.13 -> 1.2-1.4 with p alone, 2-3 with b; e2fsck 1.39 -> 1.45-1.6 with p, 1.5-1.8 with b; e2ps +0-10%.
+- running_avg at T8 rises by 1-3 threads with p; parked shares (own-DAG, in-flight) about unchanged, because
+  threads still park; what changes is that their slots are used.
+- Ledgers identical across all arms.

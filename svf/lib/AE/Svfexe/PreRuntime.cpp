@@ -111,6 +111,22 @@ struct Runtime
     // In-flight memo waits (waitFor): threads asleep in one, woken by every push and by wake().
     std::condition_variable waitCv;
     int waiters = 0; // under mutex
+    // AE_PRE_SPARE (Boss #7697 item 2, #7714): at most `threads` threads run at once. A thread parked in a wait
+    // (own-DAG or in-flight) gives up its running slot, and a spare worker is started only to take that slot while
+    // tasks are queued and no worker is free. A woken parked thread takes a slot back before it runs again; workers
+    // leave free slots to it first. All under mutex; flagCount bounds the threads that may exist.
+    int running = 0;            // threads running (not parked, not waiting for work)
+    int idleWorkers = 0;        // workers waiting in workerMain
+    int slotWaiters = 0;        // woken parked threads waiting for a slot
+    std::atomic<int> slotWaitersHint{0};
+    std::condition_variable slotCv;
+    unsigned flagCount = 0;
+    std::atomic<unsigned> spawned{0}; // threads created in the phase (workers and spares; the caller excluded)
+    int peakRunning = 0;
+    // Running threads integrated over the phase (print-only): runningArea / phase wall = average running threads.
+    double runningArea = 0, runningSince = 0, phaseStart = 0, phaseWall = 0;
+    std::uint64_t spares = 0, parks = 0, slotWaits = 0, spareCapHits = 0;
+    double slotWaitSeconds = 0;
 
     Runtime()
     {
@@ -143,6 +159,90 @@ std::uint64_t nsSince(std::chrono::steady_clock::time_point start)
 {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+bool spareOn()
+{
+    static const bool on = [] {
+        const char* value = std::getenv("AE_PRE_SPARE");
+        return value && value[0] == '1' && ownWait();
+    }();
+    return on;
+}
+// Running-slot counting: with spares, or for the AE_PRE_IDLE peak (print-only).
+bool countOn()
+{
+    return spareOn() || idleOn();
+}
+constexpr unsigned spareCap = 1024;
+thread_local bool tlsWorker = false; // a worker or spare thread (workerMain)
+thread_local int tlsExecDepth = 0;   // execute() frames on this thread
+
+void workerMain(unsigned index);
+bool budgetLocked(const Runtime& r)
+{
+    return !spareOn() || r.running + r.slotWaiters < static_cast<int>(r.threads);
+}
+double steadyNow()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+// Every change of r.running goes through here (under mutex).
+void addRunningLocked(Runtime& r, int delta)
+{
+    const double at = steadyNow();
+    r.runningArea += r.running * (at - r.runningSince);
+    r.runningSince = at;
+    r.running += delta;
+    if (r.running > r.peakRunning)
+        r.peakRunning = r.running;
+}
+// A spare replaces a parked thread: only while tasks are queued, no worker waits for work and a slot is free.
+void spawnLocked(Runtime& r)
+{
+    if (!spareOn() || r.ready.empty() || r.idleWorkers > 0 || !budgetLocked(r))
+        return;
+    const unsigned index = r.spawned.load(std::memory_order_relaxed) + 1;
+    if (index >= r.flagCount)
+    {
+        ++r.spareCapHits;
+        return;
+    }
+    r.spawned.store(index, std::memory_order_seq_cst);
+    ++r.spares;
+    ++r.idleWorkers; // counted as waiting for work until it runs, so one park starts one spare
+    r.workers.emplace_back(workerMain, index);
+}
+// The calling thread parks: its slot goes to a free worker or a new spare.
+void parkLocked(Runtime& r)
+{
+    if (!countOn())
+        return;
+    addRunningLocked(r, -1);
+    ++r.parks;
+    if (r.slotWaiters > 0)
+        r.slotCv.notify_one();
+    else
+        r.cv.notify_one();
+    spawnLocked(r);
+}
+// A woken parked thread takes a slot back, waiting for one if every slot is in use.
+void unparkLocked(Runtime& r, std::unique_lock<std::mutex>& lock)
+{
+    if (!countOn())
+        return;
+    if (spareOn() && r.running >= static_cast<int>(r.threads))
+    {
+        ++r.slotWaiters;
+        r.slotWaitersHint.fetch_add(1, std::memory_order_relaxed);
+        ++r.slotWaits;
+        const auto start = std::chrono::steady_clock::now();
+        r.slotCv.wait(lock, [&] { return r.running < static_cast<int>(r.threads); });
+        r.slotWaitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        --r.slotWaiters;
+        r.slotWaitersHint.fetch_sub(1, std::memory_order_relaxed);
+    }
+    addRunningLocked(r, +1);
 }
 
 void acquireShared()
@@ -183,6 +283,7 @@ void push(GraphRun* graph, std::uint32_t index)
         r.cv.notify_one();      // a free worker (only workers sleep on r.cv)
         if (r.waiters > 0)
             r.waitCv.notify_all(); // in-flight waiters helping this DAG
+        spawnLocked(r);         // AE_PRE_SPARE: a parked thread's slot is free and no worker waits
         r.pushes.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -251,8 +352,8 @@ void execute(GraphRun* graph, std::uint32_t index)
     struct GraphScope
     {
         GraphRun* saved;
-        explicit GraphScope(GraphRun* graph) : saved(tlsGraph) { tlsGraph = graph; }
-        ~GraphScope() { tlsGraph = saved; }
+        explicit GraphScope(GraphRun* graph) : saved(tlsGraph) { tlsGraph = graph; ++tlsExecDepth; }
+        ~GraphScope() { tlsGraph = saved; --tlsExecDepth; }
     } graphScope(graph);
     for (;;)
     {
@@ -329,6 +430,12 @@ void execute(GraphRun* graph, std::uint32_t index)
             return;
         }
         graph->remaining.fetch_sub(1, std::memory_order_acq_rel);
+        // AE_PRE_SPARE: a worker between two tasks of its chain leaves its slot to a woken parked thread.
+        if (tlsWorker && tlsExecDepth == 1 && r.slotWaitersHint.load(std::memory_order_relaxed) > 0)
+        {
+            push(graph, next);
+            return;
+        }
         index = next;
     }
 }
@@ -336,29 +443,45 @@ void execute(GraphRun* graph, std::uint32_t index)
 void workerMain(unsigned index)
 {
     tlsIndex = index;
+    tlsWorker = true;
     Runtime& r = rt();
+    bool spare = index >= r.threads; // a spare starts counted as waiting (spawnLocked)
     for (;;)
     {
         Item item;
         {
             std::unique_lock<std::mutex> lock(r.mutex);
-            if (idleOn() && !r.stop.load() && r.ready.empty())
+            if (!spare)
+                ++r.idleWorkers;
+            spare = false;
+            const auto canTake = [&] { return r.stop.load() || (!r.ready.empty() && budgetLocked(r)); };
+            if (idleOn() && !canTake())
             {
                 const auto start = std::chrono::steady_clock::now();
-                r.cv.wait(lock, [&] { return r.stop.load() || !r.ready.empty(); });
+                r.cv.wait(lock, canTake);
                 idleWorkerNs.fetch_add(nsSince(start), std::memory_order_relaxed);
             }
             else
-            r.cv.wait(lock, [&] { return r.stop.load() || !r.ready.empty(); });
-            if (r.ready.empty())
+            r.cv.wait(lock, canTake);
+            --r.idleWorkers;
+            if (r.stop.load() && r.ready.empty())
                 return;
             item = r.ready.back();
             r.ready.pop_back();
             if (ownWait())
                 --item.graph->queued;
+            if (countOn())
+                addRunningLocked(r, +1);
         }
         r.steals.fetch_add(1, std::memory_order_relaxed);
         execute(item.graph, item.index);
+        if (countOn())
+        {
+            std::lock_guard<std::mutex> lock(r.mutex);
+            addRunningLocked(r, -1);
+            if (r.slotWaiters > 0)
+                r.slotCv.notify_one();
+        }
     }
 }
 } // namespace
@@ -379,8 +502,17 @@ void beginPhase()
     if (r.threads == 0 || r.phase)
         return;
     r.stop = false;
-    r.flags.reset(new Runtime::Flag[r.threads]);
+    r.flagCount = r.threads + (spareOn() ? spareCap : 0);
+    r.flags.reset(new Runtime::Flag[r.flagCount]);
     tlsIndex = 0;
+    {
+        std::lock_guard<std::mutex> lock(r.mutex);
+        r.running = 1; // the calling thread runs the root
+        r.peakRunning = 1;
+        r.phaseStart = r.runningSince = steadyNow();
+        r.runningArea = 0;
+        r.spawned.store(r.threads - 1, std::memory_order_seq_cst);
+    }
     for (unsigned i = 1; i < r.threads; ++i)
         r.workers.emplace_back(workerMain, i);
     r.phase = true;
@@ -393,14 +525,18 @@ void endPhase()
     if (!r.phase)
         return;
     releaseShared();
+    std::vector<std::thread> workers;
     {
         std::lock_guard<std::mutex> lock(r.mutex);
         r.stop = true;
+        r.cv.notify_all();
+        r.slotCv.notify_all();
+        addRunningLocked(r, 0);
+        r.phaseWall = r.runningSince - r.phaseStart;
+        workers.swap(r.workers); // no task is left, so no spare starts after this
     }
-    r.cv.notify_all();
-    for (std::thread& worker : r.workers)
+    for (std::thread& worker : workers)
         worker.join();
-    r.workers.clear();
     r.phase = false;
 }
 
@@ -457,6 +593,13 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
             std::unique_lock<std::mutex> lock(r.mutex);
             if (!graph.done && graph.queued == 0)
             {
+                parkLocked(r);
+                struct Unpark
+                {
+                    Runtime& r;
+                    std::unique_lock<std::mutex>& lock;
+                    ~Unpark() { unparkLocked(r, lock); }
+                } unpark{r, lock};
                 if (idleOn())
                 {
                     const bool othersReady = !r.ready.empty();
@@ -477,6 +620,9 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
             }
             if (graph.done)
                 break;
+            // AE_PRE_SPARE: while this thread waited for a slot, another may have taken the queued task.
+            if (graph.queued == 0)
+                continue;
             item = popOwnLocked(&graph);
         }
         execute(item.graph, item.index);
@@ -635,6 +781,7 @@ WaitResult waitFor(const std::function<bool()>& done)
         bool got = false;
         {
             std::unique_lock<std::mutex> lock(r.mutex);
+            bool parked = false; // AE_PRE_SPARE: this wait gave up its running slot
             for (;;)
             {
                 if (done())
@@ -644,6 +791,11 @@ WaitResult waitFor(const std::function<bool()>& done)
                     item = popOwnLocked(own);
                     got = true;
                     break;
+                }
+                if (!parked)
+                {
+                    parkLocked(r);
+                    parked = true;
                 }
                 // done() and the queue are tested under the mutex; wake() and push() notify under it, so no
                 // release or push between the test and the sleep is missed.
@@ -658,6 +810,8 @@ WaitResult waitFor(const std::function<bool()>& done)
                     result.sleptReady += slept;
                 --r.waiters;
             }
+            if (parked)
+                unparkLocked(r, lock);
         }
         if (!got)
             break;
@@ -714,7 +868,9 @@ void exclusive(const std::function<bool()>& needed, const std::function<void()>&
     // pairs with acquireShared (store held, then load growthPending, both
     // seq_cst): after it, the drain below sees every task that started.
     r.growthPending.fetch_add(1, std::memory_order_seq_cst);
-    for (unsigned i = 0; i < r.threads; ++i)
+    // Every thread that exists (spares included: a spare created after this load sees growthPending first).
+    const unsigned exist = r.spawned.load(std::memory_order_seq_cst) + 1;
+    for (unsigned i = 0; i < exist; ++i)
         while (r.flags[i].held.load(std::memory_order_seq_cst) != 0)
             std::this_thread::yield();
     ++tlsExclusive;
@@ -753,6 +909,13 @@ void printStats()
                  (unsigned long long)r.edges.load(), (unsigned long long)r.growths.load(),
                  (unsigned long long)r.gateSkips.load(), (unsigned long long)r.steals.load(), (unsigned long long)r.pushes.load(),
                  ownWait() ? 1 : 0);
+    if (countOn())
+        std::fprintf(stderr, "AE_PRE_SPARE on=%d threads=%u peak_threads=%u peak_running=%d running_avg=%.3f "
+                     "pool_wall_s=%.3f spares=%llu parks=%llu slot_waits=%llu slot_wait_s=%.4f cap_hits=%llu\n",
+                     spareOn() ? 1 : 0, r.threads, r.threads == 0 ? 0u : r.spawned.load() + 1, r.peakRunning,
+                     r.phaseWall > 0 ? r.runningArea / r.phaseWall : 0.0, r.phaseWall,
+                     (unsigned long long)r.spares, (unsigned long long)r.parks, (unsigned long long)r.slotWaits,
+                     r.slotWaitSeconds, (unsigned long long)r.spareCapHits);
     if (idleOn())
         std::fprintf(stderr, "AE_PRE_IDLE own_wait_slept_s=%.4f own_wait_slept_others_ready_s=%.4f own_wait_sleeps=%llu "
                      "own_wait_slept_others_queued_s=%.4f worker_idle_s=%.4f (owner asleep in run() for its DAG; free workers asleep on an empty queue)\n",
