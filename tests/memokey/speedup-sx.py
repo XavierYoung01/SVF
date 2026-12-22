@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boss #7697 items 1-2: speedup tables from a memokey-fl-ps.sbatch run with arms kN (key + wait), xN (+ indirect
+"""Boss #7697 items 1, 2 and 4: speedup tables from a memokey-fl-ps.sbatch run with arms kN (key + wait), xN (+ indirect
 targets as tasks), pN (+ spare workers), bN (both), o1 (old key) and probe arms (i, xi, pi, bi with AE_PRE_IDLE).
 Usage: speedup-sx.py <run dir with summary.txt and cotenants.txt>
 
@@ -87,3 +87,21 @@ for prog in progs:
             print(f"| {prog} | {flag} | {arm} | {ph:.2f} | {own:.2f} | {inf:.2f} | {kv.get('running_avg', '-')} | "
                   f"{kv.get('peak_threads', '-')} | {kv.get('peak_running', '-')} | {kv.get('spares', '-')} | "
                   f"{kv.get('slot_waits', '-')} ({kv.get('slot_wait_s', '-')}) |")
+
+# Item 4 (AE_ROUTES_META_THREAD, arm letter r): route setup and whole-run wall time, minimum over repeats.
+if any(a.startswith("r") for _, _, _, a in rows):
+    print("\nItem 4, route setup on two threads (minimum over repeats; real = whole run):\n")
+    print("| program | flag | routes s k1 -> r1 | real s k1 -> r1 | routes s b8 -> rb8 | real s b8 -> rb8 | "
+          "meta s (r1) | join wait s (r1) |")
+    print("|---|---|---|---|---|---|---|---|")
+    for prog in progs:
+        for flag in flags:
+            cells = []
+            for base, arm in (("k1", "r1"), ("b8", "rb8")):
+                for key in ("routes_s", "real"):
+                    a, b = best(prog, flag, base, key), best(prog, flag, arm, key)
+                    cells.append(f"{a:.2f} -> {b:.2f}" if a and b else "-")
+            meta = best(prog, flag, "r1", "meta_s")
+            wait = best(prog, flag, "r1", "join_wait_s")
+            print(f"| {prog} | {flag} | {' | '.join(cells)} | {meta if meta is not None else '-'} | "
+                  f"{wait if wait is not None else '-'} |")
