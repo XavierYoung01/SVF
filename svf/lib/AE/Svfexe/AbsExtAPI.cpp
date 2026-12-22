@@ -401,6 +401,9 @@ void AbsExtAPI::initExtFunMap()
         assert(callNode->arg_size() >= 1 && "free expects one argument");
         const SVF::AddressSet ptrVal =
             ae->getAddressSet(callNode->getArgument(0), callNode);
+        static const bool traceFree = std::getenv("AE_I011_TRACE") != nullptr;
+        if (traceFree)
+            SVFUtil::errs() << "I011_FREE node=" << callNode->getId() << " arg=" << ptrVal.toString() << "\n";
         if (ptrVal.hasUnknownObject())
         {
             // I-011 hole A (regress free_unknown): `any` may be any live heap block, so every heap base the argument

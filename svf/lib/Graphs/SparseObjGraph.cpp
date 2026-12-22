@@ -78,6 +78,11 @@ NodeBS SVF::depPtsBases(const PAG& pag, PointerAnalysis& pta, NodeID var)
 
 namespace
 {
+bool freeLoadUses()
+{
+    static const bool model = [] { const char* e = std::getenv("AE_I011"); return e && std::string(e) == "1"; }();
+    return model;
+}
 /// I-011 hole A (AE_I011=1): what a free-model call may free. A free of a pointer whose Andersen set is empty, holds
 /// the black hole, or holds an unmodelled external's result (dummy object) may free any heap block (AbsExtAPI
 /// freeAnyHeap); otherwise the bases it may point to.
@@ -322,7 +327,14 @@ SparseObjGraph::SparseObjGraph(MetaRoutes, ICFG& graph, PointerAnalysis& pointer
             if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(stmt))
                 note(node, inS(gep->getRHSVarID()), &depRouteCounts.e3, false, true);
             else if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(stmt))
+            {
                 note(node, inS(load->getRHSVarID()), nullptr, false, true);
+                // I-011 hole C (Theorem 3, D1): the null-dereference query classifies a loaded pointer at its load
+                // and reads its targets' lifetimes there (AEDetector, isFreedMemory), so that is a use too. Without
+                // it a use after free through a pointer loaded from a stack slot read "live" (regress dep_uaf).
+                if (freeLoadUses() && load->getLHSVar()->isPointer())
+                    note(node, inS(load->getLHSVarID()), nullptr, false, true);
+            }
             else if (const auto* store = SVFUtil::dyn_cast<StoreStmt>(stmt))
                 note(node, inS(store->getLHSVarID()), nullptr, false, true);
         }

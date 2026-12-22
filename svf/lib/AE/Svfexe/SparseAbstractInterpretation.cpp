@@ -1359,6 +1359,15 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
             }
             const NodeBS dropped = cappedExit ? NodeBS() : droppedOn(facetRoutes, edge);
             const bool anyFreed = !input->lifetimes().isBottom();
+            static const bool traceFacet = std::getenv("AE_I011_TRACE") != nullptr;
+            if (traceFacet)
+            {
+                std::string bases;
+                for (NodeID base : edge->getBases())
+                    bases += std::to_string(base) + (dropped.test(base) ? "(dropped)," : ",");
+                SVFUtil::errs() << "I011_FACET node=" << node->getId() << " from=" << from->getId()
+                                << " anyFreed=" << anyFreed << " bases=" << bases << "\n";
+            }
             for (NodeID base : edge->getBases())
             {
                 if (dropped.test(base))

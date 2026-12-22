@@ -1614,11 +1614,17 @@ void AbstractInterpretation::markFreedMemory(SVF::Location location,
 bool AbstractInterpretation::isFreedMemory(SVF::Location location,
         const ICFGNode* node) const
 {
+    static const bool traceFree = std::getenv("AE_I011_TRACE") != nullptr;
+    if (traceFree)
+        SVFUtil::errs() << "I011_ISFREED node=" << node->getId() << " loc=" << location.id()
+                        << " traced=" << abstractTrace_.count(node) << " " << node->toString().substr(0, 200) << "\n";
     if (abstractTrace_.count(node) == 0 || location.isNull())
         return false;
     const State& current = state(node);
     if (depDual_)
         depCompareLifetime(current, location, node);
+    if (traceFree)
+        SVFUtil::errs() << "I011_ISFREED_RESULT node=" << node->getId() << " freed=" << current.lifetimes().mayBeFreed(location) << "\n";
     return current.lifetimes().mayBeFreed(location);
 }
 
