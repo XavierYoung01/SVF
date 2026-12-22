@@ -3182,17 +3182,38 @@ void AbstractInterpretation::updateStateOnGep(const GepStmt* gep)
     const auto* base = SVFUtil::cast<ValVar>(gep->getRHSVar());
     const auto bases = getAddressSet(base, node);
     auto addresses = getGepObjAddrs(base, offset, node);
-    // I-011: a base that may be inv (but not any) keeps its valid targets plus inv (getGepObjAddrs); a nonzero offset
-    // from null is not a valid pointer either, so it is inv.
+    // I-011: a base that may be inv (but not any) keeps its valid targets plus inv (getGepObjAddrs).
     const bool invBase = i011::on() && bases.mayContainRawAddress() && !bases.hasUnknownObject();
-    if (addresses.isBottom() || (!bases.isFinite() && !invBase))
-        addresses = AddressSet::top();
-    else if (bases.hasIntersection(AddressSet::singleton(Location::null())))
+    // I-011 E4: the black hole stands for an unmodelled external's pointer, `any`. Stepping `any` gives `any`; only
+    // an inv base gives inv, and null is handled below.
+    const bool anyBase = i011::on() && (bases.hasUnknownObject() ||
+                                        (bases.isFinite() && std::any_of(bases.begin(), bases.end(), [&](Location l)
     {
-        if (offset.isZero())
+        const ObjVar* object = objectAt(l);
+        return object && svfir->getBaseObject(object->getId())->isBlackHoleObj();
+    })));
+    if (!i011::on())
+    {
+        if (addresses.isBottom() || !bases.isFinite())
+            addresses = AddressSet::top();
+        else if (bases.hasIntersection(AddressSet::singleton(Location::null())))
+        {
+            if (offset.isZero())
+                addresses.insert(Location::null());
+            else
+                addresses.joinWith(AddressSet::top());
+        }
+    }
+    else
+    {
+        if (anyBase)
+            addresses.joinWith(AddressSet::objectTop());
+        if (bases.mayContainRawAddress())
+            addresses.joinWith(AddressSet::rawTop());
+        // I-011 E12 (proposed): null plus an offset is still null-derived; dereferencing it is the null-dereference
+        // error that check reports, not an unknown target. The offset facet keeps the offset.
+        if (bases.contains(Location::null()))
             addresses.insert(Location::null());
-        else
-            addresses.joinWith(i011::on() ? AddressSet::rawTop() : AddressSet::top());
     }
     // I-011 E8 (C4): the result points base offset + GEP bytes into the same object. At -field-limit=0 every GEP
     // result is its base object, so the whole byte offset goes into the facet; above it the field object holds it.
