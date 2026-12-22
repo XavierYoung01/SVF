@@ -1023,7 +1023,12 @@ void FullSparseAbstractInterpretation::storeValue(const ValVar* pointer,
         if (const ObjVar* object = objectAt(location))
             recordMemoryDefinition(*object, node);
     };
-    if (targets.hasUnknownObject())
+    // D-083 (AE_UNKNOWN_DEREF_ALARM=1): the store wrote only the known targets, so it defines only those.
+    static const bool unknownAlarm = [] { const char* e = std::getenv("AE_UNKNOWN_DEREF_ALARM"); return e && std::string(e) == "1"; }();
+    if (targets.hasUnknownObject() && unknownAlarm)
+    {
+    }
+    else if (targets.hasUnknownObject())
     {
         preCheckAll();
         for (const auto& [location, variable] : adapter_.memoryLayout().cells())

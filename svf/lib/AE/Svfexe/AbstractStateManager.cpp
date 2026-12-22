@@ -44,9 +44,94 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include "AE/Svfexe/QueryLedger.h"
+#include <set>
+#include <string>
 
 namespace SVF
 {
+
+/// D-083 (Boss #7455): unknown-target dereference alarms, and a print-only census of where unknown targets come from.
+namespace udref
+{
+bool on()
+{
+    static const bool v = [] { const char* e = std::getenv("AE_UNKNOWN_DEREF_ALARM"); return e && std::string(e) == "1"; }();
+    return v;
+}
+bool census()
+{
+    static const bool v = std::getenv("AE_UNKNOWN_DEREF_CENSUS") != nullptr;
+    return v;
+}
+/// Why weakenMemoryCell sets a pointer cell's address to Top: set by the caller for the duration of a write.
+/// P = partial or mistyped overwrite by a program store, U = store through an unknown pointer, E = external call.
+thread_local char weakenCause = 'E';
+struct CauseScope
+{
+    char saved;
+    explicit CauseScope(char c) : saved(weakenCause) { weakenCause = c; }
+    ~CauseScope() { weakenCause = saved; }
+};
+struct Site { std::set<std::string> roots; std::uint64_t hits = 0; bool store = false; std::string where; };
+struct Census
+{
+    std::mutex mutex;
+    std::map<NodeID, std::string> cellCause;  // object -> causes (P, U, E, S = a stored Top pointer value)
+    std::map<NodeID, std::string> loadReason; // load node -> reasons its pointer result is unknown
+    std::map<NodeID, Site> sites;
+    static void add(std::string& s, char c) { if (s.find(c) == std::string::npos) s += c; }
+    ~Census()
+    {
+        if (sites.empty())
+            return;
+        std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> byRoot; // root -> (sites, hits)
+        std::uint64_t stores = 0, loads = 0, hits = 0;
+        for (const auto& [id, s] : sites)
+        {
+            (s.store ? stores : loads) += 1;
+            hits += s.hits;
+            for (const std::string& r : s.roots)
+            {
+                ++byRoot[r].first;
+                byRoot[r].second += s.hits;
+            }
+        }
+        std::fprintf(stderr, "AE_UDREF_SUM sites=%zu store_sites=%llu load_sites=%llu hits=%llu\n", sites.size(),
+                     (unsigned long long)stores, (unsigned long long)loads, (unsigned long long)hits);
+        for (const auto& [r, c] : byRoot)
+            std::fprintf(stderr, "AE_UDREF_ROOT root=%s sites=%llu hits=%llu\n", r.c_str(), (unsigned long long)c.first,
+                         (unsigned long long)c.second);
+        for (const auto& [id, s] : sites)
+        {
+            std::string roots;
+            for (const std::string& r : s.roots)
+                roots += (roots.empty() ? "" : ",") + r;
+            std::fprintf(stderr, "AE_UDREF_SITE node=%u %s hits=%llu roots=%s at=%s\n", id, s.store ? "store" : "load",
+                         (unsigned long long)s.hits, roots.c_str(), s.where.c_str());
+        }
+    }
+};
+Census& table()
+{
+    static Census c;
+    return c;
+}
+void noteCell(NodeID object, char cause)
+{
+    if (!census())
+        return;
+    std::lock_guard<std::mutex> lock(table().mutex);
+    Census::add(table().cellCause[object], cause);
+}
+void noteLoad(NodeID load, char reason)
+{
+    if (!census())
+        return;
+    std::lock_guard<std::mutex> lock(table().mutex);
+    Census::add(table().loadReason[load], reason);
+}
+} // namespace udref
 
 namespace
 {
@@ -1423,7 +1508,12 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         // An addressless result from one possible cell is an unknown
         // pointer, even when a different cell supplies a known pointer.
         if (pointerResult && storedAddresses.isBottom())
+        {
             addresses.joinWith(AddressSet::top());
+            udref::noteLoad(node->getId(), 'B');
+        }
+        if (pointerResult && !storedAddresses.isFinite())
+            udref::noteLoad(node->getId(), 'C');
         if (contents.isBottom() && storedAddresses.isBottom())
             return;
         const SVFType* cellType = object ? accessCellType(*object, accessType, alignment) : nullptr;
@@ -1437,6 +1527,8 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         const auto* access = accessType ? SVFUtil::dyn_cast<SVFIntegerType>(accessType) : nullptr;
         const auto* cell = cellType ? SVFUtil::dyn_cast<SVFIntegerType>(cellType) : nullptr;
         addresses.joinWith(accessType && accessType->isPointerTy() ? AddressSet::top() : storedAddresses);
+        if (pointerResult)
+            udref::noteLoad(node->getId(), 'T');
         if (!access || !access->getBitWidth())
         {
             interval.joinWith(Interval::top());
@@ -1461,7 +1553,9 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         const SVF::AddressSet pointees = getAddressSet(pointer, node);
         if (!pointees.isFinite() || (pointerResult && pointees.isBottom()))
         {
-
+            unknownDerefAlarm(pointer, pointees, node, false);
+            if (pointerResult)
+                udref::noteLoad(node->getId(), pointees.isFinite() ? 'E' : 'D');
             interval = SVF::Interval::top();
             addresses = SVF::AddressSet::top();
             return;
@@ -1477,7 +1571,9 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
     const SVF::AddressSet pointees = getAddressSet(pointer, node);
     if (!pointees.isFinite() || (pointerResult && pointees.isBottom()))
     {
-
+        unknownDerefAlarm(pointer, pointees, node, false);
+        if (pointerResult)
+            udref::noteLoad(node->getId(), pointees.isFinite() ? 'E' : 'D');
         interval = SVF::Interval::top();
         addresses = SVF::AddressSet::top();
         return;
@@ -1491,7 +1587,10 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         if (!object || svfir->isNullOrBlkObj(object->getId()))
         {
             if (pointerResult)
+            {
                 addresses.joinWith(AddressSet::top());
+                udref::noteLoad(node->getId(), 'N');
+            }
             continue;
         }
         const bool hasSlot = denseState.memoryLayout().contains(location);
@@ -1501,7 +1600,10 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         if (observeExternalGlobalRead(*object, pointerResult, node))
         {
             if (pointerResult)
+            {
                 addresses.joinWith(AddressSet::top());
+                udref::noteLoad(node->getId(), 'G');
+            }
             else
                 interval.joinWith(unroutedInterval(accessType));
         }
@@ -1509,7 +1611,10 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
                 observeUnroutedRead(*object, pointerResult, node, denseState))
         {
             if (pointerResult)
+            {
                 addresses.joinWith(AddressSet::top());
+                udref::noteLoad(node->getId(), 'R');
+            }
             else
             {
                 interval.joinWith(unroutedInterval(accessType));
@@ -1534,7 +1639,10 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
                 if (pointerResult ? addressMayBeUninitialized : cellMayBeUninitialized)
                 {
                     if (pointerResult)
+                    {
                         addresses.joinWith(AddressSet::top());
+                        udref::noteLoad(node->getId(), 'I');
+                    }
                     else
                         interval.joinWith(unroutedInterval(accessType));
                 }
@@ -1558,7 +1666,10 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         else if (hostedArgvAllocation(object))
             joinCell(object, Interval::bottom(), hostedArgvStartupContents());
         else if (pointerResult)
+        {
             addresses.joinWith(AddressSet::top());
+            udref::noteLoad(node->getId(), 'O');
+        }
     }
 }
 
@@ -1938,7 +2049,10 @@ void AbstractInterpretation::weakenMemoryCell(
     AddressSet addresses = state.addressSet(content);
     addresses.joinWith(writtenAddresses);
     if (type && type->isPointerTy())
+    {
         addresses = AddressSet::top();
+        udref::noteCell(object.getId(), udref::weakenCause);
+    }
     assignMemoryValue(state, content, width ? integerRange(width, width != 1) : Interval::top(), addresses);
     if (mayBeUninitialized)
         state.addUninitializedNumericalAlternative(content);
@@ -2443,6 +2557,102 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
     storeValue(slot, getInterval(slot, node), value, node, slot->getType());
 }
 
+bool AbstractInterpretation::unknownDerefAlarm(const ValVar* pointer, const SVF::AddressSet& pointees,
+        const ICFGNode* node, bool store)
+{
+    if (pointees.isFinite() || (!udref::on() && !udref::census()))
+        return false;
+    if (udref::on())
+        QueryLedger::instance().alarm(node, nullptr, "unknown-target");
+    if (udref::census())
+    {
+        // Walk the pointer's definitions back to a load, call, parameter, cast or join, and name it. Fix 2: the walk
+        // reads no abstract state (a read at another node aborts under AE_OVL_STRICT, e2fsck k=4).
+        std::set<std::string> roots;
+        const ValVar* v = pointer;
+        for (int step = 0; step < 32 && v && roots.empty(); ++step)
+        {
+            const SVFStmt* in = nullptr;
+            for (const SVFStmt* st : v->getInEdges())
+                if (!SVFUtil::isa<StoreStmt>(st))
+                    in = st;
+            if (!in)
+            {
+                roots.insert(SVFUtil::isa<ArgValVar>(v) ? "param-noin" : "noin");
+                break;
+            }
+            if (const auto* load = SVFUtil::dyn_cast<LoadStmt>(in))
+            {
+                std::string why;
+                {
+                    std::lock_guard<std::mutex> lock(udref::table().mutex);
+                    why = udref::table().loadReason[load->getICFGNode()->getId()];
+                    // C: the cell held address Top; name what put it there.
+                    if (why.find('C') != std::string::npos)
+                    {
+                        std::string cells;
+                        const auto& pts = preAnalysis->getPointerAnalysis()->getPts(
+                                              SVFUtil::cast<ValVar>(load->getRHSVar())->getId());
+                        for (NodeID o : pts)
+                        {
+                            const auto found = udref::table().cellCause.find(o);
+                            if (found != udref::table().cellCause.end())
+                                for (char c : found->second)
+                                    udref::Census::add(cells, c);
+                        }
+                        why += "[" + (cells.empty() ? std::string("init") : cells) + "]";
+                    }
+                }
+                roots.insert("load:" + (why.empty() ? std::string("?") : why));
+                break;
+            }
+            if (const auto* copy = SVFUtil::dyn_cast<CopyStmt>(in))
+            {
+                if (copy->isInt2Ptr() || !copy->getRHSVar()->isPointer())
+                {
+                    roots.insert("int2ptr");
+                    break;
+                }
+                v = SVFUtil::dyn_cast<ValVar>(copy->getRHSVar());
+                continue;
+            }
+            if (const auto* gep = SVFUtil::dyn_cast<GepStmt>(in))
+            {
+                v = gep->getRHSVar();
+                continue;
+            }
+            if (const auto* ret = SVFUtil::dyn_cast<RetPE>(in))
+            {
+                const FunObjVar* callee = ret->getCallSite()->getCalledFunction();
+                roots.insert(!callee ? "ret-indirect" : SVFUtil::isExtCall(callee) ? "ret-ext:" + callee->getName()
+                             : "ret-fun");
+                break;
+            }
+            if (SVFUtil::isa<CallPE>(in))
+            {
+                roots.insert("param");
+                break;
+            }
+            if (SVFUtil::isa<MultiOpndStmt>(in))
+            {
+                roots.insert(SVFUtil::isa<SelectStmt>(in) || SVFUtil::isa<PhiStmt>(in) ? "phi-join" : "multi");
+                break;
+            }
+            roots.insert(std::string("stmt:") + std::to_string(in->getEdgeKind()));
+        }
+        if (roots.empty())
+            roots.insert("deep");
+        std::lock_guard<std::mutex> lock(udref::table().mutex);
+        udref::Site& site = udref::table().sites[node->getId()];
+        ++site.hits;
+        site.store |= store;
+        site.roots.insert(roots.begin(), roots.end());
+        if (site.where.empty())
+            site.where = (node->getFun() ? node->getFun()->getName() + " " : std::string()) + node->getSourceLoc();
+    }
+    return udref::on();
+}
+
 void AbstractInterpretation::storeValue(const ValVar* pointer,
                                         const SVF::Interval& interval,
                                         const SVF::AddressSet& addresses,
@@ -2450,6 +2660,8 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
 {
     State& denseState = ensureState(node);
     const SVF::AddressSet pointees = getAddressSet(pointer, node);
+    // D-083: report the dereference; the unknown part of the target is not written (below).
+    const bool unknownAlarm = unknownDerefAlarm(pointer, pointees, node, true);
     NodeBS weakened;
     NodeBS writtenHeapCells;
     NodeBS walkedBases;
@@ -2478,6 +2690,8 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         const ObjVar* object = objectAt(location);
         if (!object || svfir->isNullOrBlkObj(object->getId()))
             return;
+        if (!addresses.isFinite())
+            udref::noteCell(object->getId(), 'S');
         const SVF::Variable content = memoryVariable(*object, denseState);
         const auto& cellInfo = staticMemoryCell(*object);
         const SVFType* cellType = accessCellType(*object, accessType, alignment);
@@ -2565,8 +2779,14 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         weakStore(*object);
     };
 
-    if (pointees.hasUnknownObject())
+    if (pointees.hasUnknownObject() && unknownAlarm)
     {
+        // D-083: the execution through the unknown target does not happen, so nothing is written. A set holding
+        // "any object" has no separate known part (fix 1: AddressSet::locations() aborts on it).
+    }
+    else if (pointees.hasUnknownObject())
+    {
+        const udref::CauseScope cause('U');
         if (std::getenv("AE_BOX_WIDTH_CENSUS"))
         {
             auto* pta = preAnalysis->getPointerAnalysis();
@@ -2589,6 +2809,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
     }
     else
     {
+        const udref::CauseScope cause('P');
         for (SVF::Location location : pointees.locations())
             write(location);
     }

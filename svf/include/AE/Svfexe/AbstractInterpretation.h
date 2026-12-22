@@ -283,6 +283,11 @@ public:
                             const SVF::AddressSet& addresses,
                             const ICFGNode* node, const SVFType* accessType = nullptr,
                             u64_t alignment = 0);
+    /// D-083 (Boss #7455, AE_UNKNOWN_DEREF_ALARM=1): a load or store through a pointer whose target is unknown
+    /// (address Top: any object or a raw address) reports an unknown-target alarm at the node. Returns true when the
+    /// rule is on and the target is unknown; the caller then writes nothing to the unknown part (store) or yields
+    /// Top without reading memory (load). AE_UNKNOWN_DEREF_CENSUS=1 also records where the unknown target came from.
+    bool unknownDerefAlarm(const ValVar* pointer, const SVF::AddressSet& pointees, const ICFGNode* node, bool store);
 
     /// Weakens every modeled field of each possible destination object.
     void weakenByteCopyDestination(const ValVar* pointer, const ICFGNode* node);
