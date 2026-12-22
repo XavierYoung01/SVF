@@ -738,7 +738,7 @@ protected:
     /// I-011 T2/T5, what wrote a pointer cell's bytes: an external model (valid pointers, `any` + null), a program
     /// store that only partly covers the cell (a mix: inv or null), or bytes of unknown origin (memcpy of an unknown
     /// source, memset, an unanalysed callee: Top).
-    static constexpr char WeakenExternal = 'E', WeakenProgram = 'P', WeakenBytes = 'B';
+    static constexpr char WeakenExternal = 'E', WeakenProgram = 'P', WeakenBytes = 'B', WeakenZero = 'Z';
     void weakenMemoryCell(const ObjVar& object, const AddressSet& writtenAddresses,
                           const ICFGNode* node, char kind = WeakenExternal);
     /// S1 census (Room #2369, #2385; parallel-dep-20261207/review.md, "S1
@@ -782,6 +782,9 @@ protected:
     void reportUnroutedReads() const;
     /// A declaration-only global (library-owned, Room #2773).
     bool externalGlobalObject(const ObjVar&) const;
+    /// I-011 T7 (Boss #7611): storage the environment initialises before main (static storage, hosted argv,
+    /// external globals) has F = 1, so its reads carry no u-term.
+    bool environmentInitialized(const ObjVar&) const;
     /// Census of the read; true if the flag joins the full value into it.
     bool observeExternalGlobalRead(const ObjVar&, bool addressFacet, const ICFGNode*);
     std::set<std::pair<NodeID, NodeID>> externalGlobalIntegerReads_;
