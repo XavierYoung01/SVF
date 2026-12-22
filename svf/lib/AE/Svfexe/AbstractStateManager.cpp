@@ -46,6 +46,7 @@
 #include <iostream>
 #include "AE/Svfexe/QueryLedger.h"
 #include <set>
+#include <cstring>
 #include <string>
 
 namespace SVF
@@ -132,6 +133,79 @@ void noteLoad(NodeID load, char reason)
     Census::add(table().loadReason[load], reason);
 }
 } // namespace udref
+
+/// Boss #7466 (AE_INIT_TRUSTED=1): the initialization domain means what it says. Each whole-object write joins its
+/// effect into a per-base default (flow-insensitive, monotone); a cell without a value whose base has a default
+/// takes it as an initialised value. Reads use the initialised payload only (no decision-B join); a read of a cell
+/// that is only uninitialised yields bottom and is counted here (print-only).
+namespace inittrust
+{
+bool on()
+{
+    static const bool v = [] { const char* e = std::getenv("AE_INIT_TRUSTED"); return e && std::string(e) == "1"; }();
+    return v;
+}
+struct Defaults
+{
+    std::shared_mutex mutex;
+    std::map<NodeID, unsigned> effect; // base -> State::WalkEffect bits (ZeroWalk, WeakWalk)
+    unsigned all = 0;                  // a write to every cell (bytecopy-unknown, ext-all-cells, store-unknown)
+    std::mutex readMutex;
+    std::map<NodeID, std::pair<std::uint64_t, std::string>> bottomReads; // load node -> (hits, where)
+    ~Defaults()
+    {
+        if (!on())
+            return;
+        std::uint64_t hits = 0;
+        for (const auto& [id, r] : bottomReads)
+            hits += r.first;
+        std::fprintf(stderr, "AE_INIT_TRUSTED defaults=%zu all=%u uninit_only_read_sites=%zu hits=%llu\n", effect.size(),
+                     all, bottomReads.size(), (unsigned long long)hits);
+        int shown = 0;
+        for (const auto& [id, r] : bottomReads)
+            if (shown++ < 40)
+                std::fprintf(stderr, "AE_INIT_TRUSTED_BOTTOM_READ node=%u hits=%llu at=%s\n", id,
+                             (unsigned long long)r.first, r.second.c_str());
+    }
+};
+Defaults& table()
+{
+    static Defaults d;
+    return d;
+}
+void join(NodeID base, unsigned effect)
+{
+    if (!on())
+        return;
+    std::unique_lock<std::shared_mutex> lock(table().mutex);
+    table().effect[base] |= effect;
+}
+void joinAll(unsigned effect)
+{
+    if (!on())
+        return;
+    std::unique_lock<std::shared_mutex> lock(table().mutex);
+    table().all |= effect;
+}
+unsigned of(NodeID base)
+{
+    static const bool noDefault = std::getenv("AE_INIT_NODEFAULT") != nullptr; // diagnostic: reads only
+    if (noDefault)
+        return 0;
+    std::shared_lock<std::shared_mutex> lock(table().mutex);
+    const auto found = table().effect.find(base);
+    return table().all | (found == table().effect.end() ? 0u : found->second);
+}
+void noteBottomRead(const ICFGNode* node, const char* how = "load")
+{
+    std::lock_guard<std::mutex> lock(table().readMutex);
+    auto& r = table().bottomReads[node->getId()];
+    ++r.first;
+    if (r.second.empty())
+        r.second = std::string(how) + " " + (node->getFun() ? node->getFun()->getName() + " " : std::string()) +
+                   node->getSourceLoc();
+}
+} // namespace inittrust
 
 namespace
 {
@@ -811,6 +885,8 @@ SVF::Variable AbstractInterpretation::memoryVariable(
 
 bool AbstractInterpretation::needsWalkValue(const ObjVar& object, const State& state) const
 {
+    if (needsWalkDefault(object, state))
+        return true;
     if (!state.hasWalkMarkers())
         return false;
     const auto* base = staticMemoryCell(object).base;
@@ -831,9 +907,49 @@ void AbstractInterpretation::representWalkValue(const ObjVar& object, State& sta
         state.representWalkField(staticMemoryCell(object).base->getId(), object.getId());
 }
 
+bool AbstractInterpretation::needsWalkDefault(const ObjVar& object, const State& state) const
+{
+    if (!inittrust::on())
+        return false;
+    const auto* base = staticMemoryCell(object).base;
+    if (!base || (state.hasWalkMarkers() && state.walkMarker(base->getId())))
+        return false;
+    const auto content = memoryVariable(object, state);
+    return content.id() != svfir->getBlackHoleNode() && !state.hasValue(content) &&
+           inittrust::of(base->getId()) != 0;
+}
+
 void AbstractInterpretation::materializeWalkValue(const ObjVar& object, State& state) const
 {
     static const bool traceWalks = std::getenv("AE_WALK_VALUES") != nullptr;
+    // #7466: a cell without a value whose base was written whole takes the base's walk default, initialised.
+    if (needsWalkDefault(object, state))
+    {
+        const unsigned effect = inittrust::of(staticMemoryCell(object).base->getId());
+        const auto content = memoryVariable(object, state);
+        const auto* type = inferredHeapCellType(object);
+        if (!type)
+            type = boxMemoryCellType(object);
+        const auto* integer = type ? SVFUtil::dyn_cast<SVFIntegerType>(type) : nullptr;
+        const bool pointer = type && type->isPointerTy();
+        const bool exactZeroType = (integer && integer->getBitWidth()) ||
+                                   (pointer && svfir->hasZeroNullPointerLayout()) ||
+                                   content.type().kind == NumericKind::IEEEFloat;
+        State incoming = topState();
+        if ((effect & State::WeakenedAlternative) || !exactZeroType)
+        {
+            const unsigned width = integer ? integer->getBitWidth() : 0;
+            incoming.setInterval(content, width ? integerRange(width, width != 1) : Interval::top());
+            if (pointer)
+                incoming.setAddressSet(content, AddressSet::top());
+        }
+        else if (pointer)
+            incoming.setAddressSet(content, AddressSet::singleton(Location::null()));
+        else
+            incoming.setInterval(content, Interval::singleton(Rational(0)));
+        state.assignValueFrom(content, incoming, content);
+        return;
+    }
     if (!needsWalkValue(object, state))
     {
         if (traceWalks)
@@ -1225,7 +1341,9 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
     const Interval interval = read.interval(content);
     // Decision B prototype (Reviewer #4674 item 5): model and detector reads resolve a maybe-uninitialized cell as
     // loadValue does, to the type's full value.
-    if (RelationalOptions::AbsentTop() && reachable && read.numericalMayBeUninitialized(content))
+    if (inittrust::on() && reachable && interval.isBottom() && read.numericalMayBeUninitialized(content))
+        inittrust::noteBottomRead(node, "cell-interval");
+    if (RelationalOptions::AbsentTop() && !inittrust::on() && reachable && read.numericalMayBeUninitialized(content))
     {
         Interval joined = interval;
         joined.joinWith(unroutedInterval(boxMemoryCellType(*var)));
@@ -1285,7 +1403,7 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     materializeWalkValue(*var, read);
     const SVF::Variable content = memoryVariable(*var, read);
     SVF::AddressSet contents = read.addressSet(content);
-    if (RelationalOptions::AbsentTop() && reachable &&
+    if (RelationalOptions::AbsentTop() && !inittrust::on() && reachable &&
             (static_cast<unsigned>(read.addressInitialization().value(content)) &
              static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
         return AddressSet::top();
@@ -1507,6 +1625,11 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
     {
         // An addressless result from one possible cell is an unknown
         // pointer, even when a different cell supplies a known pointer.
+        if (inittrust::on() && contents.isBottom() && storedAddresses.isBottom())
+        {
+            inittrust::noteBottomRead(node);
+            return;
+        }
         if (pointerResult && storedAddresses.isBottom())
         {
             addresses.joinWith(AddressSet::top());
@@ -1630,7 +1753,7 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
             // Decision B prototype (Reviewer #4574 part (b)): a cell that may be uninitialized on some path reads as
             // the type's full value, as the unrouted branch above does; the Box getter returns only the initialized
             // payload.
-            if (RelationalOptions::AbsentTop() && !recursiveLocalMustWritten(*object, pointer, node))
+            if (RelationalOptions::AbsentTop() && !inittrust::on() && !recursiveLocalMustWritten(*object, pointer, node))
             {
                 const bool addressMayBeUninitialized =
                     (static_cast<unsigned>(denseState.addressInitialization().value(content)) &
@@ -1905,6 +2028,9 @@ bool s1CensusOn()
 
 void AbstractInterpretation::s1Walk(const BaseObjVar* base, const ICFGNode* node, const char* kind) const
 {
+    // #7466: every whole-object write passes here; "zero" records its own effect, "interior" is a read.
+    if (base && inittrust::on() && std::strcmp(kind, "zero") != 0 && std::strcmp(kind, "interior") != 0)
+        inittrust::join(base->getId(), State::WeakWalk);
     if (!base || !s1CensusOn())
         return;
     std::lock_guard<std::mutex> guard(s1Mutex_);
@@ -1930,6 +2056,15 @@ void AbstractInterpretation::s1Walk(const BaseObjVar* base, const ICFGNode* node
 
 void AbstractInterpretation::s1WalkAll(const ICFGNode* node, const char* kind) const
 {
+    inittrust::joinAll(State::WeakWalk);
+    if (inittrust::on() && node && std::getenv("AE_INIT_ALL_SITES"))
+    {
+        static std::mutex m;
+        static std::set<NodeID> seen;
+        std::lock_guard<std::mutex> lock(m);
+        if (seen.insert(node->getId()).second)
+            std::fprintf(stderr, "AE_INIT_ALL_CELLS kind=%s node=%u %s\n", kind, node->getId(), node->toString().substr(0, 220).c_str());
+    }
     if (!s1CensusOn())
         return;
     std::lock_guard<std::mutex> guard(s1Mutex_);
@@ -2140,6 +2275,7 @@ void AbstractInterpretation::zeroMemoryObject(const BaseObjVar& base, const ICFG
     const bool strongZero = whole &&
                             (globalWhole ||
                              canStrongStore(AddressSet::singleton(adapter_.location(base)), base, state));
+    inittrust::join(base.getId(), strongZero ? State::ZeroWalk : State::WeakWalk);
     recordWalk(state, base, strongZero ? State::ZeroWalk : State::WeakWalk, fields, strongZero);
 }
 
@@ -2490,8 +2626,14 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
     // walk has no value until a write reaches it.
     const auto slotAddresses = [&](const State& slotState, const ObjVar& object)
     {
+        if (needsWalkDefault(object, slotState))
+        {
+            State copy = slotState;
+            materializeWalkValue(object, copy);
+            return copy.addressSet(memoryVariable(object, copy));
+        }
         const SVF::Variable content = memoryVariable(object, slotState);
-        if (RelationalOptions::AbsentTop() &&
+        if (RelationalOptions::AbsentTop() && !inittrust::on() &&
                 (static_cast<unsigned>(slotState.addressInitialization().value(content)) &
                  static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
             return AddressSet::top();

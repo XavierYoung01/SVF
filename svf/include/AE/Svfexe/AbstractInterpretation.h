@@ -287,6 +287,8 @@ public:
     /// (address Top: any object or a raw address) reports an unknown-target alarm at the node. Returns true when the
     /// rule is on and the target is unknown; the caller then writes nothing to the unknown part (store) or yields
     /// Top without reading memory (load). AE_UNKNOWN_DEREF_CENSUS=1 also records where the unknown target came from.
+    /// #7466 (AE_INIT_TRUSTED=1): the cell has no value and its base has a whole-object walk default.
+    bool needsWalkDefault(const ObjVar& object, const State& state) const;
     bool unknownDerefAlarm(const ValVar* pointer, const SVF::AddressSet& pointees, const ICFGNode* node, bool store);
 
     /// Weakens every modeled field of each possible destination object.

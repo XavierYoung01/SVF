@@ -1509,7 +1509,11 @@ bool AbstractInterpretation::recordBranchRefinement(
     Interval value = incoming.interval(content);
     // Decision B prototype (-ae-absent-top): the refined cell is assigned as initialized, so a maybe-uninitialized
     // cell starts from Top, not only its initialized payload.
-    if (RelationalOptions::AbsentTop() && incoming.numericalMayBeUninitialized(content))
+    static const bool initTrusted = [] { const char* e = std::getenv("AE_INIT_TRUSTED"); return e && std::string(e) == "1"; }();
+    if (initTrusted && value.isBottom() && incoming.numericalMayBeUninitialized(content) && loadIcfg)
+        std::fprintf(stderr, "AE_INIT_TRUSTED_BOTTOM_REFINE node=%u at=%s\n", loadIcfg->getId(),
+                     loadIcfg->getSourceLoc().c_str());
+    if (RelationalOptions::AbsentTop() && !initTrusted && incoming.numericalMayBeUninitialized(content))
     {
         // Skip only for a direct load of a must-written recursive local (Reviewer #4701).
         const SVFVar* pointer = nullptr;
