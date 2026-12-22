@@ -150,3 +150,38 @@ Predictions, tiny/ind_sib.c (targets H and W, W calls H with the same input), 20
   Not traced; a guess is the parked stale-exit difference (a hit's stored exit can carry a few more top cells than
   a fresh run's, so the order of hits and fresh runs can change a caller's loop passes without moving a row).
 - panel b8: misses 297 / 371 as at t1, skip_ancestor 0, visits 1.03-1.04x.
+
+## Boss #7735 item 2: where barcode's leftover b8 visits come from (written 23:45, before the runs)
+
+Counts only (Mac, ps16 = 266b05ac + AE_VISIT_COUNTS usable at n threads). barcode off, t1 against b8 x3.
+Hypothesis (Boss): the parked stale-exit cells. A memo hit hands the caller the stored exit, which can hold a few
+more top-valued cells than a fresh run of the same input. At t1 a fixed set of calls run fresh and the rest hit;
+at b8 the thread that registers first runs fresh and the others wait and hit, so some callers that ran fresh at
+t1 now take the stored exit, and their loops can need more passes.
+Predictions:
+- The extra visits sit in a few functions whose loops call memoized callees (Barcode_Encode's loop and the
+  encoders), and the callees' own visits do not grow.
+- At t1 in check mode (AE_EXACT_MEMO_CHECK=1), the callees whose hits differ from a fresh run are callees of those
+  loops.
+
+### First outcome and the next test (written 23:52)
+- The extra b8 visits sit inside the indirect call's targets (Barcode_ean_encode +5-10%, i25 +15%, cbr +9-13%,
+  Barcode_128_make_array +17-26%, the 128 encoders), not in Barcode_Encode's loop. Misses equal t1, so the same
+  bodies run more passes. First prediction half right (the encoders, yes; the caller's loop, no).
+- t1 check mode: 8,277 hits re-run, 4,457 differ, all in side tables: memo contexts 213, support 4,244, states 0.
+  So the stored exits carry no extra top cells on barcode; the parked stale-cell finding does not apply as stated.
+Next test (counts only, barcode off, t1 against b8 x3): if order-dependent side tables steer the component memo,
+then with the component memo off (-ae-component-memo=false) b8/t1 visits fall to 1.00-1.01; with the exact memo
+off (AE_EXACT_MEMO=0) also 1.00-1.01. If either stays near 1.07, the cause is elsewhere.
+
+### Outcome (Mac, ps16, barcode off, counts; every b8 ledger equal to its t1)
+| run | t1 visits | b8 visits (3 runs) | b8 / t1 |
+|---|---|---|---|
+| as measured (key, wait) | 62,870 | 67,270-67,330 | 1.07 |
+| component memo off | 65,484 | 70,048-70,326 | 1.07 |
+| exact memo off | 437,762 | 508,029-508,486 | 1.16 |
+Both predictions missed: neither memo explains the excess. With no exact memo at all it grows, so it is not the
+stale-exit difference and not order-dependent side tables. It comes from running the targets' activations at the
+same time; the growth is again inside the encoders and their helpers (width_of_partial, Barcode_a_or_b).
+Not traced further (time box). A guess to check: shared tables that grow during a loop (the global GEP-offset
+table; growths=6 at t1 and b8 alike, but at b8 a sibling's loop can be mid-pass when one grows, and re-runs).

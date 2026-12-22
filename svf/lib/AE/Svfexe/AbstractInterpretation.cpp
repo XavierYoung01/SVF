@@ -103,6 +103,7 @@ struct VisitCounts
 {
     struct Entry { unsigned long long n = 0; std::string fun, loc; unsigned id = 0; };
     std::unordered_map<const SVF::ICFGNode*, Entry> nodes;
+    std::mutex mutex; // taken only with several threads (Boss #7735: per-function visits at T8)
     ~VisitCounts()
     {
         if (nodes.empty())
@@ -1691,9 +1692,13 @@ void AbstractInterpretation::handleICFGNode(const ICFGNode* node)
     __atomic_fetch_add(&stat->getBlockTrace(), 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&stat->getICFGNodeTrace(), 1, __ATOMIC_RELAXED);
     static const bool countVisits = std::getenv("AE_VISIT_COUNTS") != nullptr;
-    if (countVisits && !(pre::inPhase() && pre::threads() > 1)) // a plain map: one thread only
+    if (countVisits)
     {
-        auto& entry = visitCounts().nodes[node];
+        VisitCounts& counts = visitCounts();
+        std::unique_lock<std::mutex> lock(counts.mutex, std::defer_lock);
+        if (pre::inPhase() && pre::threads() > 1)
+            lock.lock();
+        auto& entry = counts.nodes[node];
         if (entry.n++ == 0)
         {
             entry.id = node->getId();
