@@ -147,6 +147,31 @@ AddressSet anyOrNull()
     any.insert(Location::null());
     return any;
 }
+
+/// D-087 (I-011 T2): scalar class of a declared type, arrays stripped. 1 = integer, 2 = pointer, 0 = anything else
+/// (aggregate, floating point, unknown), which is never filtered.
+int effectiveClass(const SVFType* type)
+{
+    while (type && type->isArrayTy())
+        type = SVFUtil::cast<SVFArrayType>(type)->getTypeOfElement();
+    if (!type)
+        return 0;
+    if (type->isPointerTy())
+        return 2;
+    return SVFUtil::isa<SVFIntegerType>(type) ? 1 : 0;
+}
+
+/// D-087: the `any` part of a non-character integer store skips declared pointer cells, and a pointer store skips
+/// declared integer cells (C11 6.5p7). Character stores (1 byte), unknown access types and cells without a declared
+/// type (heap: the effective type follows the last store, 6.5p6) are still written.
+bool effectiveTypeExcludes(const SVFType* access, const SVFType* declared)
+{
+    const int store = effectiveClass(access);
+    if (store == 0 || (store == 1 && access->getByteSize() <= 1))
+        return false;
+    const int cell = effectiveClass(declared);
+    return cell != 0 && cell != store;
+}
 } // namespace
 
 namespace inittrust
@@ -3141,6 +3166,15 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         {
 
             (void)content;
+            if (i011::on() && accessType)
+                if (const auto* object = objectAt(location); object && !svfir->isNullOrBlkObj(object->getId()))
+                {
+                    const auto& cellInfo = staticMemoryCell(*object);
+                    if (!cellInfo.heapType && !cellInfo.base->isHeap() &&
+                            heapRecordLayouts_.find(cellInfo.base->getId()) == heapRecordLayouts_.end() &&
+                            effectiveTypeExcludes(accessType, cellInfo.boxType))
+                        continue;
+                }
             if (RelationalOptions::WalkMarkers())
                 if (const auto* object = objectAt(location); object && !svfir->isNullOrBlkObj(object->getId()))
                     walkedBases.set(staticMemoryCell(*object).base->getId());
