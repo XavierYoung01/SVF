@@ -1024,7 +1024,9 @@ void FullSparseAbstractInterpretation::storeValue(const ValVar* pointer,
             recordMemoryDefinition(*object, node);
     };
     // D-083 (AE_UNKNOWN_DEREF_ALARM=1): the store wrote only the known targets, so it defines only those.
-    static const bool unknownAlarm = [] { const char* e = std::getenv("AE_UNKNOWN_DEREF_ALARM"); return e && std::string(e) == "1"; }();
+    // I-011 (AE_I011=1) never drops an `any` target, so it keeps the all-cells definitions.
+    static const bool unknownAlarm = [] { const char* e = std::getenv("AE_UNKNOWN_DEREF_ALARM"); return e && std::string(e) == "1"; }() &&
+                                     !i011::on();
     if (targets.hasUnknownObject() && unknownAlarm)
     {
     }

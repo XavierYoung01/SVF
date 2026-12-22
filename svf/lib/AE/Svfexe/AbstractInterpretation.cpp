@@ -1509,7 +1509,9 @@ bool AbstractInterpretation::recordBranchRefinement(
     Interval value = incoming.interval(content);
     // Decision B prototype (-ae-absent-top): the refined cell is assigned as initialized, so a maybe-uninitialized
     // cell starts from Top, not only its initialized payload.
-    static const bool initTrusted = [] { const char* e = std::getenv("AE_INIT_TRUSTED"); return e && std::string(e) == "1"; }();
+    // D-084 payload-only reads; I-011 (AE_I011=1) keeps the u-term (C2).
+    static const bool initTrusted = [] { const char* e = std::getenv("AE_INIT_TRUSTED"); return e && std::string(e) == "1"; }() &&
+                                    !i011::on();
     if (initTrusted && value.isBottom() && incoming.numericalMayBeUninitialized(content) && loadIcfg)
         std::fprintf(stderr, "AE_INIT_TRUSTED_BOTTOM_REFINE node=%u at=%s\n", loadIcfg->getId(),
                      loadIcfg->getSourceLoc().c_str());
@@ -3168,14 +3170,17 @@ void AbstractInterpretation::updateStateOnGep(const GepStmt* gep)
     const auto* base = SVFUtil::cast<ValVar>(gep->getRHSVar());
     const auto bases = getAddressSet(base, node);
     auto addresses = getGepObjAddrs(base, offset, node);
-    if (addresses.isBottom() || !bases.isFinite())
+    // I-011: a base that may be inv (but not any) keeps its valid targets plus inv (getGepObjAddrs); a nonzero offset
+    // from null is not a valid pointer either, so it is inv.
+    const bool invBase = i011::on() && bases.mayContainRawAddress() && !bases.hasUnknownObject();
+    if (addresses.isBottom() || (!bases.isFinite() && !invBase))
         addresses = AddressSet::top();
     else if (bases.hasIntersection(AddressSet::singleton(Location::null())))
     {
         if (offset.isZero())
             addresses.insert(Location::null());
         else
-            addresses.joinWith(AddressSet::top());
+            addresses.joinWith(i011::on() ? AddressSet::rawTop() : AddressSet::top());
     }
     updateAddressSet(gep->getLHSVar(), addresses, node);
 }
@@ -3789,7 +3794,14 @@ void AbstractInterpretation::updateStateOnCopy(const CopyStmt* copy)
     }
     else if (copy->getCopyKind() == CopyStmt::INTTOPTR)
     {
-        // Preserve the existing policy: no value is assigned by this cast.
+        // Preserve the existing policy: no value is assigned by this cast. I-011 (claim boundary): an int->ptr value is
+        // any valid exposed pointer or null; left unassigned it read as bottom, so a store through it wrote nothing.
+        if (i011::on())
+        {
+            AddressSet any = AddressSet::objectTop();
+            any.insert(Location::null());
+            updateAddressSet(lhsVar, any, node);
+        }
     }
     else if (copy->isPtr2Int())
     {

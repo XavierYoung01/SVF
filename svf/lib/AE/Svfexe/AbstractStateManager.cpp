@@ -140,10 +140,20 @@ void noteLoad(NodeID load, char reason)
 /// that is only uninitialised yields bottom and is counted here (print-only).
 namespace inittrust
 {
-bool on()
+bool trusted()
 {
     static const bool v = [] { const char* e = std::getenv("AE_INIT_TRUSTED"); return e && std::string(e) == "1"; }();
     return v;
+}
+/// The per-base walk value W(b) (I-011 T5, T8): on with AE_INIT_TRUSTED=1 or AE_I011=1.
+bool on()
+{
+    return trusted() || i011::on();
+}
+/// D-084's payload-only reads (#7466). I-011 C2 withdraws them: with AE_I011=1 reads keep the u-term (T4).
+bool payloadOnly()
+{
+    return trusted() && !i011::on();
 }
 struct Defaults
 {
@@ -489,8 +499,12 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
 {
     const SVF::AddressSet bases = getAddressSet(pointer, node);
     SVF::AddressSet result = SVF::AddressSet::bottom();
-    if (offset.isBottom() || !bases.isFinite())
+    // I-011: an inv base stays inv after pointer arithmetic; its valid part keeps its targets.
+    const bool invPart = i011::on() && bases.mayContainRawAddress() && !bases.hasUnknownObject();
+    if (offset.isBottom() || (!bases.isFinite() && !invPart))
         return result;
+    if (invPart)
+        result.joinWith(SVF::AddressSet::rawTop());
     const auto endpoint = [](const SVF::Bound& bound)
     {
         return bound.isMinusInfinity() ? std::numeric_limits<s64_t>::min() :
@@ -507,7 +521,7 @@ SVF::AddressSet AbstractInterpretation::getGepObjAddrs(
     const auto lower = std::clamp(endpoint(offset.lower()), minimum, limit);
     const auto upper = singleton ? lower : std::min(endpoint(offset.upper()), limit);
     for (APOffset index = lower; index <= upper; ++index)
-        for (SVF::Location location : bases)
+        for (SVF::Location location : bases.locations())
         {
             const ObjVar* object = objectAt(location);
             if (!object || svfir->isNullOrBlkObj(object->getId()))
@@ -947,7 +961,12 @@ void AbstractInterpretation::materializeWalkValue(const ObjVar& object, State& s
             incoming.setAddressSet(content, AddressSet::singleton(Location::null()));
         else
             incoming.setInterval(content, Interval::singleton(Rational(0)));
-        state.assignValueFrom(content, incoming, content);
+        // I-011 T8: an absent cell is (W(b), not F(b)). F(b) = 1 only for a global (T7: every byte starts as 0 and
+        // weak writes keep F); elsewhere the cell keeps its uninitialised alternative, so a read adds the u-term.
+        if (i011::on() && !staticMemoryCell(object).base->isGlobalObj())
+            state.joinValueFrom(content, incoming, content);
+        else
+            state.assignValueFrom(content, incoming, content);
         return;
     }
     if (!needsWalkValue(object, state))
@@ -1341,9 +1360,10 @@ SVF::Interval AbstractInterpretation::getInterval(const ObjVar* var,
     const Interval interval = read.interval(content);
     // Decision B prototype (Reviewer #4674 item 5): model and detector reads resolve a maybe-uninitialized cell as
     // loadValue does, to the type's full value.
-    if (inittrust::on() && reachable && interval.isBottom() && read.numericalMayBeUninitialized(content))
+    if (inittrust::payloadOnly() && reachable && interval.isBottom() && read.numericalMayBeUninitialized(content))
         inittrust::noteBottomRead(node, "cell-interval");
-    if (RelationalOptions::AbsentTop() && !inittrust::on() && reachable && read.numericalMayBeUninitialized(content))
+    if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() && reachable &&
+            read.numericalMayBeUninitialized(content))
     {
         Interval joined = interval;
         joined.joinWith(unroutedInterval(boxMemoryCellType(*var)));
@@ -1403,10 +1423,15 @@ SVF::AddressSet AbstractInterpretation::getAddressSet(const ObjVar* var,
     materializeWalkValue(*var, read);
     const SVF::Variable content = memoryVariable(*var, read);
     SVF::AddressSet contents = read.addressSet(content);
-    if (RelationalOptions::AbsentTop() && !inittrust::on() && reachable &&
+    if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() && reachable &&
             (static_cast<unsigned>(read.addressInitialization().value(content)) &
              static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
-        return AddressSet::top();
+    {
+        // I-011 T4: read(v, u) = v + inv. Decision B's Top swallowed v (C3: p = buf read as Top, not {buf} + inv).
+        if (!i011::on())
+            return AddressSet::top();
+        contents.joinWith(AddressSet::rawTop());
+    }
     // A sparse route can start at a later write, and subobjects may use
     // separate cells. The vector summary still includes its startup values.
     if (hostedArgvAllocation(var))
@@ -1625,14 +1650,16 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
     {
         // An addressless result from one possible cell is an unknown
         // pointer, even when a different cell supplies a known pointer.
-        if (inittrust::on() && contents.isBottom() && storedAddresses.isBottom())
+        if (inittrust::payloadOnly() && contents.isBottom() && storedAddresses.isBottom())
         {
             inittrust::noteBottomRead(node);
             return;
         }
-        if (pointerResult && storedAddresses.isBottom())
+        // I-011 T4: bytes that hold a number, read as a pointer, are inv (or null when zero); a cell with no payload
+        // at all contributes only its u-term, added by the caller.
+        if (pointerResult && storedAddresses.isBottom() && !(i011::on() && contents.isBottom()))
         {
-            addresses.joinWith(AddressSet::top());
+            addresses.joinWith(i011::on() ? AddressSet::rawOrNull() : AddressSet::top());
             udref::noteLoad(node->getId(), 'B');
         }
         if (pointerResult && !storedAddresses.isFinite())
@@ -1649,7 +1676,15 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
 
         const auto* access = accessType ? SVFUtil::dyn_cast<SVFIntegerType>(accessType) : nullptr;
         const auto* cell = cellType ? SVFUtil::dyn_cast<SVFIntegerType>(cellType) : nullptr;
-        addresses.joinWith(accessType && accessType->isPointerTy() ? AddressSet::top() : storedAddresses);
+        // I-011 (byte semantics): a pointer read over bytes that are not one pointer's fragments is inv (null when
+        // zero); the cell's own pointer value stays possible.
+        if (pointerResult && i011::on())
+        {
+            addresses.joinWith(storedAddresses);
+            addresses.joinWith(AddressSet::rawOrNull());
+        }
+        else
+            addresses.joinWith(accessType && accessType->isPointerTy() ? AddressSet::top() : storedAddresses);
         if (pointerResult)
             udref::noteLoad(node->getId(), 'T');
         if (!access || !access->getBitWidth())
@@ -1669,11 +1704,28 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         else
             interval.joinWith(integerRange(width, width != 1));
     };
+    // I-011 T3: a target that may be inv raises unknown-target and continues with P' = P without inv. If nothing is
+    // left, no error-free execution reaches the read and its value is bottom. `any` is kept (read below as Top).
+    const auto checkedTargets = [&](SVF::AddressSet pointees, bool& none)
+    {
+        none = false;
+        if (!i011::on() || !pointees.mayContainRawAddress() || pointees.hasUnknownObject())
+            return pointees;
+        unknownDerefAlarm(pointer, pointees, node, false);
+        SVF::AddressSet valid = SVF::AddressSet::bottom();
+        for (SVF::Location location : pointees.locations())
+            valid.insert(location);
+        none = valid.isBottom();
+        return valid;
+    };
+    bool noValidTarget = false;
     if (!adapter_.contains(*pointer))
     {
         interval = SVF::Interval::bottom();
         addresses = SVF::AddressSet::bottom();
-        const SVF::AddressSet pointees = getAddressSet(pointer, node);
+        const SVF::AddressSet pointees = checkedTargets(getAddressSet(pointer, node), noValidTarget);
+        if (noValidTarget)
+            return;
         if (!pointees.isFinite() || (pointerResult && pointees.isBottom()))
         {
             unknownDerefAlarm(pointer, pointees, node, false);
@@ -1691,7 +1743,13 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
         return;
     }
     State& denseState = ensureState(node);
-    const SVF::AddressSet pointees = getAddressSet(pointer, node);
+    const SVF::AddressSet pointees = checkedTargets(getAddressSet(pointer, node), noValidTarget);
+    if (noValidTarget)
+    {
+        interval = SVF::Interval::bottom();
+        addresses = SVF::AddressSet::bottom();
+        return;
+    }
     if (!pointees.isFinite() || (pointerResult && pointees.isBottom()))
     {
         unknownDerefAlarm(pointer, pointees, node, false);
@@ -1753,7 +1811,8 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
             // Decision B prototype (Reviewer #4574 part (b)): a cell that may be uninitialized on some path reads as
             // the type's full value, as the unrouted branch above does; the Box getter returns only the initialized
             // payload.
-            if (RelationalOptions::AbsentTop() && !inittrust::on() && !recursiveLocalMustWritten(*object, pointer, node))
+            if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() &&
+                    !recursiveLocalMustWritten(*object, pointer, node))
             {
                 const bool addressMayBeUninitialized =
                     (static_cast<unsigned>(denseState.addressInitialization().value(content)) &
@@ -1763,7 +1822,8 @@ void AbstractInterpretation::loadValue(const ValVar* pointer, const SVFType* acc
                 {
                     if (pointerResult)
                     {
-                        addresses.joinWith(AddressSet::top());
+                        // I-011 T4: an indeterminate pointer is inv, not any.
+                        addresses.joinWith(i011::on() ? AddressSet::rawTop() : AddressSet::top());
                         udref::noteLoad(node->getId(), 'I');
                     }
                     else
@@ -2230,7 +2290,7 @@ void AbstractInterpretation::s1Report() const
 }
 
 void AbstractInterpretation::weakenMemoryCell(
-    const ObjVar& object, const AddressSet& writtenAddresses, const ICFGNode* node)
+    const ObjVar& object, const AddressSet& writtenAddresses, const ICFGNode* node, bool programStore)
 {
     auto& state = ensureState(node);
     if (!state.memoryLayout().contains(adapter_.location(object)))
@@ -2252,7 +2312,17 @@ void AbstractInterpretation::weakenMemoryCell(
     addresses.joinWith(writtenAddresses);
     if (type && type->isPointerTy())
     {
-        addresses = AddressSet::top();
+        // I-011 T2: a program store's mixed bytes make the pointer inv (or null when the bytes are zero); the old and
+        // written values stay. An external or whole-object model writes valid pointers (`any`, claim boundary).
+        if (!i011::on())
+            addresses = AddressSet::top();
+        else if (programStore)
+            addresses.joinWith(AddressSet::rawOrNull());
+        else
+        {
+            addresses.joinWith(AddressSet::objectTop());
+            addresses.insert(Location::null());
+        }
         udref::noteCell(object.getId(), udref::weakenCause);
     }
     assignMemoryValue(state, content, width ? integerRange(width, width != 1) : Interval::top(), addresses);
@@ -2700,10 +2770,16 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
             return copy.addressSet(memoryVariable(object, copy));
         }
         const SVF::Variable content = memoryVariable(object, slotState);
-        if (RelationalOptions::AbsentTop() && !inittrust::on() &&
+        if (RelationalOptions::AbsentTop() && !inittrust::payloadOnly() &&
                 (static_cast<unsigned>(slotState.addressInitialization().value(content)) &
                  static_cast<unsigned>(InitializationState::Uninitialized)) != 0)
-            return AddressSet::top();
+        {
+            if (!i011::on())
+                return AddressSet::top();
+            AddressSet held = slotState.addressSet(content); // I-011 T4: v + inv
+            held.joinWith(AddressSet::rawTop());
+            return held;
+        }
         return slotState.addressSet(content);
     };
     if (flags & ExternalArgWrite::Self)
@@ -2769,9 +2845,14 @@ void AbstractInterpretation::storeExternalAlias(const CallICFGNode* call, u32_t 
 bool AbstractInterpretation::unknownDerefAlarm(const ValVar* pointer, const SVF::AddressSet& pointees,
         const ICFGNode* node, bool store)
 {
+    // I-011 T3: the alarm is owed exactly when the target may be inv (mayContainRawAddress). The inv part is dropped by
+    // the caller; an `any` target (hasUnknownObject) raises nothing and is still read or written whole (C3).
+    const bool model = i011::on();
+    if (model && pointees.mayContainRawAddress())
+        QueryLedger::instance().alarm(node, nullptr, "unknown-target");
     if (pointees.isFinite() || (!udref::on() && !udref::census()))
         return false;
-    if (udref::on())
+    if (udref::on() && !model)
         QueryLedger::instance().alarm(node, nullptr, "unknown-target");
     if (udref::census())
     {
@@ -2859,7 +2940,7 @@ bool AbstractInterpretation::unknownDerefAlarm(const ValVar* pointer, const SVF:
         if (site.where.empty())
             site.where = (node->getFun() ? node->getFun()->getName() + " " : std::string()) + node->getSourceLoc();
     }
-    return udref::on();
+    return udref::on() && !model;
 }
 
 void AbstractInterpretation::storeValue(const ValVar* pointer,
@@ -2926,7 +3007,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
                             recordMemoryDefinition(*alias, node);
                         }
                         else
-                            weakenMemoryCell(*alias, addresses, node);
+                            weakenMemoryCell(*alias, addresses, node, true);
                     }
             return;
         }
@@ -2939,7 +3020,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
             for (NodeID id : overlapping)
                 if (weakened.test_and_set(id))
                     if (const auto* affected = svfir->getObjVar(id))
-                        weakenMemoryCell(*affected, addresses, node);
+                        weakenMemoryCell(*affected, addresses, node, true);
             return;
         }
         const auto cell = heapRecordLayouts_.find(cellInfo.base->getId());
@@ -2961,7 +3042,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
                     if (member && member->getConstantFieldIdx() != 0)
                         continue;
                     if (accessType && !SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType))
-                        weakenMemoryCell(*alias, addresses, node);
+                        weakenMemoryCell(*alias, addresses, node, true);
                     else
                     {
                         weakStore(*alias);
@@ -2972,7 +3053,7 @@ void AbstractInterpretation::storeValue(const ValVar* pointer,
         }
         if (accessType && !SVFIRAdapter::isCompatibleMemoryAccess(accessType, cellType))
         {
-            weakenMemoryCell(*object, addresses, node);
+            weakenMemoryCell(*object, addresses, node, true);
             return;
         }
         if (canStrongStore(pointees, *object, denseState, programStoreType_ ? accessType : nullptr))
