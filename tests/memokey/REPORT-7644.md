@@ -35,9 +35,9 @@ It does not run tasks of other graphs. Such a task would execute on top of the w
 
 **Programs:** 240 runs on CSE gx10 (EPYC 9254, 24 CPUs, no other user's job on the node).
 - Every ledger equals k1, and k1 is equal across the 5 repeats.
-- e2fsck (job 102261) is still waiting for a node with no other user's job.
+- e2fsck (k=4): 38 runs on CSE gx08 (job 102323, binary ae-0c62e9fe, no other user's job on the node; minimum of 3, load 1.1–3.0). Every ledger equals k1, and k1 is equal across the 3 repeats.
 
-## Speedup (phase time, minimum of 5; load 0.5–2.2)
+## Speedup (phase time, minimum of 5, e2fsck minimum of 3; load 0.5–3.0)
 
 Arms:
 - k = the key with the wait;
@@ -54,14 +54,16 @@ Arms:
 | e2ps | i011 | 0.44 | 1.03 | 1.18 | 1.30 | 1.25 | 3.4 | 0.99 | 1.27–1.36 | 20–24 (14–19) |
 | panel | off | 0.50 | 0.97 | 1.46 | 1.63 | 1.62 | 42.8 | 1.03–1.04 | 1.63–1.79 | 26–43 (20–35) |
 | panel | i011 | 0.41 | 0.97 | 0.99 | 1.26 | 1.28 | 9.5 | 1.01–1.02 | 1.07–1.11 | 17–20 (16–20) |
+| e2fsck | off | 71.59 | 0.99 | 1.12 | 1.39 | 1.36 | 1.6 | 1.00–1.01 | 1.07–1.08 | 24–25 (20–22) |
+| e2fsck | i011 | 69.57 | 0.99 | 1.22 | 1.40 | 1.38 | 1.5 | 1.01–1.02 | 1.04–1.05 | 18–19 (16–17) |
 
-The full table, with o1 and o1/k1, is in [cse-memokey-fl-ps-b.md](cse-memokey-fl-ps-b.md).
+The four small programs are minimum of 5 at load 0.5–2.2 (gx10); e2fsck is minimum of 3 at load 1.1–3.0 (gx08). The full tables, with o1 and o1/k1, are in [cse-memokey-fl-ps-b.md](cse-memokey-fl-ps-b.md) and [cse-memokey-fl-ps-a2.md](cse-memokey-fl-ps-a2.md).
 
 ## Reading
 
 - **The wait removes the duplicate work.** Visits at 8 threads are 0.97–1.06× of one thread, against 1.07–2.75× without it.
-- **The speedup rises only a little.** T1/T8 is 1.13–1.72, against 0.89–1.63 without the wait. The largest gains are where the duplicates were worst: udlfb with I011 goes from 0.89 to 1.62, and barcode from 0.93–1.01 to 1.13–1.15.
+- **The speedup rises only a little.** T1/T8 is 1.13–1.72 (e2fsck 1.39–1.40), against 0.89–1.63 without the wait (e2fsck 1.36–1.38). The largest gains are where the duplicates were worst: udlfb with I011 goes from 0.89 to 1.62, and barcode from 0.93–1.01 to 1.13–1.15.
 - **What is left is the ceiling measured before.** Work/span at one thread on these four programs is 1.4–3.9 (barcode 1.52 and 1.44, udlfb 3.68 and 3.92). It is set by loops that form one dependence SCC and run as one task.
-- **T1/T2 is below 1 on barcode and panel.** This is runtime overhead where there is almost nothing to run in parallel.
+- **T1/T2 is at or below 1 on barcode, panel and e2fsck.** At 2 threads, user time is about equal to wall time, so the second thread is almost never busy. The cause is not yet known.
 - **Most waits find nothing else to run in their own graph and sleep** (idle_waits is close to waits). There are 11–49 waits per run; their sleeping time is not measured.
-- **Absolute gain over this morning's engine (o1 ÷ k8): 3.4–43×.** Panel's 43 is mostly the key: o1/k1 = 26.
+- **Absolute gain over this morning's engine (o1 ÷ k8): 3.4–43× on the four small programs, 1.5–1.6× on e2fsck.** Panel's 43 is mostly the key: o1/k1 = 26. On e2fsck the key alone gives 1.1–1.2× (o1/k1).
