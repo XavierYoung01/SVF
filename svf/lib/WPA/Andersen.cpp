@@ -446,29 +446,31 @@ void Andersen::initialize()
     /// Initialize worklist
     processAllAddr();
 
-    // I-011 (AE_I011=1, Boss #7537 item 2, E6): an int->ptr value is `any`: a valid pointer to any exposed object.
-    // Give each INTTOPTR result every data base object, so MemSSA's defs/uses (and the sparse routes built from them)
-    // of a store or load through it cover every object (Theorem 3 D1). Function objects are not included (claim
-    // boundary: a call through an int->ptr value is not modelled).
+    // I-011 (AE_I011=1, Boss #7537 item 2, E6): an int->ptr value is `any`, a valid pointer to an exposed object
+    // (claim boundary PNVI-ae-udi: an object is exposed once its address is converted to an integer). Every ptrtoint
+    // operand flows into one hub, the hub into every inttoptr result, so MemSSA's defs/uses of a store or load through
+    // it (and the sparse routes built from them) cover the exposed objects (Theorem 3 D1). O(#casts) edges.
     static const bool i011 = [] { const char* e = std::getenv("AE_I011"); return e && std::string(e) == "1"; }();
     if (i011)
     {
-        std::vector<NodeID> exposed;
-        for (auto it = pag->begin(), eit = pag->end(); it != eit; ++it)
-            if (const auto* base = SVFUtil::dyn_cast<BaseObjVar>(it->second))
-                if (!base->isFunction() && !pag->isNullOrBlkObj(base->getId()))
-                    exposed.push_back(base->getId());
+        std::vector<NodeID> sources, results;
         for (const SVFStmt* stmt : pag->getSVFStmtSet(SVFStmt::Copy))
         {
             const auto* copy = SVFUtil::cast<CopyStmt>(stmt);
-            if (copy->getCopyKind() != CopyStmt::INTTOPTR)
-                continue;
-            const NodeID dst = sccRepNode(copy->getLHSVarID());
-            bool changed = false;
-            for (NodeID obj : exposed)
-                changed |= addPts(dst, obj);
-            if (changed)
-                pushIntoWorklist(dst);
+            if (copy->isPtr2Int())
+                sources.push_back(copy->getRHSVarID());
+            else if (copy->getCopyKind() == CopyStmt::INTTOPTR)
+                results.push_back(copy->getLHSVarID());
+        }
+        if (!sources.empty() && !results.empty())
+        {
+            const NodeID hub = results.front();
+            for (NodeID source : sources)
+                if (consCG->addCopyCGEdge(sccRepNode(source), sccRepNode(hub)))
+                    pushIntoWorklist(sccRepNode(source));
+            for (NodeID result : results)
+                if (result != hub && consCG->addCopyCGEdge(sccRepNode(hub), sccRepNode(result)))
+                    pushIntoWorklist(sccRepNode(hub));
         }
     }
 }
