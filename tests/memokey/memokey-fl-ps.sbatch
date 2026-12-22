@@ -20,6 +20,9 @@
 #   o1            input key off (trunk's call-string key), one thread (this morning's engine)
 #   s1            key on, one thread, AE_PRE_SPAN=1 AE_PRE_LOOPSPAN=1 (Boss #7670; repeat 1 only, a diagnostic)
 #   i1 i2 i8      as kN plus AE_PRE_IDLE=1 (Boss #7697 item 3: where threads sleep; print-only)
+#   xN pN bN      as kN plus AE_PRE_INDIRECT=1 (x), AE_PRE_SPARE=1 (p), or both (b) (Boss #7697 items 1 and 2)
+#   xiN piN biN   the same plus AE_PRE_IDLE=1 (probe columns)
+# An arm is <letters><threads>.
 # ARMS (default "k1 k2 k4 k8 n8 o1") are rotated per repeat; EXTRA (default "s1") runs once, in the first repeat.
 # Every ledger is compared by key (kind, id, site, outcome) with k1 of the same flag and repeat, and k1 with repeat 1's.
 # Usage: sbatch --chdir=<m3-harness dir> --export=ALL,HASH=<hash>[,REPEATS=..][,FLAGS=..] memokey-ps.sbatch <list> <run>
@@ -43,9 +46,14 @@ echo "env ${base_env[*]} [AE_I011=1] [AE_MEMO_INPUT_KEY=1 [AE_MEMO_INFLIGHT=1]] 
 one() { # one <name> <rep> <flag> <arm>
   local name=$1 rep=$2 f=$3 a=$4 out=$run/$1.r$2.$3.$4 envs=("${base_env[@]}")
   [ "$f" = i011 ] && envs+=(AE_I011=1)
-  case $a in k*|n*|s*|i*) envs+=(AE_MEMO_INPUT_KEY=1) ;; esac
-  case $a in k*) envs+=(AE_MEMO_INFLIGHT=1) ;; s*) envs+=(AE_PRE_SPAN=1 AE_PRE_LOOPSPAN=1) ;; i*) envs+=(AE_MEMO_INFLIGHT=1 AE_PRE_IDLE=1) ;; esac
-  envs+=("AE_PRE_THREADS=${a:1}")
+  local tag=${a%%[0-9]*} th=${a##*[!0-9]}
+  case $tag in o) ;; *) envs+=(AE_MEMO_INPUT_KEY=1) ;; esac
+  case $tag in n|o|s) ;; *) envs+=(AE_MEMO_INFLIGHT=1) ;; esac
+  case $tag in s) envs+=(AE_PRE_SPAN=1 AE_PRE_LOOPSPAN=1) ;; esac
+  case $tag in i|*i) envs+=(AE_PRE_IDLE=1) ;; esac
+  case $tag in x*|b*) envs+=(AE_PRE_INDIRECT=1) ;; esac
+  case $tag in p*|b*) envs+=(AE_PRE_SPARE=1) ;; esac
+  envs+=("AE_PRE_THREADS=$th")
   local kf=(); [ "${kk[$name]}" != inf ] && kf=("-ae-context-depth=${kk[$name]}")
   local jobs; jobs=$(squeue -h -w "$(hostname -s)" -o '%u:%i:%C' | tr '\n' ' ')
   rm -f "$out.tsv"
@@ -69,6 +77,8 @@ for rep in $reps; do
       fl=$(grep -o 'waits=[0-9]* wait_hits=[0-9]* wait_no_entry=[0-9]* helped_tasks=[0-9]* idle_waits=[0-9]*' "$out.err" | head -1)
       fl="$fl $(grep -o 'slept_s=[0-9.]* waited_s=[0-9.]*' "$out.err" | head -1)"
       fl="$fl $(grep -o 'own_wait_slept_s=[0-9.]* own_wait_slept_others_ready_s=[0-9.]* own_wait_sleeps=[0-9]* own_wait_slept_others_queued_s=[0-9.]* worker_idle_s=[0-9.]*' "$out.err" | head -1)"
+      fl="$fl $(grep -o 'peak_threads=[0-9]* peak_running=[0-9]* running_avg=[0-9.]* pool_wall_s=[0-9.]* spares=[0-9]* parks=[0-9]* slot_waits=[0-9]* slot_wait_s=[0-9.]*' "$out.err" | head -1)"
+      fl="$fl $(grep -o 'AE_PRE_INDIRECT_RUNS calls=[0-9]*' "$out.err" | head -1 | sed 's/AE_PRE_INDIRECT_RUNS calls/indirect_calls/')"
       echo "$name r$rep $f $a $(cat "$out.rc") $(tail -1 "$out.time") $ph ${st#AE_EXACT_MEMO } $nv $fl vs-k1=$(compare "$run/$name.r$rep.$f.k1.tsv" "$out.tsv")" >> "$run/summary.txt"
     done
     [ "$rep" != "$first" ] && echo "$name r$rep $f k1 vs-r$first=$(compare "$run/$name.r$first.$f.k1.tsv" "$run/$name.r$rep.$f.k1.tsv")" >> "$run/summary.txt"
