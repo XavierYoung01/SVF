@@ -134,6 +134,8 @@ public:
     ~FullSparseAbstractInterpretation() override;
 protected:
     bool mergeStatesFromPredecessors(const ICFGNode* node) override;
+    /// AE_FACET_REUSE (Boss #7720): reuse a node's last facet-step result when its inputs are the same objects.
+    static bool facetReuseOn();
     /// -ae-sparse-routes (J1): whether a route leaving the passed edge's
     /// branch on that edge would count, by the merge's own branch test.
     bool isArmLive(const IntraCFGEdge* passed);
