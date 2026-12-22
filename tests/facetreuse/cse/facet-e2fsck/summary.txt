@@ -1,0 +1,23 @@
+OSS__e2fsprogs-1.45.0__e2fsck.bc r1 i1 rc=0 real=86.16 user=83.59 sys=2.53 maxrss_kb=4765708 setup_s=8.55094 phase_s=76.6174  hits=1599 misses=2034  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r1 b1 rc=0 real=86.84 user=84.29 sys=2.51 maxrss_kb=4479336 setup_s=12.9316 phase_s=72.953  hits=2390 misses=1072  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r1 f1 rc=0 real=74.33 user=71.74 sys=2.55 maxrss_kb=4545520 setup_s=12.9248 phase_s=60.1016  hits=2390 misses=1072 AE_FACET_REUSE,hits=73201,misses=27053,same_content=14016,freed_hits=49568,freed_misses=27864 vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r1 i8 rc=0 real=69.05 user=86.91 sys=4.75 maxrss_kb=5692244 setup_s=8.56929 phase_s=59.3084  hits=1610 misses=2034  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r1 b8 rc=0 real=66.00 user=88.74 sys=4.88 maxrss_kb=5267044 setup_s=12.8488 phase_s=52.0338  hits=2397 misses=1072  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r1 f8 rc=0 real=56.84 user=76.43 sys=4.59 maxrss_kb=5279672 setup_s=12.8197 phase_s=42.5373  hits=2394 misses=1072 AE_FACET_REUSE,hits=73156,misses=27209,same_content=14378,freed_hits=49277,freed_misses=28276 vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r1 x1 rc=0 real=85.47 user=82.83 sys=2.60 maxrss_kb=4479092 setup_s=12.879 phase_s=71.6308  hits=2390 misses=1072  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r2 i1 rc=0 real=84.99 user=82.15 sys=2.80 maxrss_kb=4765240 setup_s=8.52666 phase_s=75.4671  hits=1599 misses=2034  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r2 b1 rc=0 real=85.56 user=83.07 sys=2.45 maxrss_kb=4480596 setup_s=12.9248 phase_s=71.6753  hits=2390 misses=1072  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r2 f1 rc=0 real=74.74 user=72.13 sys=2.58 maxrss_kb=4544992 setup_s=12.8546 phase_s=60.5845  hits=2390 misses=1072 AE_FACET_REUSE,hits=73201,misses=27053,same_content=14016,freed_hits=49568,freed_misses=27864 vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r2 i8 rc=0 real=69.21 user=87.14 sys=4.91 maxrss_kb=5822628 setup_s=8.53831 phase_s=59.4736  hits=1613 misses=2034  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r2 b8 rc=0 real=66.28 user=88.70 sys=4.87 maxrss_kb=5367444 setup_s=12.8967 phase_s=52.2662  hits=2394 misses=1072  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r2 f8 rc=0 real=58.36 user=79.11 sys=4.49 maxrss_kb=4995744 setup_s=13.1101 phase_s=43.7687  hits=2396 misses=1072 AE_FACET_REUSE,hits=73212,misses=27267,same_content=14399,freed_hits=49452,freed_misses=28225 vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r2 x1 rc=0 real=86.15 user=83.59 sys=2.52 maxrss_kb=4478788 setup_s=12.9401 phase_s=72.2378  hits=2390 misses=1072  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r2 b1 vs-r1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r3 i1 rc=0 real=85.70 user=82.90 sys=2.76 maxrss_kb=4765224 setup_s=8.50718 phase_s=76.2017  hits=1599 misses=2034  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r3 b1 rc=0 real=86.24 user=83.67 sys=2.53 maxrss_kb=4478864 setup_s=13.027 phase_s=72.2337  hits=2390 misses=1072  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r3 f1 rc=0 real=74.59 user=71.92 sys=2.63 maxrss_kb=4544680 setup_s=12.8439 phase_s=60.448  hits=2390 misses=1072 AE_FACET_REUSE,hits=73201,misses=27053,same_content=14016,freed_hits=49568,freed_misses=27864 vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r3 i8 rc=0 real=69.23 user=86.41 sys=5.04 maxrss_kb=5802240 setup_s=8.55854 phase_s=59.4673  hits=1613 misses=2034  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r3 b8 rc=0 real=65.70 user=88.81 sys=4.83 maxrss_kb=5178504 setup_s=12.8871 phase_s=51.69  hits=2395 misses=1072  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r3 f8 rc=0 real=56.94 user=76.99 sys=4.63 maxrss_kb=5131584 setup_s=12.8623 phase_s=42.5878  hits=2399 misses=1072 AE_FACET_REUSE,hits=73414,misses=27285,same_content=14445,freed_hits=49726,freed_misses=28268 vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r3 x1 rc=0 real=85.69 user=83.06 sys=2.59 maxrss_kb=4478080 setup_s=12.9139 phase_s=71.8202  hits=2390 misses=1072  vs-b1=equal
+OSS__e2fsprogs-1.45.0__e2fsck.bc r3 b1 vs-r1=equal

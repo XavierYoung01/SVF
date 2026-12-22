@@ -43,6 +43,7 @@
 #include <set>
 #include <utility>
 #include <atomic>
+#include <unordered_map>
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -1367,6 +1368,85 @@ bool FullSparseAbstractInterpretation::lacksMemoryRoute(
     return false;
 }
 
+// AE_FACET_REUSE (Boss #7720): per node, the last facet step's inputs (as size-map and lifetime handles) and its
+// result. Lifetime handles take part only when some input carries a freed mark, the only case that writes them.
+namespace facetreuse
+{
+using Handle = BoxAddressDomain::SharedAllocationSizes;
+using Life = LifetimeDomain::Handle;
+struct In
+{
+    const SparseObjEdge* edge;
+    Handle sizes;
+    Life life; // empty unless this input carries a freed mark
+    bool freed;
+    NodeBS dropped;
+};
+struct Entry
+{
+    Handle before;
+    Life beforeLife; // empty unless anyFreed
+    bool anyFreed = false;
+    std::size_t objects = 0; // SVFIR node count when anyFreed: a new field object would change the release set
+    std::vector<In> ins;
+    Handle result;
+    Life resultLife;
+    bool sameKey(const Entry& other) const
+    {
+        if (before != other.before || anyFreed != other.anyFreed || objects != other.objects ||
+                !(beforeLife == other.beforeLife) ||
+                ins.size() != other.ins.size())
+            return false;
+        for (std::size_t i = 0; i < ins.size(); ++i)
+            if (ins[i].edge != other.ins[i].edge || ins[i].sizes != other.ins[i].sizes ||
+                    ins[i].freed != other.ins[i].freed || !(ins[i].life == other.ins[i].life) ||
+                    !(ins[i].dropped == other.ins[i].dropped))
+                return false;
+        return true;
+    }
+};
+std::atomic<std::uint64_t> hits{0}, misses{0}, sameContent{0}, freedHits{0}, freedMisses{0};
+// Shared by all worker threads, so a node's last step is found whichever thread runs it next. An entry is immutable
+// once stored; a lookup copies its pointer under the shard lock and compares outside it.
+struct Shard
+{
+    std::mutex lock;
+    std::unordered_map<NodeID, std::shared_ptr<const Entry>> entries;
+};
+constexpr std::size_t shardCount = 64;
+Shard shards[shardCount];
+std::shared_ptr<const Entry> lookup(NodeID node)
+{
+    Shard& shard = shards[node % shardCount];
+    std::lock_guard<std::mutex> guard(shard.lock);
+    const auto found = shard.entries.find(node);
+    return found == shard.entries.end() ? nullptr : found->second;
+}
+void store(NodeID node, std::shared_ptr<const Entry> entry)
+{
+    Shard& shard = shards[node % shardCount];
+    std::lock_guard<std::mutex> guard(shard.lock);
+    shard.entries[node] = std::move(entry);
+}
+struct Report
+{
+    ~Report()
+    {
+        if (std::getenv("AE_FACET_REUSE") && std::string(std::getenv("AE_FACET_REUSE")) != "0")
+            std::fprintf(stderr, "AE_FACET_REUSE hits=%llu misses=%llu same_content=%llu freed_hits=%llu freed_misses=%llu\n",
+                         (unsigned long long)hits.load(), (unsigned long long)misses.load(),
+                         (unsigned long long)sameContent.load(), (unsigned long long)freedHits.load(),
+                         (unsigned long long)freedMisses.load());
+    }
+} report;
+} // namespace facetreuse
+
+bool FullSparseAbstractInterpretation::facetReuseOn()
+{
+    static const bool on = [] { const char* v = std::getenv("AE_FACET_REUSE"); return v && *v && *v != '0'; }();
+    return on;
+}
+
 bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     const ICFGNode* node)
 {
@@ -1448,6 +1528,48 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
     // contents are mapped (a freed object's contents live in the black-hole cell).
     // The meta graph (Logan #6525) carries them when built.
     const SparseObjGraph& facetRoutes = metaRoutes_ ? *metaRoutes_ : *objRoutes_;
+    // One route edge's lifetimes and sizes into the merged state (the facet step's body).
+    const auto applyFacets = [&](const SparseObjEdge* edge, const State* input, const NodeBS& dropped, bool anyFreed)
+    {
+        for (NodeID base : edge->getBases())
+        {
+            if (dropped.test(base))
+                continue;
+            if (anyFreed)
+            {
+                const BaseObjVar* baseObject = svfir->getBaseObject(base);
+                const auto release = [&](NodeID id)
+                {
+                    const auto* object = svfir->getObjVar(id);
+                    if (!object)
+                        return;
+                    const Location location = adapter_.location(*object);
+                    if (input->lifetimes().mayBeFreed(location))
+                        merged.lifetimes().release(location);
+                };
+                release(base);
+                for (NodeID id : svfir->getAllFieldsObjVars(baseObject))
+                    release(id);
+            }
+            if (const Interval* size = input->allocationSize(base))
+                merged.observeAllocationSize(base, *size);
+        }
+    };
+    static const bool traceFacet = std::getenv("AE_I011_TRACE") != nullptr;
+    // AE_FACET_REUSE=1 (Boss #7720): the edges' decisions are taken first; when no input carries a freed mark, the
+    // sizes this step produces depend only on the merged state's sizes before it and, per contributing edge, on the
+    // edge, its dropped bases and its input's size map. If all of these are the same objects as at this node's
+    // last facet step (on this thread), the result is that step's result and is reused. Size maps are shared and
+    // copied on write, and the cache holds every map it compares, so an equal handle means equal content.
+    const bool reuse = facetReuseOn() && !traceFacet;
+    struct FacetIn
+    {
+        const SparseObjEdge* edge;
+        const State* input;
+        NodeBS dropped;
+        bool anyFreed;
+    };
+    std::vector<FacetIn> facetIns;
     if (depCtl_)
         for (const auto* edge : facetRoutes.getInputs(node))
         {
@@ -1471,9 +1593,8 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                         (decision == BranchMemory::Unrefined && !PreserveFeasibleBranchMemory()))
                     continue;
             }
-            const NodeBS dropped = cappedExit ? NodeBS() : droppedOn(facetRoutes, edge);
+            NodeBS dropped = cappedExit ? NodeBS() : droppedOn(facetRoutes, edge);
             const bool anyFreed = !input->lifetimes().isBottom();
-            static const bool traceFacet = std::getenv("AE_I011_TRACE") != nullptr;
             if (traceFacet)
             {
                 std::string bases;
@@ -1482,30 +1603,61 @@ bool FullSparseAbstractInterpretation::mergeStatesFromPredecessors(
                 SVFUtil::errs() << "I011_FACET node=" << node->getId() << " from=" << from->getId()
                                 << " anyFreed=" << anyFreed << " bases=" << bases << "\n";
             }
-            for (NodeID base : edge->getBases())
-            {
-                if (dropped.test(base))
-                    continue;
-                if (anyFreed)
-                {
-                    const BaseObjVar* baseObject = svfir->getBaseObject(base);
-                    const auto release = [&](NodeID id)
-                    {
-                        const auto* object = svfir->getObjVar(id);
-                        if (!object)
-                            return;
-                        const Location location = adapter_.location(*object);
-                        if (input->lifetimes().mayBeFreed(location))
-                            merged.lifetimes().release(location);
-                    };
-                    release(base);
-                    for (NodeID id : svfir->getAllFieldsObjVars(baseObject))
-                        release(id);
-                }
-                if (const Interval* size = input->allocationSize(base))
-                    merged.observeAllocationSize(base, *size);
-            }
+            if (reuse)
+                facetIns.push_back({edge, input, std::move(dropped), anyFreed});
+            else
+                applyFacets(edge, input, dropped, anyFreed);
         }
+    if (depCtl_ && reuse)
+    {
+        bool anyFreed = false;
+        for (const FacetIn& in : facetIns)
+            anyFreed = anyFreed || in.anyFreed;
+        facetreuse::Entry key;
+        key.before = merged.allocationSizesHandle();
+        key.anyFreed = anyFreed;
+        if (anyFreed)
+        {
+            key.beforeLife = merged.lifetimes().handle();
+            key.objects = svfir->getTotalNodeNum();
+        }
+        key.ins.reserve(facetIns.size());
+        for (const FacetIn& in : facetIns)
+            key.ins.push_back({in.edge, in.input->allocationSizesHandle(),
+                               in.anyFreed ? in.input->lifetimes().handle() : facetreuse::Life{}, in.anyFreed,
+                               in.dropped});
+        const std::shared_ptr<const facetreuse::Entry> found = facetreuse::lookup(node->getId());
+        if (found && found->sameKey(key))
+        {
+            ++(anyFreed ? facetreuse::freedHits : facetreuse::hits);
+            merged.adoptAllocationSizes(found->result);
+            if (anyFreed)
+                merged.lifetimes().adopt(found->resultLife);
+        }
+        else
+        {
+            ++(anyFreed ? facetreuse::freedMisses : facetreuse::misses);
+            for (const FacetIn& in : facetIns)
+                applyFacets(in.edge, in.input, in.dropped, in.anyFreed);
+            // Keep one handle per content: an equal result takes the previous result's handle, so the nodes
+            // that read this one see the same objects as before.
+            if (found)
+            {
+                const bool sameSizes = merged.sameAllocationSizesAs(found->result);
+                if (sameSizes)
+                    merged.adoptAllocationSizes(found->result);
+                if (anyFreed && found->anyFreed &&
+                        merged.lifetimes().handle().sameContent(found->resultLife))
+                    merged.lifetimes().adopt(found->resultLife);
+                if (sameSizes)
+                    ++facetreuse::sameContent;
+            }
+            key.result = merged.allocationSizesHandle();
+            if (anyFreed)
+                key.resultLife = merged.lifetimes().handle();
+            facetreuse::store(node->getId(), std::make_shared<const facetreuse::Entry>(std::move(key)));
+        }
+    }
     const bool targetAllLive = merged.lifetimes().isBottom();
     const NodeID blackHole = svfir->getBlackHoleNode();
     CensusAt censusAt(node);

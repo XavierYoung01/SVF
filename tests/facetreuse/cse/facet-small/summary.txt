@@ -1,0 +1,390 @@
+udlfb r1 i1 rc=0 real=8.77 user=8.52 sys=0.24 maxrss_kb=335140 setup_s=0.277074 phase_s=8.39371  hits=2348 misses=1702  vs-b1=equal
+udlfb r1 b1 rc=0 real=3.08 user=2.95 sys=0.12 maxrss_kb=213040 setup_s=0.319354 phase_s=2.6939  hits=1100 misses=387  vs-b1=equal
+udlfb r1 f1 rc=0 real=3.10 user=2.95 sys=0.14 maxrss_kb=214544 setup_s=0.323596 phase_s=2.70216  hits=1100 misses=387 AE_FACET_REUSE,hits=36712,misses=9564,same_content=2464,freed_hits=0,freed_misses=0 vs-b1=equal
+udlfb r1 i8 rc=0 real=2.76 user=9.58 sys=1.30 maxrss_kb=697596 setup_s=0.280777 phase_s=2.33419  hits=2456 misses=1702  vs-b1=equal
+udlfb r1 b8 rc=0 real=2.03 user=3.27 sys=0.45 maxrss_kb=384296 setup_s=0.316797 phase_s=1.61076  hits=1144 misses=387  vs-b1=equal
+udlfb r1 f8 rc=0 real=2.32 user=3.20 sys=0.46 maxrss_kb=384252 setup_s=0.320494 phase_s=1.909  hits=1156 misses=387 AE_FACET_REUSE,hits=37146,misses=10177,same_content=2891,freed_hits=0,freed_misses=0 vs-b1=equal
+udlfb r1 x1 rc=0 real=3.10 user=2.93 sys=0.16 maxrss_kb=213932 setup_s=0.323145 phase_s=2.7041  hits=1100 misses=387  vs-b1=equal
+barcode-0.96 r1 i1 rc=0 real=4.63 user=4.10 sys=0.52 maxrss_kb=796736 setup_s=0.431093 phase_s=4.07171  hits=1180 misses=407  vs-b1=equal
+barcode-0.96 r1 b1 rc=0 real=4.46 user=3.99 sys=0.46 maxrss_kb=739792 setup_s=0.537659 phase_s=3.80181  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r1 f1 rc=0 real=4.30 user=3.76 sys=0.52 maxrss_kb=722976 setup_s=0.53735 phase_s=3.62048  hits=1067 misses=194 AE_FACET_REUSE,hits=50382,misses=16628,same_content=4642,freed_hits=0,freed_misses=0 vs-b1=equal
+barcode-0.96 r1 i8 rc=0 real=4.05 user=4.52 sys=0.95 maxrss_kb=1069264 setup_s=0.435696 phase_s=3.44274  hits=1180 misses=407  vs-b1=equal
+barcode-0.96 r1 b8 rc=0 real=4.18 user=4.51 sys=0.89 maxrss_kb=947184 setup_s=0.543791 phase_s=3.48156  hits=1069 misses=194  vs-b1=equal
+barcode-0.96 r1 f8 rc=0 real=4.35 user=4.15 sys=1.00 maxrss_kb=1063980 setup_s=0.546048 phase_s=3.61457  hits=1067 misses=194 AE_FACET_REUSE,hits=50303,misses=16707,same_content=4684,freed_hits=0,freed_misses=0 vs-b1=equal
+barcode-0.96 r1 x1 rc=0 real=4.44 user=3.95 sys=0.48 maxrss_kb=740576 setup_s=0.554274 phase_s=3.76577  hits=1067 misses=194  vs-b1=equal
+e2ps-4.34 r1 i1 rc=0 real=1.04 user=0.90 sys=0.13 maxrss_kb=277552 setup_s=0.335093 phase_s=0.638143  hits=217 misses=87  vs-b1=equal
+e2ps-4.34 r1 b1 rc=0 real=1.26 user=1.13 sys=0.12 maxrss_kb=263688 setup_s=0.48455 phase_s=0.708013  hits=193 misses=49  vs-b1=equal
+e2ps-4.34 r1 f1 rc=0 real=1.11 user=1.00 sys=0.10 maxrss_kb=246216 setup_s=0.488843 phase_s=0.548661  hits=193 misses=49 AE_FACET_REUSE,hits=14241,misses=6424,same_content=827,freed_hits=0,freed_misses=0 vs-b1=equal
+e2ps-4.34 r1 i8 rc=0 real=0.85 user=1.01 sys=0.22 maxrss_kb=306684 setup_s=0.336208 phase_s=0.4425  hits=217 misses=87  vs-b1=equal
+e2ps-4.34 r1 b8 rc=0 real=1.02 user=1.23 sys=0.22 maxrss_kb=283040 setup_s=0.482483 phase_s=0.464992  hits=190 misses=49  vs-b1=equal
+e2ps-4.34 r1 f8 rc=0 real=0.96 user=1.10 sys=0.16 maxrss_kb=262320 setup_s=0.484218 phase_s=0.39242  hits=190 misses=49 AE_FACET_REUSE,hits=13423,misses=7239,same_content=1526,freed_hits=0,freed_misses=0 vs-b1=equal
+e2ps-4.34 r1 x1 rc=0 real=1.25 user=1.07 sys=0.18 maxrss_kb=263048 setup_s=0.488569 phase_s=0.700471  hits=193 misses=49  vs-b1=equal
+panel r1 i1 rc=0 real=1.38 user=1.32 sys=0.06 maxrss_kb=164628 setup_s=0.14442 phase_s=1.18888  hits=5925 misses=2327  vs-b1=equal
+panel r1 b1 rc=0 real=0.71 user=0.64 sys=0.06 maxrss_kb=105604 setup_s=0.172832 phase_s=0.502817  hits=2125 misses=297  vs-b1=equal
+panel r1 f1 rc=0 real=0.70 user=0.67 sys=0.02 maxrss_kb=103976 setup_s=0.179701 phase_s=0.486009  hits=2125 misses=297 AE_FACET_REUSE,hits=22788,misses=6820,same_content=2540,freed_hits=0,freed_misses=0 vs-b1=equal
+panel r1 i8 rc=0 real=0.76 user=1.75 sys=0.33 maxrss_kb=226088 setup_s=0.149468 phase_s=0.545943  hits=6652 misses=2327  vs-b1=equal
+panel r1 b8 rc=0 real=0.51 user=0.69 sys=0.18 maxrss_kb=145520 setup_s=0.174846 phase_s=0.296596  hits=2196 misses=297  vs-b1=equal
+panel r1 f8 rc=0 real=0.50 user=0.79 sys=0.07 maxrss_kb=139312 setup_s=0.175094 phase_s=0.284456  hits=2161 misses=297 AE_FACET_REUSE,hits=23117,misses=6823,same_content=2521,freed_hits=0,freed_misses=0 vs-b1=equal
+panel r1 x1 rc=0 real=0.71 user=0.66 sys=0.04 maxrss_kb=105492 setup_s=0.176011 phase_s=0.49949  hits=2125 misses=297  vs-b1=equal
+memo_sizes r1 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27172 setup_s=0.0099504 phase_s=0.0011335  hits=2 misses=4  vs-b1=equal
+memo_sizes r1 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=28032 setup_s=0.00966443 phase_s=0.000620949  hits=4 misses=1  vs-b1=equal
+memo_sizes r1 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27976 setup_s=0.010115 phase_s=0.00071333  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=47,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes r1 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27996 setup_s=0.0100142 phase_s=0.00133393  hits=2 misses=4  vs-b1=equal
+memo_sizes r1 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27164 setup_s=0.00990166 phase_s=0.00107415  hits=4 misses=1  vs-b1=equal
+memo_sizes r1 f8 rc=0 real=0.01 user=0.00 sys=0.01 maxrss_kb=27908 setup_s=0.0104049 phase_s=0.00113294  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=47,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes r1 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27828 setup_s=0.00982632 phase_s=0.000626419  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r1 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27208 setup_s=0.00967245 phase_s=0.000550719  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r1 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27152 setup_s=0.00976492 phase_s=0.000546259  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r1 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27916 setup_s=0.0100371 phase_s=0.000573279  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=33,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes_nomalloc r1 i8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27164 setup_s=0.0097003 phase_s=0.000749209  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r1 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27184 setup_s=0.00988145 phase_s=0.00101421  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r1 f8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27208 setup_s=0.0102409 phase_s=0.00103927  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=33,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes_nomalloc r1 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27124 setup_s=0.00981224 phase_s=0.000532079  hits=4 misses=1  vs-b1=equal
+facet_merge r1 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27164 setup_s=0.00992749 phase_s=0.00062273  hits=0 misses=0  vs-b1=equal
+facet_merge r1 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27968 setup_s=0.0100796 phase_s=0.000712069  hits=0 misses=0  vs-b1=equal
+facet_merge r1 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27924 setup_s=0.0101185 phase_s=0.000643459  hits=0 misses=0 AE_FACET_REUSE,hits=26,misses=20,same_content=7,freed_hits=18,freed_misses=10 vs-b1=equal
+facet_merge r1 i8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27208 setup_s=0.00974937 phase_s=0.000829769  hits=0 misses=0  vs-b1=equal
+facet_merge r1 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27140 setup_s=0.0100286 phase_s=0.000880649  hits=0 misses=0  vs-b1=equal
+facet_merge r1 f8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27908 setup_s=0.0101856 phase_s=0.000876589  hits=0 misses=0 AE_FACET_REUSE,hits=26,misses=20,same_content=7,freed_hits=18,freed_misses=10 vs-b1=equal
+facet_merge r1 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27856 setup_s=0.00966131 phase_s=0.000587309  hits=0 misses=0  vs-b1=equal
+t2_nested r1 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27880 setup_s=0.00984401 phase_s=0.000532079  hits=0 misses=0  vs-b1=equal
+t2_nested r1 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27200 setup_s=0.00937868 phase_s=0.000521499  hits=0 misses=0  vs-b1=equal
+t2_nested r1 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27900 setup_s=0.00985329 phase_s=0.000563889  hits=0 misses=0 AE_FACET_REUSE,hits=104,misses=20,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t2_nested r1 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27164 setup_s=0.00975296 phase_s=0.000726539  hits=0 misses=0  vs-b1=equal
+t2_nested r1 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27180 setup_s=0.0097032 phase_s=0.000832269  hits=0 misses=0  vs-b1=equal
+t2_nested r1 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27136 setup_s=0.00984948 phase_s=0.000852449  hits=0 misses=0 AE_FACET_REUSE,hits=104,misses=20,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t2_nested r1 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27892 setup_s=0.00944006 phase_s=0.00051539  hits=0 misses=0  vs-b1=equal
+t3_ctx r1 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27828 setup_s=0.00997239 phase_s=0.000597969  hits=0 misses=3  vs-b1=equal
+t3_ctx r1 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27140 setup_s=0.009711 phase_s=0.000582669  hits=0 misses=3  vs-b1=equal
+t3_ctx r1 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27148 setup_s=0.00996849 phase_s=0.000615639  hits=0 misses=3 AE_FACET_REUSE,hits=129,misses=23,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t3_ctx r1 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27828 setup_s=0.00992132 phase_s=0.000819239  hits=0 misses=3  vs-b1=equal
+t3_ctx r1 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27880 setup_s=0.00991624 phase_s=0.000868699  hits=0 misses=3  vs-b1=equal
+t3_ctx r1 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27192 setup_s=0.0101157 phase_s=0.000957359  hits=0 misses=3 AE_FACET_REUSE,hits=129,misses=23,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t3_ctx r1 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27172 setup_s=0.00956863 phase_s=0.000575739  hits=0 misses=3  vs-b1=equal
+t4_loopcall r1 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27140 setup_s=0.00991836 phase_s=0.0003768  hits=2 misses=2  vs-b1=equal
+t4_loopcall r1 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27172 setup_s=0.00963301 phase_s=0.000352889  hits=2 misses=2  vs-b1=equal
+t4_loopcall r1 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27908 setup_s=0.00989895 phase_s=0.0003912  hits=2 misses=2 AE_FACET_REUSE,hits=38,misses=20,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+t4_loopcall r1 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27176 setup_s=0.00978215 phase_s=0.00056453  hits=2 misses=2  vs-b1=equal
+t4_loopcall r1 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27996 setup_s=0.00985745 phase_s=0.000593139  hits=2 misses=2  vs-b1=equal
+t4_loopcall r1 f8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27132 setup_s=0.0101127 phase_s=0.000640759  hits=2 misses=2 AE_FACET_REUSE,hits=38,misses=20,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+t4_loopcall r1 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27128 setup_s=0.00966858 phase_s=0.00035834  hits=2 misses=2  vs-b1=equal
+udlfb r2 i1 rc=0 real=8.74 user=8.52 sys=0.22 maxrss_kb=335152 setup_s=0.278306 phase_s=8.36664  hits=2348 misses=1702  vs-b1=equal
+udlfb r2 b1 rc=0 real=3.10 user=2.94 sys=0.14 maxrss_kb=213736 setup_s=0.320192 phase_s=2.70729  hits=1100 misses=387  vs-b1=equal
+udlfb r2 f1 rc=0 real=3.11 user=2.91 sys=0.19 maxrss_kb=215312 setup_s=0.321969 phase_s=2.71262  hits=1100 misses=387 AE_FACET_REUSE,hits=36712,misses=9564,same_content=2464,freed_hits=0,freed_misses=0 vs-b1=equal
+udlfb r2 i8 rc=0 real=2.89 user=10.06 sys=1.08 maxrss_kb=688392 setup_s=0.275707 phase_s=2.46598  hits=2455 misses=1702  vs-b1=equal
+udlfb r2 b8 rc=0 real=2.06 user=3.32 sys=0.43 maxrss_kb=361208 setup_s=0.317959 phase_s=1.65415  hits=1154 misses=387  vs-b1=equal
+udlfb r2 f8 rc=0 real=2.06 user=3.24 sys=0.50 maxrss_kb=401236 setup_s=0.325779 phase_s=1.64439  hits=1158 misses=387 AE_FACET_REUSE,hits=37162,misses=10128,same_content=2851,freed_hits=0,freed_misses=0 vs-b1=equal
+udlfb r2 x1 rc=0 real=3.11 user=2.99 sys=0.11 maxrss_kb=213032 setup_s=0.313516 phase_s=2.72997  hits=1100 misses=387  vs-b1=equal
+udlfb r2 b1 vs-r1=equal
+barcode-0.96 r2 i1 rc=0 real=4.65 user=4.23 sys=0.40 maxrss_kb=796852 setup_s=0.437923 phase_s=4.08074  hits=1180 misses=407  vs-b1=equal
+barcode-0.96 r2 b1 rc=0 real=4.45 user=4.01 sys=0.43 maxrss_kb=740644 setup_s=0.544659 phase_s=3.78079  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r2 f1 rc=0 real=4.36 user=3.90 sys=0.45 maxrss_kb=723024 setup_s=0.550376 phase_s=3.65996  hits=1067 misses=194 AE_FACET_REUSE,hits=50382,misses=16628,same_content=4642,freed_hits=0,freed_misses=0 vs-b1=equal
+barcode-0.96 r2 i8 rc=0 real=3.99 user=4.48 sys=0.86 maxrss_kb=1058536 setup_s=0.444221 phase_s=3.37993  hits=1180 misses=407  vs-b1=equal
+barcode-0.96 r2 b8 rc=0 real=4.01 user=4.50 sys=0.90 maxrss_kb=980924 setup_s=0.540004 phase_s=3.30878  hits=1069 misses=194  vs-b1=equal
+barcode-0.96 r2 f8 rc=0 real=4.08 user=4.11 sys=1.12 maxrss_kb=1123216 setup_s=0.551189 phase_s=3.33701  hits=1067 misses=194 AE_FACET_REUSE,hits=50345,misses=16665,same_content=4674,freed_hits=0,freed_misses=0 vs-b1=equal
+barcode-0.96 r2 x1 rc=0 real=4.43 user=4.03 sys=0.39 maxrss_kb=739884 setup_s=0.547484 phase_s=3.76375  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r2 b1 vs-r1=equal
+e2ps-4.34 r2 i1 rc=0 real=1.03 user=0.85 sys=0.16 maxrss_kb=276840 setup_s=0.329384 phase_s=0.63195  hits=217 misses=87  vs-b1=equal
+e2ps-4.34 r2 b1 rc=0 real=1.25 user=1.10 sys=0.14 maxrss_kb=262280 setup_s=0.481009 phase_s=0.701625  hits=193 misses=49  vs-b1=equal
+e2ps-4.34 r2 f1 rc=0 real=1.10 user=0.99 sys=0.10 maxrss_kb=246084 setup_s=0.48229 phase_s=0.54838  hits=193 misses=49 AE_FACET_REUSE,hits=14241,misses=6424,same_content=827,freed_hits=0,freed_misses=0 vs-b1=equal
+e2ps-4.34 r2 i8 rc=0 real=0.89 user=1.04 sys=0.23 maxrss_kb=310596 setup_s=0.335376 phase_s=0.479174  hits=217 misses=87  vs-b1=equal
+e2ps-4.34 r2 b8 rc=0 real=1.03 user=1.24 sys=0.24 maxrss_kb=286000 setup_s=0.484624 phase_s=0.476382  hits=190 misses=49  vs-b1=equal
+e2ps-4.34 r2 f8 rc=0 real=0.94 user=1.06 sys=0.19 maxrss_kb=262232 setup_s=0.486837 phase_s=0.382078  hits=190 misses=49 AE_FACET_REUSE,hits=13571,misses=7091,same_content=1384,freed_hits=0,freed_misses=0 vs-b1=equal
+e2ps-4.34 r2 x1 rc=0 real=1.26 user=1.12 sys=0.14 maxrss_kb=262240 setup_s=0.489259 phase_s=0.70723  hits=193 misses=49  vs-b1=equal
+e2ps-4.34 r2 b1 vs-r1=equal
+panel r2 i1 rc=0 real=1.38 user=1.30 sys=0.07 maxrss_kb=163960 setup_s=0.143504 phase_s=1.18957  hits=5925 misses=2327  vs-b1=equal
+panel r2 b1 rc=0 real=0.70 user=0.63 sys=0.06 maxrss_kb=106272 setup_s=0.17033 phase_s=0.497477  hits=2125 misses=297  vs-b1=equal
+panel r2 f1 rc=0 real=0.69 user=0.63 sys=0.06 maxrss_kb=104820 setup_s=0.174001 phase_s=0.482904  hits=2125 misses=297 AE_FACET_REUSE,hits=22788,misses=6820,same_content=2540,freed_hits=0,freed_misses=0 vs-b1=equal
+panel r2 i8 rc=0 real=0.75 user=1.64 sys=0.39 maxrss_kb=226196 setup_s=0.145069 phase_s=0.54639  hits=6637 misses=2327  vs-b1=equal
+panel r2 b8 rc=0 real=0.50 user=0.71 sys=0.15 maxrss_kb=144772 setup_s=0.173575 phase_s=0.290377  hits=2195 misses=297  vs-b1=equal
+panel r2 f8 rc=0 real=0.52 user=0.71 sys=0.15 maxrss_kb=141640 setup_s=0.171953 phase_s=0.310292  hits=2193 misses=297 AE_FACET_REUSE,hits=23245,misses=6814,same_content=2512,freed_hits=0,freed_misses=0 vs-b1=equal
+panel r2 x1 rc=0 real=0.71 user=0.64 sys=0.06 maxrss_kb=105588 setup_s=0.176427 phase_s=0.498456  hits=2125 misses=297  vs-b1=equal
+panel r2 b1 vs-r1=equal
+memo_sizes r2 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27984 setup_s=0.00991264 phase_s=0.00115877  hits=2 misses=4  vs-b1=equal
+memo_sizes r2 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27948 setup_s=0.0100103 phase_s=0.00062503  hits=4 misses=1  vs-b1=equal
+memo_sizes r2 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27908 setup_s=0.0102674 phase_s=0.00067966  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=47,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes r2 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27212 setup_s=0.0100013 phase_s=0.00132685  hits=2 misses=4  vs-b1=equal
+memo_sizes r2 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27836 setup_s=0.0100571 phase_s=0.00106164  hits=4 misses=1  vs-b1=equal
+memo_sizes r2 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=28664 setup_s=0.0104041 phase_s=0.00109213  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=47,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes r2 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27916 setup_s=0.00965869 phase_s=0.00061424  hits=4 misses=1  vs-b1=equal
+memo_sizes r2 b1 vs-r1=equal
+memo_sizes_nomalloc r2 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27984 setup_s=0.00953492 phase_s=0.00055996  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r2 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27176 setup_s=0.00981168 phase_s=0.00053384  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r2 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27888 setup_s=0.0100527 phase_s=0.000585869  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=33,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes_nomalloc r2 i8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27836 setup_s=0.00997043 phase_s=0.00075641  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r2 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27980 setup_s=0.00994143 phase_s=0.000994239  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r2 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27172 setup_s=0.0101987 phase_s=0.00101975  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=33,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes_nomalloc r2 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27904 setup_s=0.00947315 phase_s=0.00053322  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r2 b1 vs-r1=equal
+facet_merge r2 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27152 setup_s=0.00980477 phase_s=0.00061719  hits=0 misses=0  vs-b1=equal
+facet_merge r2 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27848 setup_s=0.00974573 phase_s=0.00059583  hits=0 misses=0  vs-b1=equal
+facet_merge r2 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27148 setup_s=0.0100076 phase_s=0.000643519  hits=0 misses=0 AE_FACET_REUSE,hits=26,misses=20,same_content=7,freed_hits=18,freed_misses=10 vs-b1=equal
+facet_merge r2 i8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27940 setup_s=0.00993962 phase_s=0.000872809  hits=0 misses=0  vs-b1=equal
+facet_merge r2 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27148 setup_s=0.00968138 phase_s=0.000858779  hits=0 misses=0  vs-b1=equal
+facet_merge r2 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27872 setup_s=0.00997123 phase_s=0.000999139  hits=0 misses=0 AE_FACET_REUSE,hits=26,misses=20,same_content=7,freed_hits=18,freed_misses=10 vs-b1=equal
+facet_merge r2 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27896 setup_s=0.00963328 phase_s=0.000585409  hits=0 misses=0  vs-b1=equal
+facet_merge r2 b1 vs-r1=equal
+t2_nested r2 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27144 setup_s=0.00946493 phase_s=0.000527579  hits=0 misses=0  vs-b1=equal
+t2_nested r2 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27092 setup_s=0.00944779 phase_s=0.00051948  hits=0 misses=0  vs-b1=equal
+t2_nested r2 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27900 setup_s=0.00984285 phase_s=0.00055158  hits=0 misses=0 AE_FACET_REUSE,hits=104,misses=20,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t2_nested r2 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27140 setup_s=0.00952601 phase_s=0.00074419  hits=0 misses=0  vs-b1=equal
+t2_nested r2 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27228 setup_s=0.00963078 phase_s=0.000794409  hits=0 misses=0  vs-b1=equal
+t2_nested r2 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27824 setup_s=0.00986346 phase_s=0.000873019  hits=0 misses=0 AE_FACET_REUSE,hits=104,misses=20,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t2_nested r2 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27900 setup_s=0.00940179 phase_s=0.000514519  hits=0 misses=0  vs-b1=equal
+t2_nested r2 b1 vs-r1=equal
+t3_ctx r2 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27180 setup_s=0.00951215 phase_s=0.0006064  hits=0 misses=3  vs-b1=equal
+t3_ctx r2 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27144 setup_s=0.00935164 phase_s=0.000577659  hits=0 misses=3  vs-b1=equal
+t3_ctx r2 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27952 setup_s=0.00969562 phase_s=0.00060285  hits=0 misses=3 AE_FACET_REUSE,hits=129,misses=23,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t3_ctx r2 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27160 setup_s=0.00956757 phase_s=0.000851169  hits=0 misses=3  vs-b1=equal
+t3_ctx r2 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27172 setup_s=0.0095514 phase_s=0.000901989  hits=0 misses=3  vs-b1=equal
+t3_ctx r2 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27140 setup_s=0.00977609 phase_s=0.00094455  hits=0 misses=3 AE_FACET_REUSE,hits=129,misses=23,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t3_ctx r2 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27920 setup_s=0.00954874 phase_s=0.00058355  hits=0 misses=3  vs-b1=equal
+t3_ctx r2 b1 vs-r1=equal
+t4_loopcall r2 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27840 setup_s=0.00988783 phase_s=0.00036692  hits=2 misses=2  vs-b1=equal
+t4_loopcall r2 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27976 setup_s=0.00953 phase_s=0.000346139  hits=2 misses=2  vs-b1=equal
+t4_loopcall r2 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27944 setup_s=0.00975745 phase_s=0.00037628  hits=2 misses=2 AE_FACET_REUSE,hits=38,misses=20,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+t4_loopcall r2 i8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27092 setup_s=0.00982281 phase_s=0.000594769  hits=2 misses=2  vs-b1=equal
+t4_loopcall r2 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27140 setup_s=0.00984676 phase_s=0.000604019  hits=2 misses=2  vs-b1=equal
+t4_loopcall r2 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27168 setup_s=0.0100827 phase_s=0.00064808  hits=2 misses=2 AE_FACET_REUSE,hits=38,misses=20,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+t4_loopcall r2 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27180 setup_s=0.00949464 phase_s=0.000348489  hits=2 misses=2  vs-b1=equal
+t4_loopcall r2 b1 vs-r1=equal
+udlfb r3 i1 rc=0 real=8.75 user=8.45 sys=0.28 maxrss_kb=335972 setup_s=0.275944 phase_s=8.37534  hits=2348 misses=1702  vs-b1=equal
+udlfb r3 b1 rc=0 real=3.13 user=2.98 sys=0.13 maxrss_kb=213020 setup_s=0.3176 phase_s=2.74105  hits=1100 misses=387  vs-b1=equal
+udlfb r3 f1 rc=0 real=3.08 user=2.94 sys=0.13 maxrss_kb=215476 setup_s=0.317674 phase_s=2.69273  hits=1100 misses=387 AE_FACET_REUSE,hits=36712,misses=9564,same_content=2464,freed_hits=0,freed_misses=0 vs-b1=equal
+udlfb r3 i8 rc=0 real=2.81 user=9.55 sys=1.02 maxrss_kb=683024 setup_s=0.276748 phase_s=2.39977  hits=2439 misses=1702  vs-b1=equal
+udlfb r3 b8 rc=0 real=2.33 user=3.33 sys=0.37 maxrss_kb=348176 setup_s=0.31831 phase_s=1.93252  hits=1153 misses=387  vs-b1=equal
+udlfb r3 f8 rc=0 real=2.05 user=3.23 sys=0.39 maxrss_kb=383488 setup_s=0.31969 phase_s=1.64167  hits=1154 misses=387 AE_FACET_REUSE,hits=37259,misses=10152,same_content=2877,freed_hits=0,freed_misses=0 vs-b1=equal
+udlfb r3 x1 rc=0 real=3.08 user=2.94 sys=0.14 maxrss_kb=213284 setup_s=0.319317 phase_s=2.68819  hits=1100 misses=387  vs-b1=equal
+udlfb r3 b1 vs-r1=equal
+barcode-0.96 r3 i1 rc=0 real=4.63 user=4.17 sys=0.45 maxrss_kb=797368 setup_s=0.437093 phase_s=4.06751  hits=1180 misses=407  vs-b1=equal
+barcode-0.96 r3 b1 rc=0 real=4.45 user=3.98 sys=0.46 maxrss_kb=740540 setup_s=0.542819 phase_s=3.78904  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r3 f1 rc=0 real=4.33 user=3.86 sys=0.46 maxrss_kb=722148 setup_s=0.549576 phase_s=3.63964  hits=1067 misses=194 AE_FACET_REUSE,hits=50382,misses=16628,same_content=4642,freed_hits=0,freed_misses=0 vs-b1=equal
+barcode-0.96 r3 i8 rc=0 real=3.99 user=4.42 sys=0.97 maxrss_kb=999456 setup_s=0.431491 phase_s=3.39544  hits=1180 misses=407  vs-b1=equal
+barcode-0.96 r3 b8 rc=0 real=4.03 user=4.55 sys=0.88 maxrss_kb=1056260 setup_s=0.545782 phase_s=3.32081  hits=1069 misses=194  vs-b1=equal
+barcode-0.96 r3 f8 rc=0 real=4.00 user=4.15 sys=0.99 maxrss_kb=1102316 setup_s=0.546823 phase_s=3.27721  hits=1067 misses=194 AE_FACET_REUSE,hits=50273,misses=16774,same_content=4737,freed_hits=0,freed_misses=0 vs-b1=equal
+barcode-0.96 r3 x1 rc=0 real=4.41 user=4.05 sys=0.35 maxrss_kb=740628 setup_s=0.538837 phase_s=3.74655  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r3 b1 vs-r1=equal
+e2ps-4.34 r3 i1 rc=0 real=1.02 user=0.88 sys=0.13 maxrss_kb=276864 setup_s=0.33065 phase_s=0.628251  hits=217 misses=87  vs-b1=equal
+e2ps-4.34 r3 b1 rc=0 real=1.26 user=1.13 sys=0.12 maxrss_kb=263068 setup_s=0.481284 phase_s=0.708665  hits=193 misses=49  vs-b1=equal
+e2ps-4.34 r3 f1 rc=0 real=1.11 user=0.99 sys=0.11 maxrss_kb=245360 setup_s=0.479818 phase_s=0.55236  hits=193 misses=49 AE_FACET_REUSE,hits=14241,misses=6424,same_content=827,freed_hits=0,freed_misses=0 vs-b1=equal
+e2ps-4.34 r3 i8 rc=0 real=0.86 user=1.04 sys=0.19 maxrss_kb=310608 setup_s=0.336187 phase_s=0.457037  hits=217 misses=87  vs-b1=equal
+e2ps-4.34 r3 b8 rc=0 real=1.03 user=1.29 sys=0.19 maxrss_kb=287608 setup_s=0.481704 phase_s=0.474552  hits=190 misses=49  vs-b1=equal
+e2ps-4.34 r3 f8 rc=0 real=0.95 user=1.09 sys=0.17 maxrss_kb=261464 setup_s=0.489657 phase_s=0.388706  hits=190 misses=49 AE_FACET_REUSE,hits=13481,misses=7181,same_content=1475,freed_hits=0,freed_misses=0 vs-b1=equal
+e2ps-4.34 r3 x1 rc=0 real=1.25 user=1.13 sys=0.11 maxrss_kb=263040 setup_s=0.483352 phase_s=0.698273  hits=193 misses=49  vs-b1=equal
+e2ps-4.34 r3 b1 vs-r1=equal
+panel r3 i1 rc=0 real=1.39 user=1.30 sys=0.07 maxrss_kb=162280 setup_s=0.147272 phase_s=1.18483  hits=5925 misses=2327  vs-b1=equal
+panel r3 b1 rc=0 real=0.71 user=0.65 sys=0.05 maxrss_kb=106240 setup_s=0.17117 phase_s=0.505104  hits=2125 misses=297  vs-b1=equal
+panel r3 f1 rc=0 real=0.69 user=0.62 sys=0.06 maxrss_kb=104864 setup_s=0.173313 phase_s=0.485061  hits=2125 misses=297 AE_FACET_REUSE,hits=22788,misses=6820,same_content=2540,freed_hits=0,freed_misses=0 vs-b1=equal
+panel r3 i8 rc=0 real=0.73 user=1.55 sys=0.43 maxrss_kb=223764 setup_s=0.144903 phase_s=0.526839  hits=6637 misses=2327  vs-b1=equal
+panel r3 b8 rc=0 real=0.50 user=0.75 sys=0.12 maxrss_kb=147704 setup_s=0.172541 phase_s=0.297241  hits=2207 misses=297  vs-b1=equal
+panel r3 f8 rc=0 real=0.50 user=0.73 sys=0.08 maxrss_kb=139308 setup_s=0.174884 phase_s=0.290224  hits=2187 misses=297 AE_FACET_REUSE,hits=23188,misses=6925,same_content=2588,freed_hits=0,freed_misses=0 vs-b1=equal
+panel r3 x1 rc=0 real=0.70 user=0.65 sys=0.04 maxrss_kb=105544 setup_s=0.17212 phase_s=0.496266  hits=2125 misses=297  vs-b1=equal
+panel r3 b1 vs-r1=equal
+memo_sizes r3 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27208 setup_s=0.00976395 phase_s=0.00111209  hits=2 misses=4  vs-b1=equal
+memo_sizes r3 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27064 setup_s=0.00982532 phase_s=0.00063376  hits=4 misses=1  vs-b1=equal
+memo_sizes r3 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27956 setup_s=0.00983025 phase_s=0.00066232  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=47,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes r3 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27164 setup_s=0.00998944 phase_s=0.0013439  hits=2 misses=4  vs-b1=equal
+memo_sizes r3 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27872 setup_s=0.0105007 phase_s=0.00110576  hits=4 misses=1  vs-b1=equal
+memo_sizes r3 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27876 setup_s=0.0103141 phase_s=0.00115053  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=47,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes r3 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27864 setup_s=0.00981266 phase_s=0.00063586  hits=4 misses=1  vs-b1=equal
+memo_sizes r3 b1 vs-r1=equal
+memo_sizes_nomalloc r3 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27956 setup_s=0.00984883 phase_s=0.000546669  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r3 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27184 setup_s=0.00978737 phase_s=0.00053508  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r3 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27176 setup_s=0.00998929 phase_s=0.00056974  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=33,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes_nomalloc r3 i8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27140 setup_s=0.00986374 phase_s=0.0007738  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r3 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27140 setup_s=0.0101883 phase_s=0.00100982  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r3 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27152 setup_s=0.010282 phase_s=0.00106904  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=33,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes_nomalloc r3 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27972 setup_s=0.00973061 phase_s=0.00059319  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r3 b1 vs-r1=equal
+facet_merge r3 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27156 setup_s=0.0096204 phase_s=0.000623469  hits=0 misses=0  vs-b1=equal
+facet_merge r3 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27184 setup_s=0.00967546 phase_s=0.00058475  hits=0 misses=0  vs-b1=equal
+facet_merge r3 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27204 setup_s=0.0100252 phase_s=0.00062251  hits=0 misses=0 AE_FACET_REUSE,hits=26,misses=20,same_content=7,freed_hits=18,freed_misses=10 vs-b1=equal
+facet_merge r3 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27120 setup_s=0.00984402 phase_s=0.000827349  hits=0 misses=0  vs-b1=equal
+facet_merge r3 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27168 setup_s=0.0102588 phase_s=0.000905  hits=0 misses=0  vs-b1=equal
+facet_merge r3 f8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27156 setup_s=0.0100469 phase_s=0.000953209  hits=0 misses=0 AE_FACET_REUSE,hits=26,misses=20,same_content=7,freed_hits=18,freed_misses=10 vs-b1=equal
+facet_merge r3 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27828 setup_s=0.00976874 phase_s=0.00058959  hits=0 misses=0  vs-b1=equal
+facet_merge r3 b1 vs-r1=equal
+t2_nested r3 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27240 setup_s=0.00950202 phase_s=0.00052601  hits=0 misses=0  vs-b1=equal
+t2_nested r3 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27152 setup_s=0.00927316 phase_s=0.00052199  hits=0 misses=0  vs-b1=equal
+t2_nested r3 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27896 setup_s=0.00971165 phase_s=0.000538999  hits=0 misses=0 AE_FACET_REUSE,hits=104,misses=20,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t2_nested r3 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27968 setup_s=0.00948299 phase_s=0.00075853  hits=0 misses=0  vs-b1=equal
+t2_nested r3 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27860 setup_s=0.00990528 phase_s=0.000821599  hits=0 misses=0  vs-b1=equal
+t2_nested r3 f8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27144 setup_s=0.00997249 phase_s=0.000830269  hits=0 misses=0 AE_FACET_REUSE,hits=104,misses=20,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t2_nested r3 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27160 setup_s=0.00931602 phase_s=0.00051363  hits=0 misses=0  vs-b1=equal
+t2_nested r3 b1 vs-r1=equal
+t3_ctx r3 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27928 setup_s=0.0095629 phase_s=0.000598789  hits=0 misses=3  vs-b1=equal
+t3_ctx r3 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=28032 setup_s=0.00953173 phase_s=0.00058224  hits=0 misses=3  vs-b1=equal
+t3_ctx r3 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27164 setup_s=0.00995233 phase_s=0.00060347  hits=0 misses=3 AE_FACET_REUSE,hits=129,misses=23,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t3_ctx r3 i8 rc=0 real=0.01 user=0.00 sys=0.01 maxrss_kb=27188 setup_s=0.00962324 phase_s=0.00080466  hits=0 misses=3  vs-b1=equal
+t3_ctx r3 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27144 setup_s=0.00994829 phase_s=0.000921159  hits=0 misses=3  vs-b1=equal
+t3_ctx r3 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27896 setup_s=0.0101033 phase_s=0.00101933  hits=0 misses=3 AE_FACET_REUSE,hits=129,misses=23,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t3_ctx r3 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27144 setup_s=0.00944662 phase_s=0.00058274  hits=0 misses=3  vs-b1=equal
+t3_ctx r3 b1 vs-r1=equal
+t4_loopcall r3 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27176 setup_s=0.00955141 phase_s=0.00036731  hits=2 misses=2  vs-b1=equal
+t4_loopcall r3 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=26456 setup_s=0.00960016 phase_s=0.00035756  hits=2 misses=2  vs-b1=equal
+t4_loopcall r3 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27100 setup_s=0.0100639 phase_s=0.00039215  hits=2 misses=2 AE_FACET_REUSE,hits=38,misses=20,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+t4_loopcall r3 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27844 setup_s=0.00978957 phase_s=0.0005945  hits=2 misses=2  vs-b1=equal
+t4_loopcall r3 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27156 setup_s=0.0100774 phase_s=0.00064337  hits=2 misses=2  vs-b1=equal
+t4_loopcall r3 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27904 setup_s=0.00993522 phase_s=0.000651939  hits=2 misses=2 AE_FACET_REUSE,hits=38,misses=20,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+t4_loopcall r3 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27144 setup_s=0.00953781 phase_s=0.00035018  hits=2 misses=2  vs-b1=equal
+t4_loopcall r3 b1 vs-r1=equal
+udlfb r4 i1 rc=0 real=8.78 user=8.58 sys=0.19 maxrss_kb=335208 setup_s=0.276807 phase_s=8.41215  hits=2348 misses=1702  vs-b1=equal
+udlfb r4 b1 rc=0 real=3.12 user=2.96 sys=0.15 maxrss_kb=212320 setup_s=0.317168 phase_s=2.73075  hits=1100 misses=387  vs-b1=equal
+udlfb r4 f1 rc=0 real=3.09 user=2.94 sys=0.14 maxrss_kb=215324 setup_s=0.32416 phase_s=2.69296  hits=1100 misses=387 AE_FACET_REUSE,hits=36712,misses=9564,same_content=2464,freed_hits=0,freed_misses=0 vs-b1=equal
+udlfb r4 i8 rc=0 real=2.99 user=10.03 sys=1.19 maxrss_kb=709252 setup_s=0.282448 phase_s=2.56175  hits=2452 misses=1702  vs-b1=equal
+udlfb r4 b8 rc=0 real=2.03 user=3.28 sys=0.36 maxrss_kb=407444 setup_s=0.319218 phase_s=1.62629  hits=1148 misses=387  vs-b1=equal
+udlfb r4 f8 rc=0 real=2.02 user=3.29 sys=0.48 maxrss_kb=405160 setup_s=0.322899 phase_s=1.60818  hits=1157 misses=387 AE_FACET_REUSE,hits=37330,misses=10050,same_content=2790,freed_hits=0,freed_misses=0 vs-b1=equal
+udlfb r4 x1 rc=0 real=3.12 user=2.97 sys=0.14 maxrss_kb=212248 setup_s=0.322387 phase_s=2.72978  hits=1100 misses=387  vs-b1=equal
+udlfb r4 b1 vs-r1=equal
+barcode-0.96 r4 i1 rc=0 real=4.63 user=4.24 sys=0.38 maxrss_kb=798160 setup_s=0.437716 phase_s=4.06426  hits=1180 misses=407  vs-b1=equal
+barcode-0.96 r4 b1 rc=0 real=4.46 user=4.08 sys=0.37 maxrss_kb=740668 setup_s=0.544319 phase_s=3.78962  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r4 f1 rc=0 real=4.31 user=3.91 sys=0.39 maxrss_kb=722100 setup_s=0.549752 phase_s=3.61987  hits=1067 misses=194 AE_FACET_REUSE,hits=50382,misses=16628,same_content=4642,freed_hits=0,freed_misses=0 vs-b1=equal
+barcode-0.96 r4 i8 rc=0 real=3.96 user=4.48 sys=0.85 maxrss_kb=1032376 setup_s=0.430602 phase_s=3.36776  hits=1181 misses=407  vs-b1=equal
+barcode-0.96 r4 b8 rc=0 real=3.90 user=4.36 sys=0.93 maxrss_kb=1057836 setup_s=0.54055 phase_s=3.21166  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r4 f8 rc=0 real=4.10 user=4.15 sys=0.94 maxrss_kb=977224 setup_s=0.543043 phase_s=3.37897  hits=1067 misses=194 AE_FACET_REUSE,hits=50276,misses=16734,same_content=4705,freed_hits=0,freed_misses=0 vs-b1=equal
+barcode-0.96 r4 x1 rc=0 real=4.42 user=3.97 sys=0.44 maxrss_kb=739868 setup_s=0.54215 phase_s=3.75365  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r4 b1 vs-r1=equal
+e2ps-4.34 r4 i1 rc=0 real=1.04 user=0.89 sys=0.13 maxrss_kb=276808 setup_s=0.330226 phase_s=0.639547  hits=217 misses=87  vs-b1=equal
+e2ps-4.34 r4 b1 rc=0 real=1.26 user=1.16 sys=0.09 maxrss_kb=263008 setup_s=0.487763 phase_s=0.706272  hits=193 misses=49  vs-b1=equal
+e2ps-4.34 r4 f1 rc=0 real=1.10 user=0.97 sys=0.13 maxrss_kb=246024 setup_s=0.479539 phase_s=0.55072  hits=193 misses=49 AE_FACET_REUSE,hits=14241,misses=6424,same_content=827,freed_hits=0,freed_misses=0 vs-b1=equal
+e2ps-4.34 r4 i8 rc=0 real=0.86 user=1.01 sys=0.21 maxrss_kb=316776 setup_s=0.329589 phase_s=0.457416  hits=217 misses=87  vs-b1=equal
+e2ps-4.34 r4 b8 rc=0 real=1.02 user=1.21 sys=0.24 maxrss_kb=282240 setup_s=0.482999 phase_s=0.468329  hits=190 misses=49  vs-b1=equal
+e2ps-4.34 r4 f8 rc=0 real=0.94 user=1.09 sys=0.19 maxrss_kb=260708 setup_s=0.482801 phase_s=0.38095  hits=190 misses=49 AE_FACET_REUSE,hits=13609,misses=7053,same_content=1364,freed_hits=0,freed_misses=0 vs-b1=equal
+e2ps-4.34 r4 x1 rc=0 real=1.26 user=1.12 sys=0.14 maxrss_kb=263000 setup_s=0.49134 phase_s=0.702661  hits=193 misses=49  vs-b1=equal
+e2ps-4.34 r4 b1 vs-r1=equal
+panel r4 i1 rc=0 real=1.39 user=1.32 sys=0.06 maxrss_kb=163932 setup_s=0.146899 phase_s=1.18339  hits=5925 misses=2327  vs-b1=equal
+panel r4 b1 rc=0 real=0.70 user=0.66 sys=0.04 maxrss_kb=105476 setup_s=0.171731 phase_s=0.501452  hits=2125 misses=297  vs-b1=equal
+panel r4 f1 rc=0 real=0.69 user=0.63 sys=0.05 maxrss_kb=104024 setup_s=0.172359 phase_s=0.484795  hits=2125 misses=297 AE_FACET_REUSE,hits=22788,misses=6820,same_content=2540,freed_hits=0,freed_misses=0 vs-b1=equal
+panel r4 i8 rc=0 real=0.75 user=1.61 sys=0.40 maxrss_kb=224612 setup_s=0.144307 phase_s=0.540546  hits=6655 misses=2327  vs-b1=equal
+panel r4 b8 rc=0 real=0.50 user=0.76 sys=0.12 maxrss_kb=150780 setup_s=0.172325 phase_s=0.295209  hits=2199 misses=297  vs-b1=equal
+panel r4 f8 rc=0 real=0.50 user=0.71 sys=0.13 maxrss_kb=145396 setup_s=0.173167 phase_s=0.287962  hits=2186 misses=297 AE_FACET_REUSE,hits=23389,misses=6720,same_content=2422,freed_hits=0,freed_misses=0 vs-b1=equal
+panel r4 x1 rc=0 real=0.70 user=0.64 sys=0.05 maxrss_kb=106372 setup_s=0.174804 phase_s=0.493426  hits=2125 misses=297  vs-b1=equal
+panel r4 b1 vs-r1=equal
+memo_sizes r4 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27912 setup_s=0.00993638 phase_s=0.00112222  hits=2 misses=4  vs-b1=equal
+memo_sizes r4 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27180 setup_s=0.00986554 phase_s=0.00062763  hits=4 misses=1  vs-b1=equal
+memo_sizes r4 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27248 setup_s=0.0100964 phase_s=0.00067255  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=47,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes r4 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=28048 setup_s=0.00991655 phase_s=0.00136339  hits=2 misses=4  vs-b1=equal
+memo_sizes r4 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27836 setup_s=0.00983372 phase_s=0.00120673  hits=4 misses=1  vs-b1=equal
+memo_sizes r4 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27156 setup_s=0.0102233 phase_s=0.00114056  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=47,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes r4 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27172 setup_s=0.010456 phase_s=0.00066137  hits=4 misses=1  vs-b1=equal
+memo_sizes r4 b1 vs-r1=equal
+memo_sizes_nomalloc r4 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27168 setup_s=0.00975418 phase_s=0.00054745  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r4 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27092 setup_s=0.00966105 phase_s=0.00052893  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r4 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27940 setup_s=0.00997113 phase_s=0.00057298  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=33,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes_nomalloc r4 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27888 setup_s=0.0100222 phase_s=0.00074084  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r4 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27980 setup_s=0.0100293 phase_s=0.00096847  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r4 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27156 setup_s=0.0102625 phase_s=0.00103108  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=33,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes_nomalloc r4 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27192 setup_s=0.00987187 phase_s=0.00056172  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r4 b1 vs-r1=equal
+facet_merge r4 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27920 setup_s=0.0099071 phase_s=0.00063786  hits=0 misses=0  vs-b1=equal
+facet_merge r4 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27960 setup_s=0.00965409 phase_s=0.00057835  hits=0 misses=0  vs-b1=equal
+facet_merge r4 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27116 setup_s=0.0099442 phase_s=0.00062753  hits=0 misses=0 AE_FACET_REUSE,hits=26,misses=20,same_content=7,freed_hits=18,freed_misses=10 vs-b1=equal
+facet_merge r4 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=28008 setup_s=0.0097633 phase_s=0.00083482  hits=0 misses=0  vs-b1=equal
+facet_merge r4 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27848 setup_s=0.00974308 phase_s=0.00083299  hits=0 misses=0  vs-b1=equal
+facet_merge r4 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27248 setup_s=0.010182 phase_s=0.00089772  hits=0 misses=0 AE_FACET_REUSE,hits=26,misses=20,same_content=7,freed_hits=18,freed_misses=10 vs-b1=equal
+facet_merge r4 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27944 setup_s=0.0098929 phase_s=0.00063505  hits=0 misses=0  vs-b1=equal
+facet_merge r4 b1 vs-r1=equal
+t2_nested r4 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27156 setup_s=0.00957837 phase_s=0.00052947  hits=0 misses=0  vs-b1=equal
+t2_nested r4 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27172 setup_s=0.00931079 phase_s=0.00051888  hits=0 misses=0  vs-b1=equal
+t2_nested r4 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27852 setup_s=0.00971696 phase_s=0.0005514  hits=0 misses=0 AE_FACET_REUSE,hits=104,misses=20,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t2_nested r4 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27900 setup_s=0.009665 phase_s=0.00071946  hits=0 misses=0  vs-b1=equal
+t2_nested r4 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27172 setup_s=0.00953197 phase_s=0.00099568  hits=0 misses=0  vs-b1=equal
+t2_nested r4 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27160 setup_s=0.00978733 phase_s=0.00083334  hits=0 misses=0 AE_FACET_REUSE,hits=104,misses=20,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t2_nested r4 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27888 setup_s=0.00975048 phase_s=0.00054171  hits=0 misses=0  vs-b1=equal
+t2_nested r4 b1 vs-r1=equal
+t3_ctx r4 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27124 setup_s=0.00968781 phase_s=0.00061335  hits=0 misses=3  vs-b1=equal
+t3_ctx r4 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27916 setup_s=0.00960085 phase_s=0.00059929  hits=0 misses=3  vs-b1=equal
+t3_ctx r4 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27156 setup_s=0.00954093 phase_s=0.00061787  hits=0 misses=3 AE_FACET_REUSE,hits=129,misses=23,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t3_ctx r4 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=28044 setup_s=0.00972126 phase_s=0.00081879  hits=0 misses=3  vs-b1=equal
+t3_ctx r4 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27984 setup_s=0.00984741 phase_s=0.0008861  hits=0 misses=3  vs-b1=equal
+t3_ctx r4 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27156 setup_s=0.00993638 phase_s=0.000939779  hits=0 misses=3 AE_FACET_REUSE,hits=129,misses=23,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t3_ctx r4 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27168 setup_s=0.0100061 phase_s=0.00059822  hits=0 misses=3  vs-b1=equal
+t3_ctx r4 b1 vs-r1=equal
+t4_loopcall r4 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=26404 setup_s=0.00953973 phase_s=0.00037208  hits=2 misses=2  vs-b1=equal
+t4_loopcall r4 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27120 setup_s=0.0095007 phase_s=0.0003583  hits=2 misses=2  vs-b1=equal
+t4_loopcall r4 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27164 setup_s=0.00980267 phase_s=0.0003991  hits=2 misses=2 AE_FACET_REUSE,hits=38,misses=20,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+t4_loopcall r4 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27144 setup_s=0.00976324 phase_s=0.00058981  hits=2 misses=2  vs-b1=equal
+t4_loopcall r4 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=28004 setup_s=0.00989213 phase_s=0.00062211  hits=2 misses=2  vs-b1=equal
+t4_loopcall r4 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27196 setup_s=0.0100609 phase_s=0.00062533  hits=2 misses=2 AE_FACET_REUSE,hits=38,misses=20,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+t4_loopcall r4 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27180 setup_s=0.00992206 phase_s=0.00038072  hits=2 misses=2  vs-b1=equal
+t4_loopcall r4 b1 vs-r1=equal
+udlfb r5 i1 rc=0 real=8.82 user=8.59 sys=0.22 maxrss_kb=334588 setup_s=0.279528 phase_s=8.44126  hits=2348 misses=1702  vs-b1=equal
+udlfb r5 b1 rc=0 real=3.12 user=2.97 sys=0.14 maxrss_kb=213068 setup_s=0.314491 phase_s=2.73651  hits=1100 misses=387  vs-b1=equal
+udlfb r5 f1 rc=0 real=3.14 user=2.98 sys=0.15 maxrss_kb=215352 setup_s=0.318073 phase_s=2.7429  hits=1100 misses=387 AE_FACET_REUSE,hits=36712,misses=9564,same_content=2464,freed_hits=0,freed_misses=0 vs-b1=equal
+udlfb r5 i8 rc=0 real=2.76 user=9.49 sys=1.14 maxrss_kb=703844 setup_s=0.281704 phase_s=2.32999  hits=2446 misses=1702  vs-b1=equal
+udlfb r5 b8 rc=0 real=2.03 user=3.34 sys=0.46 maxrss_kb=438980 setup_s=0.318766 phase_s=1.62047  hits=1136 misses=387  vs-b1=equal
+udlfb r5 f8 rc=0 real=2.07 user=3.14 sys=0.51 maxrss_kb=430344 setup_s=0.318324 phase_s=1.65359  hits=1148 misses=387 AE_FACET_REUSE,hits=37198,misses=10107,same_content=2844,freed_hits=0,freed_misses=0 vs-b1=equal
+udlfb r5 x1 rc=0 real=3.10 user=2.96 sys=0.13 maxrss_kb=213160 setup_s=0.319243 phase_s=2.70795  hits=1100 misses=387  vs-b1=equal
+udlfb r5 b1 vs-r1=equal
+barcode-0.96 r5 i1 rc=0 real=4.63 user=4.15 sys=0.47 maxrss_kb=797384 setup_s=0.434348 phase_s=4.07335  hits=1180 misses=407  vs-b1=equal
+barcode-0.96 r5 b1 rc=0 real=4.45 user=4.00 sys=0.44 maxrss_kb=740720 setup_s=0.543067 phase_s=3.77895  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r5 f1 rc=0 real=4.33 user=3.87 sys=0.45 maxrss_kb=722316 setup_s=0.538465 phase_s=3.64795  hits=1067 misses=194 AE_FACET_REUSE,hits=50382,misses=16628,same_content=4642,freed_hits=0,freed_misses=0 vs-b1=equal
+barcode-0.96 r5 i8 rc=0 real=3.97 user=4.47 sys=0.88 maxrss_kb=1026316 setup_s=0.43536 phase_s=3.37731  hits=1180 misses=407  vs-b1=equal
+barcode-0.96 r5 b8 rc=0 real=3.90 user=4.41 sys=0.84 maxrss_kb=914316 setup_s=0.544592 phase_s=3.20257  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r5 f8 rc=0 real=4.42 user=4.36 sys=0.86 maxrss_kb=878892 setup_s=0.551267 phase_s=3.69951  hits=1067 misses=194 AE_FACET_REUSE,hits=50332,misses=16678,same_content=4659,freed_hits=0,freed_misses=0 vs-b1=equal
+barcode-0.96 r5 x1 rc=0 real=4.44 user=4.03 sys=0.40 maxrss_kb=739948 setup_s=0.545847 phase_s=3.77506  hits=1067 misses=194  vs-b1=equal
+barcode-0.96 r5 b1 vs-r1=equal
+e2ps-4.34 r5 i1 rc=0 real=1.03 user=0.88 sys=0.14 maxrss_kb=277548 setup_s=0.332287 phase_s=0.629723  hits=217 misses=87  vs-b1=equal
+e2ps-4.34 r5 b1 rc=0 real=1.23 user=1.09 sys=0.13 maxrss_kb=263080 setup_s=0.471037 phase_s=0.698516  hits=193 misses=49  vs-b1=equal
+e2ps-4.34 r5 f1 rc=0 real=1.12 user=0.97 sys=0.15 maxrss_kb=246064 setup_s=0.486875 phase_s=0.560812  hits=193 misses=49 AE_FACET_REUSE,hits=14241,misses=6424,same_content=827,freed_hits=0,freed_misses=0 vs-b1=equal
+e2ps-4.34 r5 i8 rc=0 real=0.85 user=0.98 sys=0.21 maxrss_kb=304476 setup_s=0.334076 phase_s=0.441783  hits=217 misses=87  vs-b1=equal
+e2ps-4.34 r5 b8 rc=0 real=1.01 user=1.20 sys=0.26 maxrss_kb=282968 setup_s=0.483292 phase_s=0.457107  hits=190 misses=49  vs-b1=equal
+e2ps-4.34 r5 f8 rc=0 real=0.96 user=1.09 sys=0.18 maxrss_kb=259928 setup_s=0.487143 phase_s=0.394495  hits=190 misses=49 AE_FACET_REUSE,hits=13659,misses=7003,same_content=1325,freed_hits=0,freed_misses=0 vs-b1=equal
+e2ps-4.34 r5 x1 rc=0 real=1.24 user=1.10 sys=0.14 maxrss_kb=262912 setup_s=0.488856 phase_s=0.689385  hits=193 misses=49  vs-b1=equal
+e2ps-4.34 r5 b1 vs-r1=equal
+panel r5 i1 rc=0 real=1.39 user=1.29 sys=0.09 maxrss_kb=162388 setup_s=0.14954 phase_s=1.18342  hits=5925 misses=2327  vs-b1=equal
+panel r5 b1 rc=0 real=0.71 user=0.65 sys=0.04 maxrss_kb=105620 setup_s=0.172782 phase_s=0.500414  hits=2125 misses=297  vs-b1=equal
+panel r5 f1 rc=0 real=0.70 user=0.64 sys=0.05 maxrss_kb=104884 setup_s=0.174576 phase_s=0.485089  hits=2125 misses=297 AE_FACET_REUSE,hits=22788,misses=6820,same_content=2540,freed_hits=0,freed_misses=0 vs-b1=equal
+panel r5 i8 rc=0 real=0.82 user=1.70 sys=0.37 maxrss_kb=223836 setup_s=0.148615 phase_s=0.607638  hits=6661 misses=2327  vs-b1=equal
+panel r5 b8 rc=0 real=0.50 user=0.69 sys=0.13 maxrss_kb=140084 setup_s=0.172776 phase_s=0.295964  hits=2158 misses=297  vs-b1=equal
+panel r5 f8 rc=0 real=0.49 user=0.70 sys=0.16 maxrss_kb=139340 setup_s=0.176943 phase_s=0.277905  hits=2211 misses=297 AE_FACET_REUSE,hits=23455,misses=6846,same_content=2556,freed_hits=0,freed_misses=0 vs-b1=equal
+panel r5 x1 rc=0 real=0.71 user=0.65 sys=0.05 maxrss_kb=105536 setup_s=0.177338 phase_s=0.499123  hits=2125 misses=297  vs-b1=equal
+panel r5 b1 vs-r1=equal
+memo_sizes r5 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27856 setup_s=0.00992367 phase_s=0.00113345  hits=2 misses=4  vs-b1=equal
+memo_sizes r5 b1 rc=0 real=0.01 user=0.00 sys=0.01 maxrss_kb=28044 setup_s=0.0101577 phase_s=0.00065959  hits=4 misses=1  vs-b1=equal
+memo_sizes r5 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27184 setup_s=0.0101495 phase_s=0.00067293  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=47,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes r5 i8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27956 setup_s=0.00984964 phase_s=0.0013367  hits=2 misses=4  vs-b1=equal
+memo_sizes r5 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27876 setup_s=0.0100729 phase_s=0.00106142  hits=4 misses=1  vs-b1=equal
+memo_sizes r5 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27216 setup_s=0.0102981 phase_s=0.00109498  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=47,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes r5 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27976 setup_s=0.00999084 phase_s=0.00063911  hits=4 misses=1  vs-b1=equal
+memo_sizes r5 b1 vs-r1=equal
+memo_sizes_nomalloc r5 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27964 setup_s=0.00976472 phase_s=0.00054901  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r5 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27248 setup_s=0.0098979 phase_s=0.00056444  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r5 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27940 setup_s=0.0100152 phase_s=0.0005796  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=33,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes_nomalloc r5 i8 rc=0 real=0.01 user=0.00 sys=0.01 maxrss_kb=27200 setup_s=0.0100031 phase_s=0.00079872  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r5 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27148 setup_s=0.0099455 phase_s=0.000992091  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r5 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27144 setup_s=0.0101477 phase_s=0.00105402  hits=4 misses=1 AE_FACET_REUSE,hits=88,misses=33,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+memo_sizes_nomalloc r5 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27172 setup_s=0.0097591 phase_s=0.00054174  hits=4 misses=1  vs-b1=equal
+memo_sizes_nomalloc r5 b1 vs-r1=equal
+facet_merge r5 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27948 setup_s=0.00983514 phase_s=0.00063314  hits=0 misses=0  vs-b1=equal
+facet_merge r5 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27156 setup_s=0.010012 phase_s=0.00061868  hits=0 misses=0  vs-b1=equal
+facet_merge r5 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27848 setup_s=0.00987374 phase_s=0.00063083  hits=0 misses=0 AE_FACET_REUSE,hits=26,misses=20,same_content=7,freed_hits=18,freed_misses=10 vs-b1=equal
+facet_merge r5 i8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27156 setup_s=0.00983106 phase_s=0.00081762  hits=0 misses=0  vs-b1=equal
+facet_merge r5 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27052 setup_s=0.0100013 phase_s=0.00087997  hits=0 misses=0  vs-b1=equal
+facet_merge r5 f8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27900 setup_s=0.0103573 phase_s=0.00096349  hits=0 misses=0 AE_FACET_REUSE,hits=26,misses=20,same_content=7,freed_hits=18,freed_misses=10 vs-b1=equal
+facet_merge r5 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27828 setup_s=0.00970184 phase_s=0.00058727  hits=0 misses=0  vs-b1=equal
+facet_merge r5 b1 vs-r1=equal
+t2_nested r5 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27152 setup_s=0.00945274 phase_s=0.00052617  hits=0 misses=0  vs-b1=equal
+t2_nested r5 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=28004 setup_s=0.00988755 phase_s=0.00053192  hits=0 misses=0  vs-b1=equal
+t2_nested r5 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27888 setup_s=0.00977407 phase_s=0.0005446  hits=0 misses=0 AE_FACET_REUSE,hits=104,misses=20,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t2_nested r5 i8 rc=0 real=0.01 user=0.00 sys=0.01 maxrss_kb=27836 setup_s=0.00957821 phase_s=0.00076337  hits=0 misses=0  vs-b1=equal
+t2_nested r5 b8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27960 setup_s=0.00937512 phase_s=0.00081729  hits=0 misses=0  vs-b1=equal
+t2_nested r5 f8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27216 setup_s=0.00983809 phase_s=0.00088071  hits=0 misses=0 AE_FACET_REUSE,hits=104,misses=20,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t2_nested r5 x1 rc=0 real=0.01 user=0.00 sys=0.01 maxrss_kb=27200 setup_s=0.00933731 phase_s=0.0005104  hits=0 misses=0  vs-b1=equal
+t2_nested r5 b1 vs-r1=equal
+t3_ctx r5 i1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27824 setup_s=0.00963628 phase_s=0.00059932  hits=0 misses=3  vs-b1=equal
+t3_ctx r5 b1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27912 setup_s=0.00978212 phase_s=0.00061253  hits=0 misses=3  vs-b1=equal
+t3_ctx r5 f1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27100 setup_s=0.00987951 phase_s=0.00060098  hits=0 misses=3 AE_FACET_REUSE,hits=129,misses=23,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t3_ctx r5 i8 rc=0 real=0.01 user=0.00 sys=0.01 maxrss_kb=27268 setup_s=0.00975439 phase_s=0.000856811  hits=0 misses=3  vs-b1=equal
+t3_ctx r5 b8 rc=0 real=0.01 user=0.00 sys=0.01 maxrss_kb=27168 setup_s=0.00948718 phase_s=0.00085872  hits=0 misses=3  vs-b1=equal
+t3_ctx r5 f8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27168 setup_s=0.00999171 phase_s=0.00093818  hits=0 misses=3 AE_FACET_REUSE,hits=129,misses=23,same_content=0,freed_hits=0,freed_misses=0 vs-b1=equal
+t3_ctx r5 x1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27152 setup_s=0.00956543 phase_s=0.00057308  hits=0 misses=3  vs-b1=equal
+t3_ctx r5 b1 vs-r1=equal
+t4_loopcall r5 i1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27092 setup_s=0.00950793 phase_s=0.00036912  hits=2 misses=2  vs-b1=equal
+t4_loopcall r5 b1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27128 setup_s=0.00990332 phase_s=0.00037794  hits=2 misses=2  vs-b1=equal
+t4_loopcall r5 f1 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27888 setup_s=0.0100845 phase_s=0.00038483  hits=2 misses=2 AE_FACET_REUSE,hits=38,misses=20,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+t4_loopcall r5 i8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27160 setup_s=0.00980631 phase_s=0.00060656  hits=2 misses=2  vs-b1=equal
+t4_loopcall r5 b8 rc=0 real=0.01 user=0.01 sys=0.00 maxrss_kb=27140 setup_s=0.00979245 phase_s=0.00059871  hits=2 misses=2  vs-b1=equal
+t4_loopcall r5 f8 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27140 setup_s=0.00989964 phase_s=0.00065501  hits=2 misses=2 AE_FACET_REUSE,hits=38,misses=20,same_content=1,freed_hits=0,freed_misses=0 vs-b1=equal
+t4_loopcall r5 x1 rc=0 real=0.01 user=0.00 sys=0.00 maxrss_kb=27936 setup_s=0.00975369 phase_s=0.000352451  hits=2 misses=2  vs-b1=equal
+t4_loopcall r5 b1 vs-r1=equal

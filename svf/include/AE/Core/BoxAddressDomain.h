@@ -140,6 +140,32 @@ public:
     void release(Location location);
     bool mayBeFreed(Location location) const;
 
+    /// AE_FACET_REUSE (Boss #7720): the representation as a shared handle. The set is copied on write, so a held
+    /// handle's content never changes; equal handles mean equal values.
+    struct Handle
+    {
+        bool defaultMayBeFreed = false;
+        std::shared_ptr<std::unordered_set<std::uint32_t>> exceptions;
+        bool operator==(const Handle& other) const
+        {
+            return defaultMayBeFreed == other.defaultMayBeFreed && exceptions == other.exceptions;
+        }
+        bool sameContent(const Handle& other) const
+        {
+            return defaultMayBeFreed == other.defaultMayBeFreed &&
+                   (exceptions == other.exceptions || (exceptions && other.exceptions && *exceptions == *other.exceptions));
+        }
+    };
+    Handle handle() const
+    {
+        return {defaultMayBeFreed_, exceptions_};
+    }
+    void adopt(const Handle& other)
+    {
+        defaultMayBeFreed_ = other.defaultMayBeFreed;
+        exceptions_ = other.exceptions;
+    }
+
 private:
     using LocationIDs = std::unordered_set<std::uint32_t>;
 
@@ -373,6 +399,23 @@ public:
     void copyAllocationSizesFrom(const BoxAddressDomain& source)
     {
         allocationSizes_ = source.allocationSizes_;
+    }
+    /// AE_FACET_REUSE (Boss #7720): the allocation-size map as a shared, copy-on-write handle. A holder of the
+    /// handle keeps the map's content fixed (observeAllocationSize copies a map it does not own alone).
+    using SharedAllocationSizes = std::shared_ptr<std::map<std::uint32_t, Interval>>;
+    const SharedAllocationSizes& allocationSizesHandle() const
+    {
+        return allocationSizes_;
+    }
+    void adoptAllocationSizes(SharedAllocationSizes sizes)
+    {
+        allocationSizes_ = std::move(sizes);
+    }
+    bool sameAllocationSizesAs(const SharedAllocationSizes& sizes) const
+    {
+        if (allocationSizes_ == sizes)
+            return true;
+        return allocationSizes_ && sizes && *allocationSizes_ == *sizes;
     }
     /// Every facet is equivalent: numerical payload (including inactive
     /// payload under uninitialized guards), addresses, lifetimes and both
