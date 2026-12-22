@@ -33,3 +33,4 @@ Why:
 - wrap3 L7 stays May on and off, because the load of `tab[3]` is not exact, so it did not test the restored
   return value. Added wrap3b (prediction written before its run): get returns its argument; under `AE_I011=1`
   L4 Safe and L8 Safe (index 3 + 4), identical on/off; counts 8 / 0 off and 4 / 2 (2 cross) on, as wrap3.
+- wrap3b outcome: as predicted (`AE_I011=1`: L4 Safe, L8 Safe; 8 / 0 off, 4 / 2 with 2 cross on; ledgers identical).

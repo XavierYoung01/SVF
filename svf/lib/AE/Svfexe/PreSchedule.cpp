@@ -1623,6 +1623,54 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
     return false;
 }
 
+namespace
+{
+/// AE_EXACT_MEMO_CHECK_VARS=1 (print-only, D-086): for a check whose exit states (table 0) differ, print the
+/// variables whose interval, address set or initialization differ, and whether lifetimes differ.
+void exactCheckVars(const char* fun, const void* storedSlot, const void* rerunSlot)
+{
+    // The value is the number of checks to print (default 40).
+    static const int cap = std::getenv("AE_EXACT_MEMO_CHECK_VARS") ? std::max(1, std::atoi(std::getenv("AE_EXACT_MEMO_CHECK_VARS"))) : 0;
+    static std::atomic<int> printed{0};
+    if (!cap || !storedSlot || !rerunSlot || printed++ >= (cap == 1 ? 40 : cap))
+        return;
+    using Slot = std::pair<const ICFGNode* const, AbstractInterpretation::State>;
+    const auto& a = static_cast<const Slot*>(storedSlot)->second;
+    const auto& b = static_cast<const Slot*>(rerunSlot)->second;
+    std::vector<Variable> variables;
+    for (const auto* state : {&a, &b})
+    {
+        for (const Variable variable : state->numerical().supportVariables())
+            variables.push_back(variable);
+        for (const Variable variable : state->addresses().nonDefaultVariables())
+            variables.push_back(variable);
+        for (const Variable variable : state->numericalInitialization().nonDefaultVariables())
+            variables.push_back(variable);
+        for (const Variable variable : state->addressInitialization().nonDefaultVariables())
+            variables.push_back(variable);
+    }
+    std::sort(variables.begin(), variables.end());
+    variables.erase(std::unique(variables.begin(), variables.end()), variables.end());
+    std::string out;
+    int shown = 0;
+    for (const Variable variable : variables)
+    {
+        const std::string left = a.interval(variable).toString() + " " + a.addressSet(variable).toString() + " i" +
+                                 std::to_string(static_cast<int>(a.numericalInitialization().value(variable))) +
+                                 std::to_string(static_cast<int>(a.addressInitialization().value(variable)));
+        const std::string right = b.interval(variable).toString() + " " + b.addressSet(variable).toString() + " i" +
+                                  std::to_string(static_cast<int>(b.numericalInitialization().value(variable))) +
+                                  std::to_string(static_cast<int>(b.addressInitialization().value(variable)));
+        if (left != right && shown++ < 6)
+            out += std::string(" ") + (variable.role() == Variable::Role::ObjectContent ? "o" : "v") +
+                   std::to_string(variable.id()) + "{" + left + " | " + right + "}";
+    }
+    const bool lifetimes = a.lifetimes().toString() != b.lifetimes().toString();
+    std::fprintf(stderr, "AE_EXACT_MEMO_CHECK_VARS fun=%s vars=%zu differing=%d lifetimes_differ=%d identical=%d%s\n",
+                 fun, variables.size(), shown, lifetimes ? 1 : 0, a.isIdenticalTo(b) ? 1 : 0, out.c_str());
+}
+} // namespace
+
 void AbstractInterpretation::exactMemoStore(const ICFGNode* entry, void* framePtr, ExactProbe&& probe)
 {
     auto* frame = static_cast<ovl::Frame*>(framePtr);
@@ -1642,6 +1690,8 @@ void AbstractInterpretation::exactMemoStore(const ICFGNode* entry, void* framePt
             bits &= ~4u;
             ++exact::checkContextOnly;
         }
+        if (bits & 1u)
+            exactCheckVars(entry->getFun()->getName().c_str(), before->exit[0], stored->exit[0]);
         for (int table = 0; table < 8; ++table)
             if (bits >> table & 1u)
             {
