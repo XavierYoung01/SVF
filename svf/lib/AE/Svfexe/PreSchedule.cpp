@@ -1460,6 +1460,8 @@ struct InFlight
 std::map<std::vector<NodeID>, std::vector<std::shared_ptr<InFlight>>> inflight; // under mutex
 std::atomic<std::uint64_t> flRegistered{0}, flWaits{0}, flWaitHits{0}, flWaitNoEntry{0}, flHelped{0}, flIdleWaits{0},
     flSleeps{0}, flNestCapped{0}, flSkipAncestor{0}, flSkipRecursive{0}, flReleasedUnstored{0};
+// Boss #7670: total seconds the waits slept (found nothing to run) and spent waiting, in nanoseconds.
+std::atomic<std::uint64_t> flSleptNs{0}, flWaitedNs{0};
 bool inflightOn()
 {
     static const bool on = []
@@ -1710,6 +1712,8 @@ bool AbstractInterpretation::exactMemoTry(const ICFGNode* entry, void* framePtr,
             const pre::WaitResult waited = pre::waitFor([&] { return waitOn->done.load(std::memory_order_acquire); });
             exact::flHelped += waited.helped;
             exact::flSleeps += waited.sleeps;
+            exact::flSleptNs += static_cast<std::uint64_t>(waited.slept * 1e9);
+            exact::flWaitedNs += static_cast<std::uint64_t>(waited.waited * 1e9);
             exact::flIdleWaits += waited.sleeps > 0;
             exact::flNestCapped += waited.nestCapped;
             std::lock_guard<std::mutex> guard(exact::mutex);
@@ -1946,13 +1950,14 @@ void AbstractInterpretation::ovlReport()
             if (exact::inflightOn())
                 std::fprintf(stderr, "AE_MEMO_INFLIGHT registered=%llu waits=%llu wait_hits=%llu wait_no_entry=%llu "
                              "helped_tasks=%llu idle_waits=%llu sleeps=%llu nest_capped=%llu skip_ancestor=%llu "
-                             "skip_recursive=%llu released_unstored=%llu listed_at_end=%zu\n",
+                             "skip_recursive=%llu released_unstored=%llu listed_at_end=%zu slept_s=%.4f waited_s=%.4f\n",
                              (unsigned long long)exact::flRegistered.load(), (unsigned long long)exact::flWaits.load(),
                              (unsigned long long)exact::flWaitHits.load(), (unsigned long long)exact::flWaitNoEntry.load(),
                              (unsigned long long)exact::flHelped.load(), (unsigned long long)exact::flIdleWaits.load(),
                              (unsigned long long)exact::flSleeps.load(), (unsigned long long)exact::flNestCapped.load(),
                              (unsigned long long)exact::flSkipAncestor.load(), (unsigned long long)exact::flSkipRecursive.load(),
-                             (unsigned long long)exact::flReleasedUnstored.load(), exact::inflight.size());
+                             (unsigned long long)exact::flReleasedUnstored.load(), exact::inflight.size(),
+                             exact::flSleptNs.load() / 1e9, exact::flWaitedNs.load() / 1e9);
         }
     }
     if (!ovl::on)

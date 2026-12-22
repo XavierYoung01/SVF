@@ -67,6 +67,8 @@ struct WaitResult
     std::uint64_t helped = 0; // tasks run while waiting
     std::uint64_t sleeps = 0; // times it found nothing to run and slept
     bool nestCapped = false;  // too deep: it did not help
+    double slept = 0;         // seconds asleep (Boss #7670)
+    double waited = 0;        // seconds from the call to done()
 };
 WaitResult waitFor(const std::function<bool()>& done);
 /// After a condition some waitFor tests may have become true.
@@ -84,6 +86,21 @@ void exclusive(const std::function<bool()>& needed, const std::function<void()>&
 bool inExclusive();
 
 void printStats();
+
+/// AE_PRE_LOOPSPAN (with AE_PRE_SPAN, one thread; diagnostic, Boss #7670): per loop, the span of each pass's DAG
+/// and its critical path, and a whole-run span in which every loop pass's DAG has no edges (all_passes_free).
+bool loopSpanOn();
+/// The next run() on this thread is one loop pass (its DAG counts as edge-free in all_passes_free).
+void markLoopPass();
+/// The DAG this thread's last run() finished: wall, longest path, the longest single task, each task's span and
+/// the tasks on the longest path (first to last). Filled only under loopSpanOn().
+struct DagSpan
+{
+    double wall = 0, span = 0, maxTask = 0;
+    std::vector<double> task;
+    std::vector<std::uint32_t> critical;
+};
+const DagSpan& lastDagSpan();
 
 /// AE_PRE_ACCESS_CHECK (Boss #6413, RUNTIME-REVIEW.md condition 1): every access to a node table (NodeSlots.h) during
 /// the phase must lie in the running task's declared sets; a miss aborts (=count: count and print the first 50).

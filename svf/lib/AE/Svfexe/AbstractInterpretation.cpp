@@ -58,7 +58,7 @@
 
 using namespace SVF;
 using namespace SVFUtil;
-namespace SVF { void aeLoopProfileActivation(const FunObjVar* fun); }
+namespace SVF { void aeLoopProfileActivation(const FunObjVar* fun); namespace loopspan { void report(); } }
 namespace
 {
 // Determinism diagnostics (Boss #6301/#6304, test only).
@@ -954,6 +954,7 @@ void AbstractInterpretation::analyzeFromAllProgEntries()
     {
         pre::endPhase();
         pre::printStats();
+        loopspan::report();
         preReportKeys();
     }
     else if (preCountScatter())

@@ -56,6 +56,119 @@ namespace dug
 bool on();
 void visit(NodeID node);
 } // namespace dug
+
+// AE_PRE_LOOPSPAN (with AE_PRE_SPAN, one thread; diagnostic, Boss #7670): per loop head, its work (wall of all its
+// runs, callees included), its span (head and loop machinery serial, plus each pass's DAG span), its span if every
+// pass's DAG had no edges (each pass costs its longest task), and the components on each pass's critical path.
+namespace loopspan
+{
+struct Row
+{
+    std::string fun;
+    int depth = 1 << 30; // loops of the same thread enclosing a run (0: outermost)
+    std::uint64_t runs = 0, passes = 0, criticalTasks = 0;
+    double work = 0, span = 0, freeSpan = 0, headOwn = 0;
+    std::vector<double> critical, total;
+    std::vector<std::string> names;
+};
+static std::mutex mutex;
+static std::map<std::uint32_t, Row> rows;
+static thread_local int depth = 0;
+struct Scope
+{
+    const ICFGCycleWTO* cycle;
+    double start = 0, dagWall = 0, dagSpan = 0, dagMax = 0;
+    std::uint64_t passes = 0, criticalTasks = 0;
+    int myDepth = 0;
+    std::vector<double> critical, total;
+    std::vector<std::string> names;
+    explicit Scope(const ICFGCycleWTO* c) : cycle(c)
+    {
+        if (!cycle)
+            return;
+        myDepth = depth++;
+        start = pre::spanClock();
+    }
+    void pass(const pre::DagSpan& d)
+    {
+        ++passes;
+        dagWall += d.wall;
+        dagSpan += d.span;
+        dagMax += d.maxTask;
+        critical.resize(std::max(critical.size(), d.task.size()), 0);
+        total.resize(critical.size(), 0);
+        for (std::size_t i = 0; i < d.task.size(); ++i)
+            total[i] += d.task[i];
+        for (std::uint32_t i : d.critical)
+            critical[i] += d.task[i];
+        criticalTasks += d.critical.size();
+    }
+    ~Scope()
+    {
+        if (!cycle)
+            return;
+        --depth;
+        const double wall = pre::spanClock() - start;
+        std::lock_guard<std::mutex> guard(mutex);
+        Row& row = rows[cycle->head()->getICFGNode()->getId()];
+        if (row.names.empty())
+        {
+            row.fun = cycle->head()->getICFGNode()->getFun()->getName();
+            row.names = names;
+        }
+        row.depth = std::min(row.depth, myDepth);
+        ++row.runs;
+        row.passes += passes;
+        row.criticalTasks += criticalTasks;
+        row.work += wall;
+        row.headOwn += wall - dagWall;
+        row.span += wall - dagWall + dagSpan;
+        row.freeSpan += wall - dagWall + dagMax;
+        row.critical.resize(std::max(row.critical.size(), critical.size()), 0);
+        row.total.resize(row.critical.size(), 0);
+        for (std::size_t i = 0; i < critical.size(); ++i)
+        {
+            row.critical[i] += critical[i];
+            row.total[i] += total[i];
+        }
+    }
+};
+void report()
+{
+    if (!pre::loopSpanOn())
+        return;
+    std::vector<std::pair<std::uint32_t, const Row*>> order;
+    for (const auto& [head, row] : rows)
+        order.push_back({head, &row});
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b)
+    {
+        return a.second->work != b.second->work ? a.second->work > b.second->work : a.first < b.first;
+    });
+    for (std::size_t k = 0; k < order.size() && k < 25; ++k)
+    {
+        const Row& row = *order[k].second;
+        std::fprintf(stderr, "AE_PRE_LOOPSPAN loop fun=%s head=%u depth=%d runs=%llu passes=%llu comps=%zu work=%.3f "
+                     "span=%.3f free_span=%.3f head_own=%.3f parallelism=%.2f free_parallelism=%.2f "
+                     "critical_tasks_per_pass=%.1f\n", row.fun.c_str(), order[k].first, row.depth,
+                     (unsigned long long)row.runs, (unsigned long long)row.passes, row.names.size(), row.work, row.span,
+                     row.freeSpan, row.headOwn, row.span > 0 ? row.work / row.span : 0.0,
+                     row.freeSpan > 0 ? row.work / row.freeSpan : 0.0,
+                     row.passes ? double(row.criticalTasks) / double(row.passes) : 0.0);
+        std::vector<std::size_t> idx;
+        for (std::size_t i = 0; i < row.critical.size(); ++i)
+            if (row.total[i] > 0)
+                idx.push_back(i);
+        std::sort(idx.begin(), idx.end(), [&](std::size_t a, std::size_t b)
+        {
+            return row.total[a] != row.total[b] ? row.total[a] > row.total[b] : a < b;
+        });
+        for (std::size_t j = 0; j < idx.size() && j < 5; ++j)
+            std::fprintf(stderr, "AE_PRE_LOOPSPAN   comp=%zu %s total=%.3f on_critical=%.3f\n", idx[j],
+                         idx[j] < row.names.size() ? row.names[idx[j]].c_str() : "?", row.total[idx[j]],
+                         row.critical[idx[j]]);
+    }
+}
+} // namespace loopspan
 } // namespace SVF
 using namespace SVF;
 using namespace SVFUtil;
@@ -551,6 +664,9 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             return;
         }
 
+    // AE_PRE_LOOPSPAN (diagnostic, Boss #7670): this run's work, its passes' spans and critical paths.
+    loopspan::Scope loopSpan(pre::loopSpanOn() && pre::inPhase() ? cycle : nullptr);
+
     bool increasing = true;
     bool widenOnReplay = false;
     const u32_t widenDelay = Options::WidenDelay();
@@ -604,6 +720,26 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
             const PreList& list = preList(cycle);
             const ComponentContext base = callContext();
             const ActTask actTask = actTaskCapture();
+            if (loopSpan.cycle)
+            {
+                if (loopSpan.names.empty())
+                    for (const ICFGWTOComp* comp : list.comps)
+                    {
+                        if (const auto* inner = SVFUtil::dyn_cast<ICFGCycleWTO>(comp))
+                        {
+                            loopSpan.names.push_back("loop@" + std::to_string(inner->head()->getICFGNode()->getId()));
+                            continue;
+                        }
+                        const ICFGNode* node = SVFUtil::cast<ICFGSingletonWTO>(comp)->getICFGNode();
+                        if (const auto* call = SVFUtil::dyn_cast<CallICFGNode>(node))
+                            loopSpan.names.push_back("call@" + std::to_string(node->getId()) + ":" +
+                                                     (call->getCalledFunction() ? call->getCalledFunction()->getName()
+                                                      : std::string("indirect")));
+                        else
+                            loopSpan.names.push_back("node@" + std::to_string(node->getId()));
+                    }
+                pre::markLoopPass();
+            }
             pre::run(list.dag, [&](std::uint32_t index)
             {
                 ActTaskScope task(actTask);
@@ -614,6 +750,8 @@ void AbstractInterpretation::handleLoopOrRecursion(const ICFGCycleWTO* cycle, co
                                          SVFUtil::isa<CallICFGNode>(SVFUtil::cast<ICFGSingletonWTO>(list.comps[index])->getICFGNode()) ? 1 : 0);
                 handleWTOComponent(list.comps[index], caller);
             });
+            if (loopSpan.cycle && list.dag.n > 0)
+                loopSpan.pass(pre::lastDagSpan());
         }
         else
             for (const ICFGWTOComp* comp : cycle->getWTOComponents())

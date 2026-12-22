@@ -31,6 +31,8 @@ struct GraphRun
     std::vector<double> span, spanSite, spanLocal;
     // The same with large merges split over unbounded threads (route b).
     std::vector<double> spanB, spanSiteB;
+    // AE_PRE_LOOPSPAN: the same with every loop pass's DAG edge-free.
+    std::vector<double> spanFree;
     // Own-DAG waiting (below): items of this DAG in the ready deque, the
     // DAG's completion, and the condition its waiting thread sleeps on. All
     // three are read and written under Runtime::mutex only.
@@ -63,6 +65,7 @@ struct SpanFrame
     double nestedSpan = 0, nestedSite = 0, nestedLocal = 0;
     double nestedSpanB = 0, nestedSiteB = 0;
     double splittable = 0; // own time in large merges
+    double nestedFree = 0;  // AE_PRE_LOOPSPAN: nested spans with every loop pass edge-free
 };
 thread_local SpanFrame* tlsSpanFrame = nullptr;
 bool spanOn()
@@ -76,6 +79,9 @@ double now()
 }
 double rootWall = 0, rootSpan = 0, rootSite = 0, rootLocal = 0, rootSpanB = 0, rootSiteB = 0, rootSplittable = 0;
 double rootOwnSplittable = 0; // splittable time outside any task
+double rootFree = 0;          // AE_PRE_LOOPSPAN: root span with every loop pass edge-free
+thread_local bool tlsLoopPassNext = false;
+thread_local DagSpan tlsLastDag;
 
 struct Item
 {
@@ -260,6 +266,8 @@ void execute(GraphRun* graph, std::uint32_t index)
             graph->spanLocal[index] = own + frame.nestedLocal;
             graph->spanB[index] = own - frame.splittable + frame.nestedSpanB;
             graph->spanSiteB[index] = own - frame.splittable + frame.nestedSiteB;
+            if (loopSpanOn())
+                graph->spanFree[index] = own + frame.nestedFree;
             rootSplittable += frame.splittable;
         }
         else
@@ -377,6 +385,8 @@ void endPhase()
 
 void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
 {
+    const bool loopPass = tlsLoopPassNext;
+    tlsLoopPassNext = false;
     if (dag.n == 0)
         return;
     Runtime& r = rt();
@@ -397,6 +407,8 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
         graph.spanLocal.assign(dag.n, 0);
         graph.spanB.assign(dag.n, 0);
         graph.spanSiteB.assign(dag.n, 0);
+        if (loopSpanOn())
+            graph.spanFree.assign(dag.n, 0);
     }
 
     const int held = tlsShared;
@@ -447,12 +459,34 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
     {
         std::vector<double> finish(dag.n, 0);
         double longest = 0;
+        // AE_PRE_LOOPSPAN: each task's predecessor on its longest path, and the path's last task.
+        std::vector<std::uint32_t> via(dag.n, UINT32_MAX);
+        std::uint32_t last = UINT32_MAX;
         for (std::uint32_t i = 0; i < dag.n; ++i)
         {
             finish[i] += graph.span[i];
+            if (last == UINT32_MAX || finish[i] > longest)
+                last = i;
             longest = std::max(longest, finish[i]);
             for (std::uint32_t j : dag.succ[i])
-                finish[j] = std::max(finish[j], finish[i]);
+                if (finish[i] > finish[j])
+                {
+                    finish[j] = finish[i];
+                    via[j] = i;
+                }
+        }
+        // AE_PRE_LOOPSPAN: the span with every loop pass edge-free (a pass's DAG costs its longest task).
+        double freeLongest = 0;
+        if (loopSpanOn())
+        {
+            std::vector<double> freeFinish(dag.n, 0);
+            for (std::uint32_t i = 0; i < dag.n; ++i)
+            {
+                freeFinish[i] += graph.spanFree[i];
+                freeLongest = std::max(freeLongest, loopPass ? graph.spanFree[i] : freeFinish[i]);
+                for (std::uint32_t j : dag.succ[i])
+                    freeFinish[j] = std::max(freeFinish[j], freeFinish[i]);
+            }
         }
         // c-full: conflicts outside the callees only.
         std::vector<double> localFinish(dag.n, 0);
@@ -498,6 +532,23 @@ void run(const Dag& dag, const std::function<void(std::uint32_t)>& body)
             siteLongestB = longestB;
         }
         const double wall = now() - runStart;
+        if (loopSpanOn())
+        {
+            tlsLastDag.wall = wall;
+            tlsLastDag.span = longest;
+            tlsLastDag.maxTask = 0;
+            for (double t : graph.span)
+                tlsLastDag.maxTask = std::max(tlsLastDag.maxTask, t);
+            tlsLastDag.task = graph.span;
+            tlsLastDag.critical.clear();
+            for (std::uint32_t u = last; u != UINT32_MAX; u = via[u])
+                tlsLastDag.critical.push_back(u);
+            std::reverse(tlsLastDag.critical.begin(), tlsLastDag.critical.end());
+            if (tlsSpanFrame)
+                tlsSpanFrame->nestedFree += freeLongest;
+            else
+                rootFree += freeLongest;
+        }
         if (tlsSpanFrame)
         {
             tlsSpanFrame->nestedWall += wall;
@@ -537,6 +588,7 @@ WaitResult waitFor(const std::function<bool()>& done)
         releaseShared();
     if (help)
         ++tlsWaitNest;
+    const auto waitStart = std::chrono::steady_clock::now();
     for (;;)
     {
         Item item;
@@ -557,7 +609,9 @@ WaitResult waitFor(const std::function<bool()>& done)
                 // release or push between the test and the sleep is missed.
                 ++result.sleeps;
                 ++r.waiters;
+                const auto sleepStart = std::chrono::steady_clock::now();
                 r.waitCv.wait(lock);
+                result.slept += std::chrono::duration<double>(std::chrono::steady_clock::now() - sleepStart).count();
                 --r.waiters;
             }
         }
@@ -566,6 +620,7 @@ WaitResult waitFor(const std::function<bool()>& done)
         execute(item.graph, item.index);
         ++result.helped;
     }
+    result.waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - waitStart).count();
     if (help)
         --tlsWaitNest;
     for (int i = 0; i < held; ++i)
@@ -666,6 +721,26 @@ void printStats()
                      rootSplittable, rootWall > 0 ? 100 * rootSplittable / rootWall : 0.0,
                      rootSpanB, rootSpanB > 0 ? rootWall / rootSpanB : 0.0,
                      rootSiteB, rootSiteB > 0 ? rootWall / rootSiteB : 0.0);
+    if (loopSpanOn())
+        std::fprintf(stderr, "AE_PRE_LOOPSPAN all_passes_free span=%.3f parallelism=%.2f (every loop pass's DAG "
+                     "edge-free: a pass costs its longest task; an upper bound)\n",
+                     rootFree, rootFree > 0 ? rootWall / rootFree : 0.0);
+}
+
+bool loopSpanOn()
+{
+    static const bool on = spanOn() && std::getenv("AE_PRE_LOOPSPAN") != nullptr;
+    return on;
+}
+
+void markLoopPass()
+{
+    tlsLoopPassNext = true;
+}
+
+const DagSpan& lastDagSpan()
+{
+    return tlsLastDag;
 }
 
 } // namespace pre
