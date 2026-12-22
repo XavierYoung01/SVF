@@ -973,6 +973,10 @@ protected:
     };
     /// AE_PRE_INDIRECT=1: run the targets of a multi-target indirect call as sibling tasks (Boss #7697 item 1).
     static bool preIndirectOn();
+    /// AE_SCHED_CFG=1 under -ae-dep-order (owner 2026-12-23, Boss #7906): the control-flow order with the dependence
+    /// order's data. Each component of a list also waits for the components that hold ICFG predecessors of its nodes;
+    /// reads, routes, merges, memos and calls stay those of the dependence order. Scheduling only.
+    static bool schedCfgOn();
     struct AccessScope
     {
         bool pushed = false;

@@ -3985,6 +3985,16 @@ bool AbstractInterpretation::preIndirectOn()
     return on;
 }
 
+bool AbstractInterpretation::schedCfgOn()
+{
+    static const bool on = []
+    {
+        const char* value = std::getenv("AE_SCHED_CFG");
+        return value && value[0] == '1' && RelationalOptions::DepOrder();
+    }();
+    return on;
+}
+
 const AbstractInterpretation::PreList& AbstractInterpretation::preList(const void* owner) const
 {
     const auto found = preLists_.find(owner);
@@ -4902,6 +4912,78 @@ void AbstractInterpretation::preparePreSchedule()
     };
 
     std::uint64_t lists = 0, components = 0, edges = 0, depth = 0;
+    // AE_SCHED_CFG (Boss #7906): ICFG-predecessor edges added to the lists' DAGs. An ICFG edge that runs against the
+    // list's order is counted and skipped: the five paper programs have none; 21 of the 128 regress cases whose
+    // dependence-order lists differ from the ICFG WTO have some.
+    std::uint64_t cfgAdded = 0, cfgBackward = 0;
+    const auto addCfgPreds = [&](const std::vector<const ICFGWTOComp*>& comps,
+                                 std::vector<std::vector<std::uint32_t>>& preds)
+    {
+        const std::uint32_t n = static_cast<std::uint32_t>(comps.size());
+        std::unordered_map<NodeID, std::uint32_t> where;
+        std::vector<std::vector<const ICFGNode*>> nodes(n);
+        for (std::uint32_t j = 0; j < n; ++j)
+        {
+            std::vector<const ICFGWTOComp*> stack{comps[j]};
+            while (!stack.empty())
+            {
+                const ICFGWTOComp* c = stack.back();
+                stack.pop_back();
+                if (const auto* single = SVFUtil::dyn_cast<ICFGSingletonWTO>(c))
+                {
+                    nodes[j].push_back(single->getICFGNode());
+                    continue;
+                }
+                const auto* cycle = SVFUtil::cast<ICFGCycleWTO>(c);
+                nodes[j].push_back(cycle->head()->getICFGNode());
+                for (const ICFGWTOComp* inner : cycle->getWTOComponents())
+                    stack.push_back(inner);
+            }
+            for (const ICFGNode* node : nodes[j])
+                where.emplace(node->getId(), j);
+        }
+        std::vector<std::uint32_t> mark(n, UINT32_MAX);
+        for (std::uint32_t j = 0; j < n; ++j)
+        {
+            for (std::uint32_t i : preds[j])
+                mark[i] = j;
+            const auto addFrom = [&](const ICFGNode* src)
+            {
+                const auto found = where.find(src->getId());
+                if (found == where.end() || found->second == j)
+                    return;
+                const std::uint32_t i = found->second;
+                if (i > j)
+                {
+                    ++cfgBackward;
+                    return;
+                }
+                if (mark[i] == j)
+                    return;
+                mark[i] = j;
+                preds[j].push_back(i);
+                ++cfgAdded;
+            };
+            for (const ICFGNode* node : nodes[j])
+            {
+                for (const ICFGEdge* edge : node->getInEdges())
+                    addFrom(edge->getSrcNode());
+                // A return node's control-flow predecessor is its call node wherever the WTO steps from the call to
+                // its return node (ICFGWTO::getSuccessors): a target outside the caller's call-graph SCC. The ICFG joins
+                // the two by an edge only when the callee has no body.
+                if (const auto* ret = SVFUtil::dyn_cast<RetICFGNode>(node))
+                {
+                    const CallICFGNode* call = ret->getCallICFGNode();
+                    for (const ICFGEdge* out : call->getOutEdges())
+                        if (!isRecursiveCallSite(call, out->getDstNode()->getFun()))
+                        {
+                            addFrom(call);
+                            break;
+                        }
+                }
+            }
+        }
+    };
     static const bool debug = std::getenv("AE_PRE_DEBUG") != nullptr;
     // v1.9 (Boss #5603/#5610): each list's component sets are built once, innermost cycle first. A cycle
     // component's sets are its head's part plus the union of its body components' sets, which are the sets of the
@@ -4959,7 +5041,9 @@ void AbstractInterpretation::preparePreSchedule()
         list.dag.n = n;
         list.dag.succ.assign(n, {});
         list.dag.indeg.assign(n, 0);
-        const auto preds = conflictPreds(all);
+        auto preds = conflictPreds(all);
+        if (schedCfgOn())
+            addCfgPreds(comps, preds);
         list.keyReads.assign(n, {});
         list.keyAdds.assign(n, {});
         if (pre::accessOn)
@@ -5399,6 +5483,9 @@ void AbstractInterpretation::preparePreSchedule()
     preDugBuild();
     if (!d074Plans_.empty())
         d074BindSets();
+    if (schedCfgOn())
+        std::fprintf(stderr, "AE_SCHED_CFG added_edges=%llu backward=%llu\n", (unsigned long long)cfgAdded,
+                     (unsigned long long)cfgBackward);
     std::fprintf(stderr, "AE_PRE_SCHEDULE lists=%llu components=%llu edges=%llu longest_sum=%llu seconds=%.3f "
                  "ovl_trimmed_funs=%zu ovl_trimmed_writes=%llu\n",
                  (unsigned long long)lists, (unsigned long long)components,
